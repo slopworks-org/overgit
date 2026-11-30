@@ -27,6 +27,7 @@ pub struct Repo {
     pub cwd: PathBuf,
     pub git_dir: PathBuf,
     pub common: PathBuf,
+    overlay_index: Option<PathBuf>,
     gitlink_paths: OnceCell<BTreeSet<String>>,
     folded_gitlinks: OnceCell<BTreeSet<PathBuf>>,
     base_spellings: OnceCell<BTreeMap<String, BTreeSet<String>>>,
@@ -91,6 +92,7 @@ impl Repo {
             cwd,
             git_dir,
             common,
+            overlay_index: None,
             gitlink_paths: OnceCell::new(),
             folded_gitlinks: OnceCell::new(),
             base_spellings: OnceCell::new(),
@@ -168,7 +170,15 @@ impl Repo {
         let mut cmd = git::command(&self.root);
         cmd.env("GIT_DIR", self.overlay_dir())
             .env("GIT_WORK_TREE", &self.root);
+        if let Some(index) = &self.overlay_index {
+            cmd.env("GIT_INDEX_FILE", index);
+        }
         cmd
+    }
+    pub fn with_overlay_index(&self, index: &Path) -> Self {
+        let mut repo = self.clone();
+        repo.overlay_index = Some(index.to_owned());
+        repo
     }
     pub fn interactive_cmd(&self) -> Command {
         let mut command = git::scoped_command(&self.cwd);
@@ -219,6 +229,18 @@ impl Repo {
     }
     pub fn overlay_head(&self) -> Result<String> {
         git::text(self.overlay(["rev-parse", "HEAD"])?)
+    }
+    pub fn overlay_head_ref(&self) -> Result<String> {
+        Ok(self.branch(true, false)?.unwrap_or_else(|| "HEAD".into()))
+    }
+    pub fn hold_overlay_head(&self) -> Result<git::RefTransaction> {
+        let verify = self.head(true)?.map_or_else(
+            || "verify HEAD\n".into(),
+            |oid| format!("verify HEAD {oid}\n"),
+        );
+        let mut command = self.overlay_cmd();
+        command.args(["-c", "core.hooksPath=/dev/null"]);
+        git::RefTransaction::prepare(command, &verify)
     }
     pub(crate) fn head_bytes(&self, overlay: bool, failure: &str) -> Result<Option<Vec<u8>>> {
         let args = ["rev-parse", "--verify", "--quiet", "HEAD"];
@@ -357,7 +379,12 @@ impl Repo {
         atomic_write(&self.common.join("info/exclude"), exclude)
     }
     pub fn paths(&self, inputs: &[PathBuf]) -> Result<Vec<String>> {
-        inputs.iter().map(|input| self.path(input)).collect()
+        if inputs.is_empty() {
+            return Ok(Vec::new());
+        }
+        let files = self.managed_files(&self.manifest()?)?;
+        let repo = self.with_layout(files.keys());
+        inputs.iter().map(|input| repo.path(input)).collect()
     }
     pub fn relative_path(&self, input: &Path) -> Result<String> {
         let absolute = self.cwd.join(input);
@@ -390,6 +417,16 @@ impl Repo {
             .to_owned())
     }
     pub fn path(&self, input: &Path) -> Result<String> {
+        // A logical descendant of a replacement file has no on-disk leaf.
+        // Only accept its literal spelling, without traversing that file.
+        if !self.file_directories.is_empty()
+            && !input.components().any(|c| c == Component::ParentDir)
+            && let Ok(relative) = self.cwd.join(input).strip_prefix(&self.root)
+            && let Some(path) = relative.to_str()
+            && self.masked_leaf(path)?
+        {
+            return Ok(path.to_owned());
+        }
         let relative = self.relative_path(input)?;
         self.safe_path(&relative)?;
         Ok(relative)
@@ -851,6 +888,7 @@ impl Repo {
     pub fn set_base_flags<'a>(
         &self,
         updates: impl IntoIterator<Item = (&'a str, git::IndexFlags)>,
+        guard: Option<&crate::mutation::GitIndexLock>,
     ) -> Result<()> {
         let wanted: BTreeMap<_, _> = updates.into_iter().collect();
         if wanted.is_empty() {
@@ -877,14 +915,26 @@ impl Repo {
         let [no_assume, assume] = git::IndexFlags::ASSUME;
         let [no_skip, skip] = git::IndexFlags::SKIP;
         let options = [no_assume, assume, skip, no_skip];
+        if buckets.iter().all(Vec::is_empty) {
+            return Ok(());
+        }
+        let scratch = guard
+            .map(crate::mutation::GitIndexLock::copy_index)
+            .transpose()?;
         for (option, input) in options.into_iter().zip(buckets) {
             if !input.is_empty() {
+                let mut cmd = self.base_cmd();
+                if let Some((file, _)) = &scratch {
+                    cmd.env("GIT_INDEX_FILE", file.path());
+                }
                 git::checked(
-                    self.base_cmd()
-                        .args(["update-index", option, "-z", "--stdin"]),
+                    cmd.args(["update-index", option, "-z", "--stdin"]),
                     Some(&input),
                 )?;
             }
+        }
+        if let Some((file, target)) = scratch {
+            file.persist(target)?;
         }
         Ok(())
     }
@@ -897,7 +947,7 @@ impl Repo {
             skip: hide,
             assume: false,
         };
-        self.set_base_flags(paths.into_iter().map(|path| (path, flags)))
+        self.set_base_flags(paths.into_iter().map(|path| (path, flags)), None)
     }
     pub fn skip(&self, path: &str, hide: bool) -> Result<()> {
         self.skip_many([path], hide)
@@ -914,7 +964,16 @@ impl Repo {
             .collect())
     }
     pub fn assert_base_unstaged(&self, path: &str) -> Result<()> {
-        let bytes = self.base(["diff", "--cached", "--name-only", "-z", "--", path])?;
+        let bytes = self.base([
+            "diff",
+            "--cached",
+            "--ita-visible-in-index",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            "--",
+            path,
+        ])?;
         ensure!(
             bytes.is_empty(),
             "base has staged changes at {path:?}; commit or unstage them first"
@@ -922,7 +981,13 @@ impl Repo {
         Ok(())
     }
     pub fn upstream_changes(&self, manifest: &Manifest, upstream: &str) -> Result<Vec<String>> {
-        let bytes = self.base(["diff", "--name-only", "-z", &format!("HEAD..{upstream}")])?;
+        let bytes = self.base([
+            "diff",
+            "--no-renames",
+            "--name-only",
+            "-z",
+            &format!("HEAD..{upstream}"),
+        ])?;
         Ok(git::records(&bytes)
             .filter_map(|p| str::from_utf8(p).ok())
             .filter(|path| manifest.manages_tracked(path))
@@ -934,7 +999,14 @@ impl Repo {
             return Ok(BTreeSet::new());
         }
         Ok(self
-            .base(["diff", "--cached", "--no-renames", "--name-only", "-z"])?
+            .base([
+                "diff",
+                "--cached",
+                "--ita-visible-in-index",
+                "--no-renames",
+                "--name-only",
+                "-z",
+            ])?
             .split(|byte| *byte == 0)
             .filter_map(|p| std::str::from_utf8(p).ok())
             .filter(|p| !manifest.entries.contains_key(*p) && manifest.is_masked(p))
@@ -979,10 +1051,10 @@ impl Repo {
         manifest: &Manifest,
         path: &str,
         value: Option<&Snapshot>,
-        backup: bool,
+        saved: Option<&Snapshot>,
         force: bool,
     ) -> Result<()> {
-        self.replace(path, value, backup, force)?;
+        self.replace(path, value, saved, force)?;
         if value.is_none() {
             self.prune_masked(manifest, path)?;
         }
@@ -998,14 +1070,14 @@ impl Repo {
         &self,
         path: &str,
         value: Option<&Snapshot>,
-        backup: bool,
+        saved: Option<&Snapshot>,
         force: bool,
     ) -> Result<()> {
         if value.is_none() && self.masked_leaf(path)? {
             return Ok(());
         }
         let absolute = self.safe_path(path)?;
-        if let Ok(meta) = fs::symlink_metadata(&absolute) {
+        if let Some(meta) = optional(fs::symlink_metadata(&absolute))? {
             if meta.is_dir() && self.file_or_directory(path) {
                 fs::remove_dir(&absolute).with_context(|| {
                     format!("cannot replace directory {path:?}; move any remaining files first")
@@ -1031,8 +1103,11 @@ impl Repo {
                 )?;
                 fs::rename(&absolute, &destination)?;
                 eprintln!("rescued {path:?} to {}", destination.display());
-            } else if backup {
-                self.backup(path)?;
+            } else if let Some(current) = read_snapshot(&absolute)?
+                && Some(&current) != value
+                && Some(&current) != saved
+            {
+                self.rescue(path, &current)?;
             }
         }
         match value {
@@ -1057,12 +1132,6 @@ impl Repo {
             .prefix("rescue-")
             .tempdir_in(parent)?
             .keep())
-    }
-    pub fn backup(&self, path: &str) -> Result<()> {
-        if let Some(value) = self.work(path)? {
-            self.rescue(path, &value)?;
-        }
-        Ok(())
     }
     pub fn rescue(&self, path: &str, value: &Snapshot) -> Result<()> {
         let directory = self.backup_dir()?;

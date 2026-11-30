@@ -1,10 +1,68 @@
 use anyhow::{Context as _, Result, bail};
 use std::{
     ffi::OsStr,
-    io::Write as _,
+    io::{BufRead as _, BufReader, Write as _},
     path::Path,
-    process::{Command, Output, Stdio},
+    process::{Child, ChildStdin, Command, Output, Stdio},
 };
+
+/// Git holds the prepared ref locks until commit or EOF on this private pipe.
+/// A verify on HEAD locks both HEAD and its referent, even for a same-OID switch.
+pub struct RefTransaction {
+    child: Child,
+    input: Option<ChildStdin>,
+}
+
+impl RefTransaction {
+    pub fn prepare(mut command: Command, operations: &str) -> Result<Self> {
+        let mut child = command
+            .args(["update-ref", "--stdin"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?;
+        let input = child.stdin.take();
+        let mut transaction = Self { child, input };
+        let mut output = BufReader::new(
+            transaction
+                .child
+                .stdout
+                .take()
+                .context("missing Git stdout")?,
+        );
+        let input = transaction.input.as_mut().context("missing Git stdin")?;
+        write!(input, "start\n{operations}prepare\n")?;
+        for expected in ["start: ok\n", "prepare: ok\n"] {
+            let mut line = String::new();
+            output.read_line(&mut line)?;
+            anyhow::ensure!(
+                line == expected,
+                "Git could not prepare the reference transaction"
+            );
+        }
+        // Keep stdout open for Git's final commit acknowledgement.
+        transaction.child.stdout = Some(output.into_inner());
+        Ok(transaction)
+    }
+
+    pub fn commit(mut self) -> Result<()> {
+        self.input
+            .take()
+            .context("missing Git stdin")?
+            .write_all(b"commit\n")?;
+        anyhow::ensure!(
+            self.child.wait()?.success(),
+            "Git could not commit the reference transaction"
+        );
+        Ok(())
+    }
+}
+
+impl Drop for RefTransaction {
+    fn drop(&mut self) {
+        drop(self.input.take());
+        drop(self.child.wait());
+    }
+}
 
 pub fn scoped_command(cwd: &Path) -> Command {
     let mut command = Command::new("git");
@@ -71,21 +129,21 @@ fn output_once(cmd: &mut Command, input: Option<&[u8]>) -> Result<Output> {
         cmd.stdin(Stdio::null());
     }
     let mut child = cmd.spawn().context("cannot start Git")?;
-    if let Some(input) = input {
-        let result = child
-            .stdin
-            .take()
-            .context("Git stdin unavailable")?
-            .write_all(input);
-        if let Err(error) = result {
-            let output = child.wait_with_output()?;
-            if !output.status.success() {
-                return Ok(output);
-            }
-            return Err(error.into());
+    let Some(input) = input else {
+        return Ok(child.wait_with_output()?);
+    };
+    let mut stdin = child.stdin.take().context("Git stdin unavailable")?;
+    // Git can emit a record for each input path before consuming the next.
+    std::thread::scope(|scope| {
+        let writer =
+            std::thread::Builder::new().spawn_scoped(scope, move || stdin.write_all(input))?;
+        let output = child.wait_with_output()?;
+        let written = writer.join().ok().context("Git stdin writer failed")?;
+        if output.status.success() {
+            written?;
         }
-    }
-    Ok(child.wait_with_output()?)
+        Ok(output)
+    })
 }
 
 pub fn output(cmd: &mut Command, input: Option<&[u8]>) -> Result<Output> {
@@ -158,15 +216,13 @@ impl From<u8> for IndexFlags {
 impl IndexFlags {
     pub const ASSUME: [&str; 2] = ["--no-assume-unchanged", "--assume-unchanged"];
     pub const SKIP: [&str; 2] = ["--no-skip-worktree", "--skip-worktree"];
-    pub fn options(self) -> [&'static str; 2] {
-        [
-            Self::SKIP[usize::from(self.skip)],
-            Self::ASSUME[usize::from(self.assume)],
-        ]
-    }
 }
 
 pub fn flag_records(bytes: &[u8]) -> impl Iterator<Item = (&str, u8)> {
     records(bytes)
         .filter_map(|record| Some((std::str::from_utf8(record.get(2..)?).ok()?, record[0])))
 }
+
+#[cfg(test)]
+#[path = "../tests/models/git_pipe.rs"]
+mod pipe_tests;

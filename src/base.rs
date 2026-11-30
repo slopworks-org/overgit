@@ -172,7 +172,14 @@ fn auto_attach(repo: &Repo) -> Result<bool> {
 }
 fn changed_base_path(repo: &Repo) -> Result<Option<String>> {
     let manifest = repo.manifest()?;
-    let staged = repo.base(["diff", "--cached", "--no-renames", "--name-only", "-z"])?;
+    let staged = repo.base([
+        "diff",
+        "--cached",
+        "--ita-visible-in-index",
+        "--no-renames",
+        "--name-only",
+        "-z",
+    ])?;
     let mut staged_paths = staged.split(|b| *b == 0).flat_map(str::from_utf8);
     if let Some(path) = staged_paths.find(|path| manifest.manages_tracked(path)) {
         return Ok(Some(path.into()));

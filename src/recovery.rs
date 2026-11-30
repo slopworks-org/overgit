@@ -376,12 +376,7 @@ pub(crate) fn restore(
             mutation::preflight(repo, &paths)?;
         } else {
             mutation::run(repo, &paths, || {
-                repo.replace(
-                    &plan.destination,
-                    Some(&selected.snapshot),
-                    plan.current.is_some(),
-                    false,
-                )
+                repo.replace(&plan.destination, Some(&selected.snapshot), None, false)
             })?;
         }
     }

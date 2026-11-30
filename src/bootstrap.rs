@@ -23,7 +23,9 @@ pub fn init(cwd: &Path, remote: Option<&str>, branch: &str) -> Result<i32> {
     repo.base(["check-ref-format", "--branch", branch])?;
     let remote = remote.map(|remote| remote_url(cwd, remote)).transpose()?;
     ensure!(!repo.overlay_dir().exists(), "an overlay already exists");
-    let directory = empty_overlay_directory(&repo, true)?;
+    let directory = empty_overlay_directory(&repo)?;
+    let protection = ops::exclude_bytes(&repo, Some(&Manifest::default()), true)?;
+    repo.protect(&protection)?;
     git::checked(
         repo.base_cmd()
             .args(["init", "--initial-branch", branch])
@@ -41,8 +43,7 @@ pub fn init(cwd: &Path, remote: Option<&str>, branch: &str) -> Result<i32> {
         ])?;
     }
     repo.save_manifest(&Manifest::default())?;
-    repo.overlay(["commit", "-m", "overgit: initialise overlay"])?;
-    ops::excludes(&repo)?;
+    crate::commit::initialize(&repo)?;
     crate::say!("created overlay on branch {branch}");
     Ok(0)
 }
@@ -98,7 +99,12 @@ pub fn overlay_excludes(repo: &Repo) -> Result<Option<(PathBuf, Vec<u8>)>> {
     Ok((content.len() != original_len).then_some((exclude, content)))
 }
 
-fn empty_overlay_directory(repo: &Repo, create: bool) -> Result<PathBuf> {
+fn empty_overlay_directory(repo: &Repo) -> Result<PathBuf> {
+    ensure!(
+        repo.base(["rev-parse", "--show-superproject-working-tree"])?
+            .is_empty(),
+        "submodule overlays are unsupported"
+    );
     let destination = repo.root.join(".overgit");
     ensure_not_symlink(&destination)?;
     if destination.exists() {
@@ -106,10 +112,28 @@ fn empty_overlay_directory(repo: &Repo, create: bool) -> Result<PathBuf> {
             fs::read_dir(&destination)?.next().is_none(),
             "nonempty .overgit directory; refusing to overwrite it"
         );
-    } else if create {
+    } else {
         fs::create_dir(&destination)?;
     }
     Ok(destination)
+}
+fn clone_origin(repo: &Repo, overlay: bool) -> Result<String> {
+    let remotes = git::text(git::checked(repo.command(overlay).arg("remote"), None)?)?;
+    let remote = if remotes.lines().any(|r| r == "origin") {
+        "origin"
+    } else {
+        let mut names = remotes.lines();
+        let name = names.next().context("existing repository has no origin")?;
+        ensure!(
+            names.next().is_none(),
+            "existing repository has multiple remotes and no origin"
+        );
+        name
+    };
+    git::text(git::checked(
+        repo.command(overlay).args(["remote", "get-url", remote]),
+        None,
+    )?)
 }
 
 fn remote_url(cwd: &Path, url: &str) -> Result<String> {
@@ -142,7 +166,7 @@ pub fn clone_overlay(
         let base = remote_url(cwd, base)?;
         if target.join(".git").exists() {
             let existing = Repo::discover(&target)?;
-            let origin = git::text(existing.base(["remote", "get-url", "origin"])?)?;
+            let origin = clone_origin(&existing, false)?;
             ensure!(origin == base, "existing base has a different origin");
         } else {
             git::checked(
@@ -161,7 +185,7 @@ pub fn clone_overlay(
         "overlay is detached; attach before cloning again"
     );
     if repo.overlay_dir().exists() {
-        let origin = git::text(repo.overlay(["remote", "get-url", "origin"])?)?;
+        let origin = clone_origin(&repo, true)?;
         ensure!(origin == url, "existing overlay has a different origin");
         if let Some(branch) = branch {
             let current = git::text(repo.overlay(["symbolic-ref", "--short", "HEAD"])?)?;
@@ -171,14 +195,20 @@ pub fn clone_overlay(
             );
         }
         // An interrupted first clone may have an index but no materialized manifest.
-        if !repo.root.join(MANIFEST).exists() {
+        if !repo.root.join(MANIFEST).try_exists()? {
+            if !repo.index_path(true)?.try_exists()? {
+                configure(&repo)?;
+                repo.overlay(["reset", "--mixed", "HEAD"])?;
+            }
             materialize_manifest(&repo)?;
         }
         ops::reconcile(&repo, false, false)?;
         crate::say!("overlay already present in {}", repo.root.display());
         return Ok(0);
     }
-    let destination = empty_overlay_directory(&repo, false)?;
+    let destination = empty_overlay_directory(&repo)?;
+    let protection = ops::exclude_bytes(&repo, Some(&Manifest::default()), true)?;
+    repo.protect(&protection)?;
     let mut cmd = repo.base_cmd();
     cmd.args(["clone", "--no-checkout"]);
     if let Some(branch) = branch {

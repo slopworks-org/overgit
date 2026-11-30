@@ -15,6 +15,7 @@ jobs:
       scopes: |
         base
         cli
+        commit
         core
         deps
         docs

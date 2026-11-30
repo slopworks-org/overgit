@@ -38,6 +38,7 @@ pub fn list(repo: &Repo, kind: Option<&str>, porcelain: bool) -> Result<i32> {
 }
 pub fn which(repo: &Repo, paths: &[PathBuf], porcelain: bool) -> Result<i32> {
     let manifest = repo.manifest()?;
+    let repo = &repo.with_layout(repo.managed_files(&manifest)?.keys());
     let index = repo.index(false)?;
     let mut outside = false;
     let mut out = io::stdout().lock();
@@ -149,7 +150,7 @@ fn repository_status(repo: &Repo, overlay: bool) -> Result<Revision> {
 fn owned_status(repo: &Repo, manifest: &Manifest) -> Result<Vec<Owned>> {
     let repo = &repo.with_layout(repo.managed_files(manifest)?.keys());
     let overlay_index = repo.index(true)?;
-    let staged_bytes = repo.overlay(["diff", "--cached", "--name-only", "-z"])?;
+    let staged_bytes = repo.overlay(["diff", "--cached", "--no-renames", "--name-only", "-z"])?;
     let staged: BTreeSet<_> = staged_bytes
         .split(|byte| *byte == 0)
         .filter_map(|path| std::str::from_utf8(path).ok())
@@ -205,8 +206,10 @@ fn base_changes(
         } else {
             None
         };
-        if manifest.entries.contains_key(path.as_ref()) || (xy != "??" && manifest.is_masked(&path))
-        {
+        let utf8 = str::from_utf8(raw_path);
+        if utf8.is_ok_and(|p| {
+            manifest.entries.contains_key(p) || (xy != "??" && manifest.is_masked(p))
+        }) {
             warnings.push(format!(
                 "base can see owned path {path:?} ({xy}); run doctor"
             ));
@@ -219,7 +222,7 @@ fn base_changes(
             status: xy.into(),
             path: path.into_owned(),
             original,
-            path_utf8: std::str::from_utf8(raw_path).is_ok(),
+            path_utf8: utf8.is_ok(),
             path_bytes: STANDARD.encode(raw_path),
         });
     }

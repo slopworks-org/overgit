@@ -7,8 +7,13 @@ name = "overgit"
 version = "0.1.0"
 edition = "2024"
 rust-version = "1.92"
-description = "An independent Git overlay in a shared working tree"
+description = "Git overlay CLI for keeping personal files, local config overrides, and hidden upstream paths in a separate Git repository on the same working tree"
 license = "AGPL-3.0-or-later"
+readme = "README.md"
+homepage = "https://github.com/slopworks-org/overgit"
+repository = "https://github.com/slopworks-org/overgit"
+keywords = ["git", "overlay", "cli", "worktree", "version-control"]
+categories = ["command-line-utilities", "development-tools"]
 
 [dependencies]
 anyhow = "1.0"

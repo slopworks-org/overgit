@@ -1,10 +1,12 @@
 use crate::{
     git,
-    model::{Kind, MANIFEST, Manifest, Snapshot, parents, path_identity, validate_path},
+    model::{
+        Kind, MANIFEST, Manifest, Snapshot, WorkingFiles, parents, path_identity, validate_path,
+    },
 };
 use anyhow::{Context as _, Result, bail, ensure};
+use once_cell::unsync::OnceCell;
 use std::{
-    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
     fs::{self, File},
@@ -14,7 +16,8 @@ use std::{
         fs::{PermissionsExt as _, symlink},
     },
     path::{Component, Path, PathBuf},
-    process::{Command, Stdio},
+    process::Command,
+    rc::Rc,
     time::{SystemTime, UNIX_EPOCH},
 };
 
@@ -24,52 +27,47 @@ pub struct Repo {
     pub cwd: PathBuf,
     pub git_dir: PathBuf,
     pub common: PathBuf,
-    gitlink_paths: RefCell<Option<BTreeSet<String>>>,
-    base_spellings: RefCell<Option<BTreeMap<String, BTreeSet<String>>>>,
+    gitlink_paths: OnceCell<BTreeSet<String>>,
+    base_spellings: OnceCell<BTreeMap<String, BTreeSet<String>>>,
     // File slots that are directories in the other layout of this operation.
     file_directories: BTreeSet<String>,
-    pub(crate) inspection: Option<std::rc::Rc<RefCell<crate::inspection::ReadCache>>>,
+    pub(crate) inspection: Option<Rc<crate::inspection::ReadCache>>,
 }
 
 impl Repo {
     pub fn discover(cwd: &Path) -> Result<Self> {
         let cwd = cwd.canonicalize()?;
-        let mut probe = cwd.as_path();
-        // Inside .overgit, discover the base rather than the nested overlay repository.
-        for ancestor in cwd.ancestors() {
-            if ancestor.file_name().is_some_and(|name| name == ".overgit") {
-                probe = ancestor.parent().context("overlay has no parent")?;
-                break;
-            }
-        }
+        // Discover the base even when invoked from the nested overlay.
+        let probe = cwd
+            .ancestors()
+            .find(|p| p.file_name().is_some_and(|n| n == ".overgit"))
+            .and_then(Path::parent)
+            .unwrap_or(&cwd);
         ensure!(
             git::text(git::run(probe, ["rev-parse", "--is-inside-work-tree"])?)? == "true",
             "not in a Git worktree"
         );
-        let root = PathBuf::from(git::text(git::run(
-            probe,
-            ["rev-parse", "--show-toplevel"],
-        )?)?)
-        .canonicalize()?;
-        let git_dir = PathBuf::from(git::text(git::run(
-            &root,
-            ["rev-parse", "--absolute-git-dir"],
-        )?)?);
-        let common = PathBuf::from(git::text(git::run(
-            &root,
-            ["rev-parse", "--path-format=absolute", "--git-common-dir"],
-        )?)?);
+        let rev_path = |cwd: &Path, args: &[&str]| -> Result<PathBuf> {
+            let args = ["rev-parse"].into_iter().chain(args.iter().copied());
+            Ok(git::text(git::run(cwd, args)?)?.into())
+        };
+        let root = rev_path(probe, &["--show-toplevel"])?.canonicalize()?;
+        let git_dir = rev_path(&root, &["--absolute-git-dir"])?;
+        let common = rev_path(&root, &["--path-format=absolute", "--git-common-dir"])?;
         ensure!(
             !cwd.starts_with(&git_dir),
             "refusing to run inside Git metadata"
         );
+        Self::from_paths(root, cwd, git_dir, common)
+    }
+    fn from_paths(root: PathBuf, cwd: PathBuf, git_dir: PathBuf, common: PathBuf) -> Result<Self> {
         let repo = Self {
             root,
             cwd,
             git_dir,
             common,
-            gitlink_paths: RefCell::new(None),
-            base_spellings: RefCell::new(None),
+            gitlink_paths: OnceCell::new(),
+            base_spellings: OnceCell::new(),
             file_directories: BTreeSet::new(),
             inspection: None,
         };
@@ -83,17 +81,8 @@ impl Repo {
             root.join(".git").is_dir(),
             "isolated checkout requires its own base Git directory"
         );
-        let repo = Self {
-            cwd: root.clone(),
-            git_dir: root.join(".git"),
-            common: root.join(".git"),
-            root,
-            gitlink_paths: RefCell::new(None),
-            base_spellings: RefCell::new(None),
-            file_directories: BTreeSet::new(),
-            inspection: None,
-        };
-        repo.metadata_safe()?;
+        let git_dir = root.join(".git");
+        let repo = Self::from_paths(root.clone(), root, git_dir.clone(), git_dir)?;
         repo.require_overlay()?;
         Ok(repo)
     }
@@ -116,17 +105,12 @@ impl Repo {
             ensure_gitfile_metadata(&base_gitfile)?;
         }
         ensure_gitfile_metadata(&self.overlay_dir())?;
-        let hooks = git::output(
-            self.base_cmd()
-                .args(["config", "--path", "--get", "core.hooksPath"]),
-            None,
-        )?;
-        ensure!(
-            hooks.status.success() || hooks.status.code() == Some(1),
-            "cannot read base hooks path"
-        );
-        if hooks.status.success() {
-            ensure_not_symlink(&self.root.join(git::text(hooks.stdout)?))?;
+        let args = ["config", "--path", "--get", "core.hooksPath"];
+        if let Some(path) = self
+            .probe(false, &args)
+            .context("cannot read base hooks path")?
+        {
+            ensure_not_symlink(&self.root.join(path))?;
         }
         ensure!(
             !self.cwd.starts_with(self.root.join(".overgit/.git")),
@@ -161,38 +145,84 @@ impl Repo {
         cmd
     }
     pub fn interactive_cmd(&self) -> Command {
-        let mut command = git::interactive_command(&self.cwd);
+        let mut command = git::scoped_command(&self.cwd);
         command
             .env("GIT_DIR", self.overlay_dir())
             .env("GIT_WORK_TREE", &self.root);
         command
     }
-    pub fn base<I, S>(&self, args: I) -> Result<Vec<u8>>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<OsStr>,
-    {
+    pub fn command(&self, overlay: bool) -> Command {
+        if overlay {
+            self.overlay_cmd()
+        } else {
+            self.base_cmd()
+        }
+    }
+    pub fn base(&self, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<Vec<u8>> {
         git::run(&self.root, args)
     }
-    pub fn overlay<I, S>(&self, args: I) -> Result<Vec<u8>>
-    where
-        I: IntoIterator<Item = S>,
-        S: AsRef<OsStr>,
-    {
-        let output = git::output(self.overlay_cmd().args(args), None)?;
-        git::check(&output)?;
-        Ok(output.stdout)
+    pub fn overlay(&self, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<Vec<u8>> {
+        git::checked(self.overlay_cmd().args(args), None)
     }
-    pub fn passthrough(&self, args: &[String]) -> Result<i32> {
-        let status = self
+    pub fn probe(&self, overlay: bool, args: &[&str]) -> Result<Option<String>> {
+        let output = git::output(self.command(overlay).args(args), None)?;
+        if output.status.code() == Some(1) {
+            return Ok(None);
+        }
+        git::check(&output)?;
+        Ok(Some(git::text(output.stdout)?))
+    }
+    pub fn branch(&self, overlay: bool, short: bool) -> Result<Option<String>> {
+        let mut args = vec!["symbolic-ref", "--quiet"];
+        if short {
+            args.push("--short");
+        }
+        args.push("HEAD");
+        self.probe(overlay, &args)
+    }
+    pub fn index_path(&self, overlay: bool) -> Result<PathBuf> {
+        self.git_path(overlay, "index")
+    }
+    pub fn git_path(&self, overlay: bool, name: &str) -> Result<PathBuf> {
+        let args = ["rev-parse", "--path-format=absolute", "--git-path", name];
+        Ok(git::text(git::checked(self.command(overlay).args(args), None)?)?.into())
+    }
+    pub fn overlay_common(&self) -> Result<PathBuf> {
+        let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
+        Ok(git::text(self.overlay(args)?)?.into())
+    }
+    pub fn overlay_head(&self) -> Result<String> {
+        git::text(self.overlay(["rev-parse", "HEAD"])?)
+    }
+    pub(crate) fn head_bytes(&self, overlay: bool, failure: &str) -> Result<Option<Vec<u8>>> {
+        let args = ["rev-parse", "--verify", "--quiet", "HEAD"];
+        let result = git::output(self.command(overlay).args(args), None)?;
+        ensure!(
+            result.status.success() || result.status.code() == Some(1),
+            "{failure}"
+        );
+        Ok(result.status.success().then_some(result.stdout))
+    }
+    pub fn head(&self, overlay: bool) -> Result<Option<String>> {
+        let failure = if overlay {
+            "cannot read overlay HEAD"
+        } else {
+            "cannot read base HEAD"
+        };
+        self.head_bytes(overlay, failure)?
+            .map(git::text)
+            .transpose()
+    }
+    pub fn forward(&self, command: &str, args: &[String]) -> Result<i32> {
+        self.passthrough(std::iter::once(command).chain(args.iter().map(String::as_str)))
+    }
+    pub fn passthrough(&self, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<i32> {
+        Ok(self
             .interactive_cmd()
-            .current_dir(&self.cwd)
             .args(args)
-            .stdin(Stdio::inherit())
-            .stdout(Stdio::inherit())
-            .stderr(Stdio::inherit())
-            .status()?;
-        Ok(status.code().unwrap_or(1))
+            .status()?
+            .code()
+            .unwrap_or(1))
     }
     pub fn lock(&self) -> Result<File> {
         self.metadata_safe()?;
@@ -227,20 +257,19 @@ impl Repo {
         if let Some(marker) = self.base_operation()? {
             bail!("base operation in progress ({marker}); finish or abort it first");
         }
-        let sparse = git::output(
-            self.base_cmd()
-                .args(["config", "--bool", "core.sparseCheckout"]),
-            None,
-        )?;
+        let args = ["config", "--bool", "core.sparseCheckout"];
+        let sparse = self
+            .probe(false, &args)
+            .context("cannot read sparse checkout configuration")?;
         ensure!(
-            sparse.status.code() == Some(1) || sparse.status.success(),
-            "cannot read sparse checkout configuration"
-        );
-        ensure!(
-            sparse.stdout != b"true\n",
+            sparse.as_deref() != Some("true"),
             "sparse checkout is unsupported; disable it first"
         );
         Ok(())
+    }
+    pub fn require_mounted(&self) -> Result<()> {
+        self.assert_attached()?;
+        self.assert_no_sync()
     }
     pub fn assert_attached(&self) -> Result<()> {
         ensure!(
@@ -261,31 +290,51 @@ impl Repo {
     }
     pub fn manifest(&self) -> Result<Manifest> {
         let path = self.root.join(MANIFEST);
-        let manifest: Manifest = serde_json::from_slice(
+        Manifest::parse(
             &fs::read(&path)
                 .with_context(|| format!("cannot read {}; run doctor --fix", path.display()))?,
-        )?;
-        manifest.validate()?;
-        Ok(manifest)
+        )
     }
     pub fn save_manifest(&self, manifest: &Manifest) -> Result<()> {
         manifest.validate()?;
         let mut bytes = serde_json::to_vec_pretty(manifest)?;
         bytes.push(b'\n');
-        let snapshot = Snapshot {
-            mode: "100644".into(),
-            data: bytes,
-        };
-        crate::ops::rescue_index_before_replacing(self, MANIFEST, Some(&snapshot))?;
+        let snapshot = Snapshot::regular(bytes);
+        self.rescue_staged(MANIFEST, Some(&snapshot))?;
         atomic_write(&self.root.join(MANIFEST), &snapshot.data)?;
         self.stage(MANIFEST, &snapshot)
     }
+    pub fn validate_work(&self, work: &WorkingFiles) -> Result<()> {
+        for (path, value) in work {
+            self.validate_leaf(path)?;
+            if let Some(value) = value {
+                value.validate()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn working_files(&self, paths: impl IntoIterator<Item = String>) -> Result<WorkingFiles> {
+        paths
+            .into_iter()
+            .map(|path| {
+                let value = self.work(&path)?;
+                Ok((path, value))
+            })
+            .collect()
+    }
+
+    pub fn excludes_match(&self, expected: &[u8]) -> bool {
+        fs::read(self.common.join("info/exclude")).ok().as_deref() == Some(expected)
+    }
+    pub fn protect(&self, exclude: &[u8]) -> Result<()> {
+        atomic_write(&self.common.join("info/exclude"), exclude)
+    }
+    pub fn paths(&self, inputs: &[PathBuf]) -> Result<Vec<String>> {
+        inputs.iter().map(|input| self.path(input)).collect()
+    }
     pub fn relative_path(&self, input: &Path) -> Result<String> {
-        let absolute = if input.is_absolute() {
-            input.to_path_buf()
-        } else {
-            self.cwd.join(input)
-        };
+        let absolute = self.cwd.join(input);
         let mut normalized = PathBuf::new();
         for component in absolute.components() {
             if normalized.starts_with(&self.root)
@@ -316,7 +365,6 @@ impl Repo {
     }
     pub fn path(&self, input: &Path) -> Result<String> {
         let relative = self.relative_path(input)?;
-        validate_path(&relative)?;
         self.safe_path(&relative)?;
         Ok(relative)
     }
@@ -324,11 +372,11 @@ impl Repo {
         validate_path(path)?;
         self.assert_base_spelling(path)?;
         let absolute = self.root.join(path);
-        let mut parent = absolute.parent();
-        while let Some(dir) = parent {
-            if dir == self.root {
-                break;
-            }
+        for dir in absolute
+            .ancestors()
+            .skip(1)
+            .take_while(|dir| *dir != self.root)
+        {
             if let Ok(meta) = fs::symlink_metadata(dir) {
                 ensure!(
                     meta.is_dir() && !meta.file_type().is_symlink(),
@@ -341,20 +389,19 @@ impl Repo {
                 "nested repositories and submodules are unsupported at {}",
                 dir.display()
             );
-            parent = dir.parent();
         }
         // Unpopulated gitlinks still need checking. Decode only gitlink names, not
         // unrelated filenames in the base's raw index, and read this once per command.
         for tracked in self.gitlinks()? {
             ensure!(
-                !Path::new(&path_identity(path)).starts_with(path_identity(&tracked)),
+                !Path::new(&path_identity(path)).starts_with(path_identity(tracked)),
                 "submodules cannot be overlaid at {path:?}"
             );
         }
         Ok(absolute)
     }
     fn assert_base_spelling(&self, path: &str) -> Result<()> {
-        if self.base_spellings.borrow().is_none() {
+        let spellings = self.base_spellings.get_or_try_init(|| -> Result<_> {
             let mut spellings: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
             for tracked in self.index(false)?.into_keys() {
                 spellings
@@ -362,11 +409,9 @@ impl Repo {
                     .or_default()
                     .insert(tracked);
             }
-            *self.base_spellings.borrow_mut() = Some(spellings);
-        }
-        if let Some(spellings) = self.base_spellings.borrow().as_ref()
-            && let Some(aliases) = spellings.get(&path_identity(path))
-        {
+            Ok(spellings)
+        })?;
+        if let Some(aliases) = spellings.get(&path_identity(path)) {
             ensure!(
                 aliases.iter().all(|alias| alias == path),
                 "ambiguous path {path:?}; use the exact base index spelling {aliases:?}"
@@ -374,80 +419,54 @@ impl Repo {
         }
         Ok(())
     }
-    pub fn gitlinks(&self) -> Result<BTreeSet<String>> {
-        if let Some(paths) = self.gitlink_paths.borrow().as_ref() {
-            return Ok(paths.clone());
-        }
-        let bytes = self.base(["ls-files", "--stage", "-z"])?;
-        let mut paths = BTreeSet::new();
-        for record in bytes
-            .split(|byte| *byte == 0)
-            .filter(|record| record.starts_with(b"160000 "))
-        {
-            let tab = record
-                .iter()
-                .position(|byte| *byte == b'\t')
-                .context("invalid Git index record")?;
-            if let Ok(path) = std::str::from_utf8(&record[tab + 1..]) {
-                paths.insert(path.to_owned());
+    pub fn gitlinks(&self) -> Result<&BTreeSet<String>> {
+        self.gitlink_paths.get_or_try_init(|| {
+            let bytes = self.read_index(false, None)?;
+            let mut paths = BTreeSet::new();
+            for record in git::records(&bytes).filter(|r| r.starts_with(b"160000 ")) {
+                if let Ok(path) = str::from_utf8(git::fields(record, "invalid Git index record")?.1)
+                {
+                    paths.insert(path.to_owned());
+                }
             }
-        }
-        *self.gitlink_paths.borrow_mut() = Some(paths.clone());
-        Ok(paths)
+            Ok(paths)
+        })
     }
     pub fn index(&self, overlay: bool) -> Result<BTreeMap<String, (String, String)>> {
         let bytes = self.read_index(overlay, None)?;
         let mut result = BTreeMap::new();
-        for record in bytes
-            .split(|byte| *byte == 0)
-            .filter(|record| !record.is_empty())
-        {
-            let tab = record
-                .iter()
-                .position(|byte| *byte == b'\t')
-                .context("invalid Git index record")?;
-            let header = std::str::from_utf8(&record[..tab])?;
-            let mut fields = header.split_whitespace();
-            let mode = fields.next().context("index mode missing")?.to_owned();
-            let oid = fields.next().context("index oid missing")?.to_owned();
-            let stage = fields.next().context("index stage missing")?;
-            if stage != "0" {
+        for record in git::records(&bytes) {
+            let (header, raw) = git::fields(record, "invalid Git index record")?;
+            let (mode, oid, stage) = index_header(header)?;
+            if stage.context("index stage missing")? != "0" {
                 ensure!(
                     !overlay,
                     "unmerged overlay index; finish the Git operation first"
                 );
                 continue;
             }
-            let path = match String::from_utf8(record[tab + 1..].to_vec()) {
-                Ok(path) => path,
+            match str::from_utf8(raw) {
+                Ok(path) => {
+                    result.insert(path.to_owned(), (mode.into(), oid.into()));
+                }
                 Err(error) if overlay => return Err(error.into()),
-                Err(_) => continue,
-            };
-            result.insert(path, (mode, oid));
+                Err(_) => {}
+            }
         }
         Ok(result)
     }
     pub fn index_file(&self, path: &str, overlay: bool) -> Result<Option<(String, String)>> {
         let bytes = self.read_index(overlay, Some(path))?;
-        for record in bytes
-            .split(|byte| *byte == 0)
-            .filter(|record| !record.is_empty())
-        {
-            let tab = record
-                .iter()
-                .position(|byte| *byte == b'\t')
-                .context("invalid Git index record")?;
-            if &record[tab + 1..] != path.as_bytes() {
-                continue;
+        for record in git::records(&bytes) {
+            let (header, raw) = git::fields(record, "invalid Git index record")?;
+            if raw == path.as_bytes() {
+                let (mode, oid, stage) = index_header(header)?;
+                ensure!(
+                    stage == Some("0"),
+                    "unmerged index at {path:?}; finish the Git operation first"
+                );
+                return Ok(Some((mode.into(), oid.into())));
             }
-            let mut fields = std::str::from_utf8(&record[..tab])?.split_whitespace();
-            let mode = fields.next().context("index mode missing")?.to_owned();
-            let oid = fields.next().context("index oid missing")?.to_owned();
-            ensure!(
-                fields.next() == Some("0"),
-                "unmerged index at {path:?}; finish the Git operation first"
-            );
-            return Ok(Some((mode, oid)));
         }
         Ok(None)
     }
@@ -469,14 +488,9 @@ impl Repo {
             mask_parents.extend(parents(dir).map(|p| (path_identity(p), None)));
         }
         let index = self.read_index(false, None)?;
-        for row in index.split(|byte| *byte == 0).filter(|r| !r.is_empty()) {
-            let tab = row
-                .iter()
-                .position(|b| *b == b'\t')
-                .context("invalid base index record")?;
-            let raw = &row[tab + 1..];
+        for row in git::records(&index) {
+            let (header, raw) = git::fields(row, "invalid base index record")?;
             let path = String::from_utf8_lossy(raw);
-            let header = &row[..tab];
             if let Some(ancestor) = mask_parents.get_mut(&path_identity(&path)) {
                 ensure!(header.ends_with(b" 0"), "unmerged base index at {path:?}");
                 *ancestor = Some(
@@ -625,47 +639,68 @@ impl Repo {
         }
         Ok(())
     }
+    pub fn mounted_file(&self, path: &str, kind: Kind) -> Result<Option<Snapshot>> {
+        if kind == Kind::Delete {
+            Ok(None)
+        } else {
+            self.indexed(path, true)
+        }
+    }
     pub fn indexed(&self, path: &str, overlay: bool) -> Result<Option<Snapshot>> {
         let Some((mode, oid)) = self.index_file(path, overlay)? else {
             return Ok(None);
         };
-        ensure!(mode != "160000", "submodules are unsupported at {path:?}");
-        let data = self.read_object(path, overlay, &mode, &oid)?;
-        Ok(Some(Snapshot { mode, data }))
+        self.blob(path, overlay, mode, &oid).map(Some)
     }
-    pub fn committed(&self, path: &str) -> Result<Option<Snapshot>> {
-        let head = git::output(
-            self.overlay_cmd()
-                .args(["rev-parse", "--verify", "--quiet", "HEAD"]),
-            None,
-        )?;
-        if !head.status.success() {
-            ensure!(head.status.code() == Some(1), "cannot read overlay HEAD");
-            return Ok(None);
-        }
-        let bytes = self.overlay(["ls-tree", "-z", "HEAD", "--", path])?;
-        let Some(record) = bytes
-            .split(|byte| *byte == 0)
-            .find(|record| !record.is_empty())
-        else {
+    fn blob(&self, path: &str, overlay: bool, mode: String, oid: &str) -> Result<Snapshot> {
+        ensure!(mode != "160000", "submodules are unsupported at {path:?}");
+        let data = self.read_object(path, overlay, &mode, oid)?;
+        Ok(Snapshot { mode, data })
+    }
+    pub fn tree_snapshot(&self, path: &str, overlay: bool) -> Result<Option<Snapshot>> {
+        let bytes = if overlay {
+            if self.head(true)?.is_none() {
+                return Ok(None);
+            }
+            self.overlay(["ls-tree", "-z", "HEAD", "--", path])?
+        } else {
+            if !self.base_head_exists()? {
+                return self.indexed(path, false);
+            }
+            self.base_tree_entry(path)?
+        };
+        // Empty stdout is an absent base path. An empty record is malformed.
+        ensure!(overlay || bytes.first() != Some(&0), "invalid tree record");
+        let Some(record) = git::records(&bytes).next() else {
             return Ok(None);
         };
-        let tab = record
-            .iter()
-            .position(|byte| *byte == b'\t')
-            .context("invalid Git tree record")?;
-        let mut fields = std::str::from_utf8(&record[..tab])?.split_whitespace();
-        let mode = fields.next().context("missing tree mode")?.to_owned();
-        let object_type = fields.next();
-        if object_type == Some("tree") {
+        let (invalid, missing_mode, missing_oid) = if overlay {
+            (
+                "invalid Git tree record",
+                "missing tree mode",
+                "missing tree oid",
+            )
+        } else {
+            (
+                "invalid tree record",
+                "tree mode missing",
+                "tree oid missing",
+            )
+        };
+        let mut fields = str::from_utf8(git::fields(record, invalid)?.0)?.split_whitespace();
+        let mode = fields.next().context(missing_mode)?;
+        let kind = fields.next();
+        if kind == Some("tree") && (overlay || self.file_or_directory(path)) {
             return Ok(None);
         }
-        ensure!(object_type == Some("blob"), "not a blob at {path:?}");
-        let oid = fields.next().context("missing tree oid")?;
-        let snapshot = Snapshot {
-            mode,
-            data: self.overlay(["cat-file", "blob", oid])?,
-        };
+        if kind != Some("blob") {
+            if overlay {
+                bail!("not a blob at {path:?}");
+            }
+            bail!("base path {path:?} is not a file");
+        }
+        let oid = fields.next().context(missing_oid)?;
+        let snapshot = self.blob(path, overlay, mode.into(), oid)?;
         snapshot.validate()?;
         Ok(Some(snapshot))
     }
@@ -683,34 +718,81 @@ impl Repo {
         let mut missing = false;
         for component in Path::new(path).components() {
             prefix.push(component.as_os_str());
-            match fs::symlink_metadata(&prefix) {
-                Ok(metadata) if !missing && metadata.is_dir() => {
+            match optional(fs::symlink_metadata(&prefix))? {
+                Some(metadata) if !missing && metadata.is_dir() => {
                     existing_parent.clone_from(&prefix);
                 }
-                Ok(_) => {}
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => missing = true,
-                Err(error) => return Err(error.into()),
+                Some(_) => {}
+                None => missing = true,
             }
             if missing {
                 // A missing ancestor can mask an invalid later filename. Probe the
                 // same component on its filesystem without creating any directories.
-                match fs::symlink_metadata(existing_parent.join(component.as_os_str())) {
-                    Ok(_) => {}
-                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                    Err(error) => return Err(error.into()),
-                }
+                optional(fs::symlink_metadata(
+                    existing_parent.join(component.as_os_str()),
+                ))?;
             }
         }
         Ok(())
     }
+    pub fn overlay_snapshots(
+        &self,
+        validate: bool,
+    ) -> Result<impl Iterator<Item = Result<(String, Snapshot)>> + '_> {
+        // Freeze the path, mode and object IDs in one listing. Read large blobs
+        // one at a time from those IDs, even if a later Git command stages edits.
+        Ok(self
+            .index(true)?
+            .into_iter()
+            .map(move |(path, (mode, oid))| {
+                let value = self.blob(&path, true, mode, &oid)?;
+                if validate {
+                    value.validate()?;
+                }
+                Ok((path, value))
+            }))
+    }
+    pub fn restore_objects(
+        &self,
+        original: &BTreeMap<String, Snapshot>,
+        current: impl Iterator<Item = Result<(String, Snapshot)>>,
+    ) -> Result<()> {
+        for item in current {
+            let (path, value) = item?;
+            if original.get(&path) != Some(&value) {
+                self.rescue(&path, &value)?;
+            }
+        }
+        for value in original.values() {
+            self.store_blob(&value.data)?;
+        }
+        Ok(())
+    }
+    pub fn store_blob(&self, data: &[u8]) -> Result<Vec<u8>> {
+        git::checked(
+            self.overlay_cmd().args(["hash-object", "-w", "--stdin"]),
+            Some(data),
+        )
+    }
+    pub fn rescue_staged(&self, path: &str, replacement: Option<&Snapshot>) -> Result<()> {
+        if let Some(saved) = self.indexed(path, true)?
+            && replacement != Some(&saved)
+            && self.tree_snapshot(path, true)?.as_ref() != Some(&saved)
+        {
+            self.rescue(path, &saved)?;
+        }
+        Ok(())
+    }
+    pub fn restage(&self, path: &str, replacement: Option<&Snapshot>) -> Result<()> {
+        self.rescue_staged(path, replacement)?;
+        match replacement {
+            Some(value) => self.stage(path, value),
+            None => self.unstage_path(path),
+        }
+    }
     pub fn stage(&self, path: &str, value: &Snapshot) -> Result<()> {
         value.validate()?;
-        let output = git::output(
-            self.overlay_cmd().args(["hash-object", "-w", "--stdin"]),
-            Some(&value.data),
-        )?;
-        git::check(&output)?;
-        let oid = git::text(output.stdout)?;
+        let oid = git::text(self.store_blob(&value.data)?)?;
         self.overlay([
             "update-index",
             "--add",
@@ -725,47 +807,49 @@ impl Repo {
         self.overlay(["update-index", "--force-remove", "--", path])?;
         Ok(())
     }
+    pub fn flag_bytes(&self, index: Option<&Path>) -> Result<Vec<u8>> {
+        let mut command = self.base_cmd();
+        if let Some(index) = index {
+            command.env("GIT_INDEX_FILE", index);
+        }
+        git::checked(command.args(["ls-files", "-v", "-z"]), None)
+    }
     pub fn set_base_flags<'a>(
         &self,
-        updates: impl IntoIterator<Item = (&'a str, bool, bool)>,
+        updates: impl IntoIterator<Item = (&'a str, git::IndexFlags)>,
     ) -> Result<()> {
-        let wanted: BTreeMap<_, _> = updates.into_iter().map(|(p, s, a)| (p, (s, a))).collect();
+        let wanted: BTreeMap<_, _> = updates.into_iter().collect();
         if wanted.is_empty() {
             return Ok(());
         }
-        let flags = self.base(["ls-files", "-v", "-z"])?;
+        let flags = self.flag_bytes(None)?;
         let mut buckets: [Vec<u8>; 4] = Default::default();
-        for row in flags.split(|byte| *byte == 0).filter(|row| !row.is_empty()) {
-            let Some(path) = row.get(2..).and_then(|b| std::str::from_utf8(b).ok()) else {
+        for (path, flag) in git::flag_records(&flags) {
+            let Some(want) = wanted.get(path) else {
                 continue;
             };
-            let Some(&(want_skip, want_assume)) = wanted.get(path) else {
-                continue;
-            };
-            if row[0].is_ascii_lowercase() != want_assume {
-                let buf = &mut buckets[usize::from(want_assume)];
+            let current = git::IndexFlags::from(flag);
+            if current.assume != want.assume {
+                let buf = &mut buckets[usize::from(want.assume)];
                 buf.extend_from_slice(path.as_bytes());
                 buf.push(0);
             }
-            if row[0].eq_ignore_ascii_case(&b'S') != want_skip {
-                let buf = &mut buckets[2 + usize::from(!want_skip)];
+            if current.skip != want.skip {
+                let buf = &mut buckets[2 + usize::from(!want.skip)];
                 buf.extend_from_slice(path.as_bytes());
                 buf.push(0);
             }
         }
-        let options = [
-            "--no-assume-unchanged",
-            "--assume-unchanged",
-            "--skip-worktree",
-            "--no-skip-worktree",
-        ];
+        let [no_assume, assume] = git::IndexFlags::ASSUME;
+        let [no_skip, skip] = git::IndexFlags::SKIP;
+        let options = [no_assume, assume, skip, no_skip];
         for (option, input) in options.into_iter().zip(buckets) {
             if !input.is_empty() {
-                git::check(&git::output(
+                git::checked(
                     self.base_cmd()
                         .args(["update-index", option, "-z", "--stdin"]),
                     Some(&input),
-                )?)?;
+                )?;
             }
         }
         Ok(())
@@ -775,7 +859,11 @@ impl Repo {
         paths: impl IntoIterator<Item = &'a str>,
         hide: bool,
     ) -> Result<()> {
-        self.set_base_flags(paths.into_iter().map(|path| (path, hide, false)))
+        let flags = git::IndexFlags {
+            skip: hide,
+            assume: false,
+        };
+        self.set_base_flags(paths.into_iter().map(|path| (path, flags)))
     }
     pub fn skip(&self, path: &str, hide: bool) -> Result<()> {
         self.skip_many([path], hide)
@@ -798,6 +886,14 @@ impl Repo {
             "base has staged changes at {path:?}; commit or unstage them first"
         );
         Ok(())
+    }
+    pub fn upstream_changes(&self, manifest: &Manifest, upstream: &str) -> Result<Vec<String>> {
+        let bytes = self.base(["diff", "--name-only", "-z", &format!("HEAD..{upstream}")])?;
+        Ok(git::records(&bytes)
+            .filter_map(|p| str::from_utf8(p).ok())
+            .filter(|path| manifest.manages_tracked(path))
+            .map(str::to_owned)
+            .collect())
     }
     pub fn staged_masked_files(&self, manifest: &Manifest) -> Result<BTreeSet<String>> {
         if !manifest.has_masks() {
@@ -841,6 +937,26 @@ impl Repo {
                 owned || (*flag != b'S' && !flag.is_ascii_lowercase()),
                 "base index flags at {path:?} are unowned; clear them explicitly first"
             );
+        }
+        Ok(())
+    }
+    pub fn replace_managed(
+        &self,
+        manifest: &Manifest,
+        path: &str,
+        value: Option<&Snapshot>,
+        backup: bool,
+        force: bool,
+    ) -> Result<()> {
+        self.replace(path, value, backup, force)?;
+        if value.is_none() {
+            self.prune_masked(manifest, path)?;
+        }
+        Ok(())
+    }
+    pub fn prune_masked(&self, manifest: &Manifest, path: &str) -> Result<()> {
+        if let Some(root) = manifest.opaque_directory(path) {
+            self.prune_parents(path, root)?;
         }
         Ok(())
     }
@@ -918,20 +1034,13 @@ impl Repo {
         let directory = self.backup_dir()?;
         atomic_write(&directory.join("path"), path.as_bytes())?;
         // Store links as bytes, never as a live symlink into a user's tree.
-        atomic_write(
-            &directory.join("snapshot.json"),
-            &serde_json::to_vec(value)?,
-        )?;
+        write_json(&directory.join("snapshot.json"), value)?;
         atomic_write(&directory.join("content"), &value.data)?;
         recovery_metadata(
             &directory,
             path,
             "replaced local content",
-            if value.mode == "120000" {
-                "symlink"
-            } else {
-                "file"
-            },
+            value.file_type(),
             &value.mode,
         )?;
         eprintln!("backed up {path:?} to {}", directory.display());
@@ -939,6 +1048,12 @@ impl Repo {
     }
 }
 
+pub fn unix_seconds() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .context("system clock precedes Unix epoch")?
+        .as_secs())
+}
 fn recovery_metadata(
     directory: &Path,
     original_path: &str,
@@ -946,10 +1061,7 @@ fn recovery_metadata(
     original_type: &str,
     original_mode: &str,
 ) -> Result<()> {
-    let timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .context("system clock precedes Unix epoch")?
-        .as_secs();
+    let timestamp = unix_seconds()?;
     let recovery = serde_json::json!({
         "timestamp_unix": timestamp,
         "original_path": original_path,
@@ -967,12 +1079,10 @@ fn recovery_metadata(
 pub fn leaf_metadata(root: &Path, path: &str) -> Result<Option<fs::Metadata>> {
     // A leaf below a regular file or symlink has no entry in this worktree.
     for component in parents(path).chain([path]) {
-        match fs::symlink_metadata(root.join(component)) {
-            Ok(meta) if component == path => return Ok(Some(meta)),
-            Ok(meta) if meta.is_dir() => {}
-            Ok(_) => return Ok(None),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(error) => return Err(error.into()),
+        match optional(fs::symlink_metadata(root.join(component)))? {
+            Some(meta) if component == path => return Ok(Some(meta)),
+            Some(meta) if meta.is_dir() => {}
+            _ => return Ok(None),
         }
     }
     Ok(None)
@@ -986,14 +1096,12 @@ pub fn ensure_not_symlink(path: &Path) -> Result<()> {
     let mut checked = PathBuf::new();
     for component in absolute.components() {
         checked.push(component.as_os_str());
-        match fs::symlink_metadata(&checked) {
-            Ok(metadata) => ensure!(
+        if let Some(metadata) = optional(fs::symlink_metadata(&checked))? {
+            ensure!(
                 !metadata.file_type().is_symlink() || trusted_platform_alias(&checked),
                 "refusing symlink at {}",
                 checked.display()
-            ),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+            );
         }
     }
     Ok(())
@@ -1067,6 +1175,23 @@ fn ensure_metadata_tree(directory: &Path) -> Result<()> {
     }
     Ok(())
 }
+pub fn optional<T>(result: std::io::Result<T>) -> Result<Option<T>> {
+    match result {
+        Ok(value) => Ok(Some(value)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.into()),
+    }
+}
+pub fn optional_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
+    optional(fs::read(path))
+}
+pub fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+pub fn write_json(path: &Path, value: &impl serde::Serialize) -> Result<()> {
+    atomic_write(path, &serde_json::to_vec(value)?)
+}
+
 pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     ensure_not_symlink(path)?;
     let parent = path.parent().context("file has no parent")?;
@@ -1080,10 +1205,8 @@ pub fn atomic_write(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 pub fn read_snapshot(path: &Path) -> Result<Option<Snapshot>> {
-    let meta = match fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+    let Some(meta) = optional(fs::symlink_metadata(path))? else {
+        return Ok(None);
     };
     if meta.file_type().is_symlink() {
         return Ok(Some(Snapshot {
@@ -1132,4 +1255,13 @@ pub fn write_snapshot(path: &Path, value: &Snapshot) -> Result<()> {
         temporary.persist(path)?;
     }
     Ok(())
+}
+
+fn index_header(header: &[u8]) -> Result<(&str, &str, Option<&str>)> {
+    let mut fields = str::from_utf8(header)?.split_whitespace();
+    Ok((
+        fields.next().context("index mode missing")?,
+        fields.next().context("index oid missing")?,
+        fields.next(),
+    ))
 }

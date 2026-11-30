@@ -6,7 +6,7 @@ use std::{
     process::{Command, Output, Stdio},
 };
 
-fn scoped_command(cwd: &Path) -> Command {
+pub fn scoped_command(cwd: &Path) -> Command {
     let mut command = Command::new("git");
     command.current_dir(cwd);
     // Repository context inherited from another Git invocation must not retarget us.
@@ -49,11 +49,6 @@ pub fn command(cwd: &Path) -> Command {
         "core.precomposeunicode=false",
     ]);
     command
-}
-
-pub fn interactive_command(cwd: &Path) -> Command {
-    // User commands retain ordinary Git options, diff helpers and terminal prompts.
-    scoped_command(cwd)
 }
 
 const INDEX_LOCK_BACKOFF_MS: [u64; 5] = [15, 30, 60, 120, 200];
@@ -114,14 +109,14 @@ pub fn check(output: &Output) -> Result<()> {
     }
     Ok(())
 }
-pub fn run<I, S>(cwd: &Path, args: I) -> Result<Vec<u8>>
-where
-    I: IntoIterator<Item = S>,
-    S: AsRef<OsStr>,
-{
-    let out = output(command(cwd).args(args), None)?;
+pub fn checked(cmd: &mut Command, input: Option<&[u8]>) -> Result<Vec<u8>> {
+    let out = output(cmd, input)?;
     check(&out)?;
     Ok(out.stdout)
+}
+
+pub fn run(cwd: &Path, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<Vec<u8>> {
+    checked(command(cwd).args(args), None)
 }
 pub fn text(data: Vec<u8>) -> Result<String> {
     let mut text = String::from_utf8(data)?;
@@ -131,4 +126,47 @@ pub fn text(data: Vec<u8>) -> Result<String> {
         text.pop();
     }
     Ok(text)
+}
+
+pub fn records(bytes: &[u8]) -> impl Iterator<Item = &[u8]> {
+    bytes
+        .split(|byte| *byte == 0)
+        .filter(|record| !record.is_empty())
+}
+pub fn fields<'a>(record: &'a [u8], invalid: &'static str) -> Result<(&'a [u8], &'a [u8])> {
+    let tab = record
+        .iter()
+        .position(|&byte| byte == b'\t')
+        .context(invalid)?;
+    Ok((&record[..tab], &record[tab + 1..]))
+}
+/// Flags encoded by the tag in Git's ls-files -v output.
+#[derive(Clone, Copy, serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct IndexFlags {
+    pub skip: bool,
+    pub assume: bool,
+}
+impl From<u8> for IndexFlags {
+    fn from(tag: u8) -> Self {
+        Self {
+            skip: tag.eq_ignore_ascii_case(&b'S'),
+            assume: tag.is_ascii_lowercase(),
+        }
+    }
+}
+impl IndexFlags {
+    pub const ASSUME: [&str; 2] = ["--no-assume-unchanged", "--assume-unchanged"];
+    pub const SKIP: [&str; 2] = ["--no-skip-worktree", "--skip-worktree"];
+    pub fn options(self) -> [&'static str; 2] {
+        [
+            Self::SKIP[usize::from(self.skip)],
+            Self::ASSUME[usize::from(self.assume)],
+        ]
+    }
+}
+
+pub fn flag_records(bytes: &[u8]) -> impl Iterator<Item = (&str, u8)> {
+    records(bytes)
+        .filter_map(|record| Some((std::str::from_utf8(record.get(2..)?).ok()?, record[0])))
 }

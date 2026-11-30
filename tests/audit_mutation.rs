@@ -1,127 +1,101 @@
+mod support;
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs,
-        io::Write as _,
-        os::unix::{fs::PermissionsExt as _, process::ExitStatusExt as _},
-        path::{Path, PathBuf},
-        process::{Command, Output, Stdio},
-    };
-    use tempfile::TempDir;
-
-    struct Sandbox {
-        temporary: TempDir,
-        root: PathBuf,
+    use crate::support::assert_file;
+    use crate::support::{OutputExt as _, Sandbox};
+    use std::{fs, os::unix::process::ExitStatusExt as _, path::Path, process::Output};
+    fn interrupted_repo() -> Sandbox {
+        Sandbox::new(&[("base", b"base\n")])
+            .without_transports()
+            .initialized()
     }
     impl Sandbox {
-        fn new() -> Self {
-            let temporary = tempfile::tempdir().unwrap();
-            let root = temporary.path().join("base");
-            fs::create_dir(&root).unwrap();
-            let sandbox = Self { temporary, root };
-            sandbox.git(&["init", "--initial-branch=main"]);
-            fs::write(sandbox.root.join("base"), b"base\n").unwrap();
-            sandbox.git(&["add", "--all"]);
-            sandbox.git(&["commit", "-m", "base"]);
-            sandbox.cli(&["init"], 0);
-            sandbox
-        }
-        fn command(&self, executable: &str) -> Command {
-            let mut command = Command::new(executable);
-            command
-                .current_dir(&self.root)
-                .env_clear()
-                .env("PATH", std::env::var_os("PATH").unwrap())
-                .env("HOME", self.temporary.path())
-                .env("TMPDIR", self.temporary.path())
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_SYSTEM", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_AUTHOR_NAME", "Mutation Test")
-                .env("GIT_AUTHOR_EMAIL", "mutation@example.invalid")
-                .env("GIT_COMMITTER_NAME", "Mutation Test")
-                .env("GIT_COMMITTER_EMAIL", "mutation@example.invalid")
-                .env("GIT_CONFIG_COUNT", "1")
-                .env("GIT_CONFIG_KEY_0", "protocol.allow")
-                .env("GIT_CONFIG_VALUE_0", "never");
-            command
-        }
-        fn checked(&self, executable: &str, arguments: &[&str], code: i32) -> Output {
-            let output = self.command(executable).args(arguments).output().unwrap();
-            assert_code(&output, arguments, code);
-            output
-        }
-        fn git(&self, arguments: &[&str]) -> Output {
-            self.checked("git", arguments, 0)
-        }
-        fn cli(&self, arguments: &[&str], code: i32) -> Output {
-            self.checked(env!("CARGO_BIN_EXE_overgit"), arguments, code)
-        }
         fn cli_at(&self, directory: &Path, arguments: &[&str], code: i32) -> Output {
-            let output = self
-                .command(env!("CARGO_BIN_EXE_overgit"))
-                .current_dir(directory)
-                .args(arguments)
-                .output()
-                .unwrap();
-            assert_code(&output, arguments, code);
-            output
+            crate::support::checked(
+                self.command(crate::support::OVERGIT)
+                    .current_dir(directory)
+                    .args(arguments),
+                code,
+            )
         }
         fn injected(&self, arguments: &[&str], mode: &str) -> Output {
-            let binaries = self.temporary.path().join("bin");
-            fs::create_dir(&binaries).unwrap();
-            let real_git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-                .map(|path| path.join("git"))
-                .find(|path| path.is_file())
-                .unwrap();
-            let wrapper = binaries.join("git");
-            fs::write(&wrapper, b"#!/bin/sh\ncase \"$*\" in\n  *\"update-index --add --cacheinfo\"*)\n    if [ ! -e \"$AUDIT_ONCE\" ]; then\n      touch \"$AUDIT_ONCE\"\n      \"$AUDIT_REAL_GIT\" \"$@\" || exit $?\n      if [ \"$AUDIT_MODE\" = kill ]; then kill -KILL \"$PPID\"; exit 0; fi\n      : > \"$AUDIT_ROOT/.overgit/.git/index.lock\"\n      exit 1\n    fi\n    ;;\nesac\nexec \"$AUDIT_REAL_GIT\" \"$@\"\n").unwrap();
-            fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
-            let path = std::env::join_paths(
-                std::iter::once(binaries)
-                    .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
+            self.wrapped_cli(
+                r#"
+case "$*" in *"update-index --add --cacheinfo"*)
+    if [ ! -e "$AUDIT_ONCE" ]; then
+        touch "$AUDIT_ONCE"
+        "$REAL_GIT" "$@" || exit $?
+        if [ "$AUDIT_MODE" = kill ]; then kill -KILL "$PPID"; exit 0; fi
+        : > "$AUDIT_ROOT/.overgit/.git/index.lock"
+        exit 1
+    fi ;;
+esac"#,
             )
-            .unwrap();
-            self.command(env!("CARGO_BIN_EXE_overgit"))
-                .args(arguments)
-                .env("PATH", path)
-                .env("AUDIT_REAL_GIT", real_git)
-                .env("AUDIT_ONCE", self.temporary.path().join("injected"))
-                .env("AUDIT_ROOT", &self.root)
-                .env("AUDIT_MODE", mode)
-                .output()
-                .unwrap()
+            .args(arguments)
+            .env("AUDIT_ONCE", self.temporary.path().join("injected"))
+            .env("AUDIT_ROOT", &self.root)
+            .env("AUDIT_MODE", mode)
+            .output()
+            .unwrap()
         }
     }
-    fn assert_code(output: &Output, arguments: &[&str], code: i32) {
-        assert_eq!(
-            output.status.code(),
-            Some(code),
-            "{arguments:?}\n{}\n{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
+    #[test]
+    fn rollback_keeps_concurrent_staging_during_capture() {
+        let sandbox = Sandbox::new(&[]).initialized();
+        sandbox.commit_file("held", b"original", "overlay");
+        sandbox.write("fresh", b"new addition");
+        let prior = String::from_utf8(sandbox.overlay("rev-parse :held")).unwrap();
+        let staged = b"independent staged bytes";
+        let oid =
+            String::from_utf8(sandbox.overlay_input(&["hash-object", "-w", "--stdin"], staged))
+                .unwrap();
+        let once = sandbox.temporary.path().join("staged");
+        let output = sandbox
+            .wrapped_cli(
+                r#"
+case " $* " in
+    *" cat-file blob $PRIOR "*)
+        if [ ! -e "$ONCE" ]; then
+            touch "$ONCE"
+            "$REAL_GIT" update-index --add --cacheinfo "100644,$INCOMING,held" || exit $?
+        fi ;;
+    *" update-index --add --cacheinfo "*)
+        if [ -e "$ONCE" ]; then
+            "$REAL_GIT" "$@" || exit $?
+            kill -KILL "$PPID"
+            exit 0
+        fi ;;
+esac"#,
+            )
+            .env("PRIOR", prior.trim())
+            .env("INCOMING", oid.trim())
+            .env("ONCE", &once)
+            .args(["add", "fresh"])
+            .output()
+            .unwrap();
+        assert!(once.exists());
+        assert_eq!(output.status.signal(), Some(9));
+        assert!(sandbox.root.join(".overgit/local/mutation.json").is_file());
+        sandbox.run("doctor --fix");
+        assert_eq!(sandbox.overlay("show :held"), staged);
+        assert!(sandbox.overlay("ls-files -- fresh").is_empty());
+        sandbox.assert_file("fresh", b"new addition");
+        assert!(!sandbox.root.join(".overgit/local/mutation.json").exists());
     }
 
     #[test]
     fn replacing_manifest_rescues_staged_only_fork_and_whiteout_after_gc() {
-        let sandbox = Sandbox::new();
+        let sandbox = interrupted_repo();
         let path = sandbox.root.join(".overgit/manifest.json");
         let original = fs::read(&path).unwrap();
         let staged = br#"{"version":2,"entries":{"lost-whiteout":{"kind":"delete","base":{"mode":"100644","data":"dW5pcXVlIGZvcmsgYnl0ZXM="}}}}"#;
         fs::write(&path, staged).unwrap();
-        sandbox.cli(&["git", "add", ".overgit/manifest.json"], 0);
-        let oid = String::from_utf8(
-            sandbox
-                .cli(&["git", "rev-parse", ":.overgit/manifest.json"], 0)
-                .stdout,
-        )
-        .unwrap();
+        sandbox.overlay("add .overgit/manifest.json");
+        let oid = String::from_utf8(sandbox.overlay("rev-parse :.overgit/manifest.json")).unwrap();
         fs::write(&path, original).unwrap();
-        fs::write(sandbox.root.join("new"), b"new\n").unwrap();
-        sandbox.cli(&["add", "new"], 0);
+        sandbox.own_file("new", b"new\n");
         assert!(!sandbox.root.join(".overgit/local/mutation.json").exists());
-        sandbox.cli(&["git", "gc", "--prune=now"], 0);
+        sandbox.overlay("gc --prune=now");
         sandbox.cli(&["git", "cat-file", "-e", oid.trim()], 1);
         let rescued = fs::read_dir(sandbox.root.join(".overgit/local/backups"))
             .unwrap()
@@ -138,8 +112,8 @@ mod tests {
 
     #[test]
     fn recovery_rescues_staged_only_content_added_after_an_interrupted_mutation() {
-        let sandbox = Sandbox::new();
-        fs::write(sandbox.root.join("private"), b"original unstaged bytes\n").unwrap();
+        let sandbox = interrupted_repo();
+        sandbox.write("private", b"original unstaged bytes\n");
         let failure = sandbox.injected(&["add", "private"], "fail");
         assert_eq!(failure.status.code(), Some(1));
         assert!(sandbox.root.join(".overgit/local/mutation.json").is_file());
@@ -147,22 +121,12 @@ mod tests {
         // exists only in the index, without creating its worktree file.
         fs::remove_file(sandbox.root.join(".overgit/.git/index.lock")).unwrap();
         let staged = b"external staged-only after failure\n";
-        let mut child = sandbox
-            .command("git")
-            .args(["--git-dir=.overgit/.git", "hash-object", "-w", "--stdin"])
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(staged).unwrap();
-        let output = child.wait_with_output().unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let oid = String::from_utf8(output.stdout).unwrap();
+        let oid = String::from_utf8(sandbox.git_input(
+            &["--git-dir=.overgit/.git"],
+            &["hash-object", "-w", "--stdin"],
+            staged,
+        ))
+        .unwrap();
         sandbox.git(&[
             "--git-dir=.overgit/.git",
             "update-index",
@@ -173,8 +137,8 @@ mod tests {
             "later-staged",
         ]);
         assert!(!sandbox.root.join("later-staged").exists());
-        sandbox.cli(&["doctor", "--fix"], 0);
-        sandbox.git(&["--git-dir=.overgit/.git", "gc", "--prune=now"]);
+        sandbox.run("doctor --fix");
+        sandbox.git("--git-dir=.overgit/.git gc --prune=now");
         let mut rescued = false;
         for entry in fs::read_dir(sandbox.root.join(".overgit/local/backups")).unwrap() {
             let directory = entry.unwrap().path();
@@ -187,126 +151,65 @@ mod tests {
             rescued,
             "rollback must preserve staged bytes, not only raw index references"
         );
-        assert_eq!(
-            fs::read(sandbox.root.join("private")).unwrap(),
-            b"original unstaged bytes\n"
-        );
+        sandbox.assert_file("private", b"original unstaged bytes\n");
         assert!(!sandbox.root.join(".overgit/local/mutation.json").exists());
     }
 
     #[test]
-    fn interrupted_opaque_rm_restores_files_flags_and_previous_whiteouts() {
-        let sandbox = Sandbox::new();
-        let root = &sandbox.root;
-        fs::create_dir_all(root.join("dir/nested")).unwrap();
-        fs::write(root.join("dir/nested/base"), b"base child").unwrap();
-        fs::create_dir(root.join("dir/empty")).unwrap();
-        fs::write(root.join("dir/empty/whiteout"), b"previous whiteout").unwrap();
-        sandbox.git(&["add", "dir"]);
-        sandbox.git(&["commit", "-m", "base directory"]);
-        sandbox.cli(&["rm", "dir/empty/whiteout"], 0);
-        fs::write(root.join("dir/private"), b"private child").unwrap();
-        sandbox.cli(&["add", "dir/private"], 0);
-        let manifest = fs::read(root.join(".overgit/manifest.json")).unwrap();
-        let flags = sandbox.git(&["ls-files", "-v", "-z"]).stdout;
-        let overlay = sandbox.cli(&["git", "ls-files", "--stage", "-z"], 0).stdout;
-        assert_eq!(
-            sandbox.injected(&["rm", "dir"], "kill").status.signal(),
-            Some(9)
-        );
-        assert!(!root.join("dir").exists());
-        sandbox.cli(&["doctor", "--fix"], 0);
-        assert_eq!(
-            fs::read(root.join("dir/nested/base")).unwrap(),
-            b"base child"
-        );
-        assert_eq!(
-            fs::read(root.join("dir/private")).unwrap(),
-            b"private child"
-        );
-        assert!(root.join("dir/empty").is_dir());
-        assert!(!root.join("dir/empty/whiteout").exists());
-        assert_eq!(
-            fs::read(root.join(".overgit/manifest.json")).unwrap(),
-            manifest
-        );
-        assert_eq!(sandbox.git(&["ls-files", "-v", "-z"]).stdout, flags);
-        assert_eq!(
-            sandbox.cli(&["git", "ls-files", "--stage", "-z"], 0).stdout,
-            overlay
-        );
-        assert!(!root.join(".overgit/local/mutation.json").exists());
-    }
-
-    #[test]
-    fn interrupted_pattern_rm_restores_files_flags_and_previous_whiteouts() {
-        let sandbox = Sandbox::new();
-        let root = &sandbox.root;
-        fs::create_dir_all(root.join("a/b")).unwrap();
-        fs::write(root.join("SPEC.md"), b"root spec").unwrap();
-        fs::write(root.join("a/b/SPEC.md"), b"nested spec").unwrap();
-        sandbox.git(&["add", "SPEC.md", "a/b/SPEC.md"]);
-        sandbox.git(&["commit", "-m", "add specs"]);
-        sandbox.cli(&["rm", "SPEC.md"], 0);
-        let manifest = fs::read(root.join(".overgit/manifest.json")).unwrap();
-        let flags = sandbox.git(&["ls-files", "-v", "-z"]).stdout;
-        let overlay = sandbox.cli(&["git", "ls-files", "--stage", "-z"], 0).stdout;
-        assert_eq!(
-            sandbox
-                .injected(&["rm", "--pattern", "SPEC.md"], "kill")
-                .status
-                .signal(),
-            Some(9)
-        );
-        assert!(!root.join("a/b/SPEC.md").exists());
-        sandbox.cli(&["doctor", "--fix"], 0);
-        assert!(!root.join("SPEC.md").exists());
-        assert_eq!(fs::read(root.join("a/b/SPEC.md")).unwrap(), b"nested spec");
-        assert_eq!(
-            fs::read(root.join(".overgit/manifest.json")).unwrap(),
-            manifest
-        );
-        assert_eq!(sandbox.git(&["ls-files", "-v", "-z"]).stdout, flags);
-        assert_eq!(
-            sandbox.cli(&["git", "ls-files", "--stage", "-z"], 0).stdout,
-            overlay
-        );
-        assert!(!root.join(".overgit/local/mutation.json").exists());
+    fn interrupted_masks_restore_files_flags_directories_and_previous_whiteouts() {
+        for command in [&["rm", "dir"][..], &["rm", "--pattern", "SPEC.md"]] {
+            let sandbox = Sandbox::new(&[
+                ("SPEC.md", b"root spec"),
+                ("dir/nested/SPEC.md", b"base child"),
+                ("dir/empty/SPEC.md", b"previous whiteout"),
+            ])
+            .without_transports()
+            .initialized();
+            sandbox.run("rm SPEC.md dir/empty/SPEC.md");
+            sandbox.own_file("dir/private", b"private child");
+            let before = sandbox.ownership_state();
+            assert_eq!(sandbox.injected(command, "kill").status.signal(), Some(9));
+            if command.len() == 2 {
+                sandbox.assert_paths(&[], &["dir"]);
+            } else {
+                sandbox.assert_paths(&["dir/private"], &["dir/nested/SPEC.md", "SPEC.md"]);
+            }
+            sandbox.run("doctor --fix");
+            sandbox.assert_file("dir/nested/SPEC.md", b"base child");
+            sandbox.assert_file("dir/private", b"private child");
+            assert!(sandbox.root.join("dir/empty").is_dir());
+            sandbox.assert_paths(
+                &[],
+                &[
+                    "SPEC.md",
+                    "dir/empty/SPEC.md",
+                    ".overgit/local/mutation.json",
+                ],
+            );
+            assert_eq!(sandbox.ownership_state(), before, "{command:?}");
+        }
     }
 
     #[test]
     fn killed_mid_add_can_recover_without_losing_original_bytes() {
-        let sandbox = Sandbox::new();
-        let before_index = fs::read(sandbox.root.join(".overgit/.git/index")).unwrap();
-        let before_manifest = fs::read(sandbox.root.join(".overgit/manifest.json")).unwrap();
-        fs::write(
-            sandbox.root.join("private"),
-            b"original bytes before SIGKILL\n",
-        )
-        .unwrap();
+        let sandbox = interrupted_repo();
+        let before_index = sandbox.read(".overgit/.git/index");
+        let before_manifest = sandbox.read(".overgit/manifest.json");
+        sandbox.write("private", b"original bytes before SIGKILL\n");
         let killed = sandbox.injected(&["add", "private"], "kill");
         assert_eq!(killed.status.signal(), Some(9));
         assert!(sandbox.root.join(".overgit/local/mutation.json").is_file());
-        sandbox.cli(&["doctor", "--fix"], 0);
-        assert_eq!(
-            fs::read(sandbox.root.join("private")).unwrap(),
-            b"original bytes before SIGKILL\n"
-        );
-        assert_eq!(
-            fs::read(sandbox.root.join(".overgit/.git/index")).unwrap(),
-            before_index
-        );
-        assert_eq!(
-            fs::read(sandbox.root.join(".overgit/manifest.json")).unwrap(),
-            before_manifest
-        );
-        assert!(sandbox.cli(&["list", "--porcelain"], 0).stdout.is_empty());
+        sandbox.run("doctor --fix");
+        sandbox.assert_file("private", b"original bytes before SIGKILL\n");
+        assert_eq!(sandbox.read(".overgit/.git/index"), before_index);
+        assert_eq!(sandbox.read(".overgit/manifest.json"), before_manifest);
+        assert!(sandbox.run("list --porcelain").stdout.is_empty());
         assert!(!sandbox.root.join(".overgit/local/mutation.json").exists());
     }
 
     #[test]
     fn recovering_one_worktree_preserves_sibling_exclusion_despite_invalid_manifest() {
-        let sandbox = Sandbox::new();
+        let sandbox = interrupted_repo();
         let sibling = sandbox.temporary.path().join("sibling");
         sandbox.cli(
             &[
@@ -318,38 +221,23 @@ mod tests {
             ],
             0,
         );
-        fs::write(sandbox.root.join(".overgit/manifest.json"), b"malformed\n").unwrap();
-        sandbox.git(&[
-            "--git-dir=.overgit/.git",
-            "--work-tree=.",
-            "add",
-            "-f",
-            ".overgit/manifest.json",
-        ]);
-        sandbox.git(&[
-            "--git-dir=.overgit/.git",
-            "commit",
-            "-m",
-            "damaged manifest",
-        ]);
+        sandbox.write(".overgit/manifest.json", b"malformed\n");
+        sandbox.git("--git-dir=.overgit/.git --work-tree=. add -f .overgit/manifest.json");
+        sandbox.git("--git-dir=.overgit/.git commit -m 'damaged manifest'");
         let failed = sandbox.injected(&["doctor", "--fix", "--rebuild"], "fail");
         assert_eq!(failed.status.code(), Some(1));
         assert!(sandbox.root.join(".overgit/local/mutation.json").is_file());
         fs::remove_file(sandbox.root.join(".overgit/.git/index.lock")).unwrap();
         fs::write(sibling.join("sibling-private"), b"private sibling bytes\n").unwrap();
         sandbox.cli_at(&sibling, &["add", "sibling-private"], 0);
-        sandbox.cli(&["doctor", "--fix"], 4);
+        sandbox.cli("doctor --fix", 4);
         let staged = sandbox
             .command("git")
             .current_dir(&sibling)
             .args(["add", "--all"])
             .output()
             .unwrap();
-        assert!(
-            staged.status.success(),
-            "{}",
-            String::from_utf8_lossy(&staged.stderr)
-        );
+        staged.assert_success();
         let diff = sandbox
             .command("git")
             .current_dir(&sibling)
@@ -361,40 +249,24 @@ mod tests {
             diff.stdout.is_empty(),
             "sibling private bytes leaked after unrelated recovery"
         );
-        assert_eq!(
-            fs::read(sibling.join("sibling-private")).unwrap(),
-            b"private sibling bytes\n"
-        );
+        assert_file(&sibling, "sibling-private", b"private sibling bytes\n");
         assert!(!sandbox.root.join(".overgit/local/mutation.json").exists());
     }
 
     #[test]
     fn failed_attach_with_a_locked_base_index_never_exposes_overlay_bytes() {
-        let sandbox = Sandbox::new();
-        fs::write(sandbox.root.join("base"), b"private overlay\n").unwrap();
-        sandbox.cli(&["add", "base"], 0);
-        sandbox.cli(&["commit", "-m", "private overlay"], 0);
-        sandbox.cli(&["detach"], 0);
-        fs::write(
-            sandbox.root.join(".git/index.lock"),
-            b"held by another Git process\n",
-        )
-        .unwrap();
-        sandbox.cli(&["attach"], 1);
-        assert_eq!(fs::read(sandbox.root.join("base")).unwrap(), b"base\n");
+        let sandbox = interrupted_repo();
+        sandbox.own_file("base", b"private overlay\n");
+        sandbox.run("commit -m 'private overlay'");
+        sandbox.run("detach");
+        sandbox.write(".git/index.lock", b"held by another Git process\n");
+        sandbox.cli("attach", 1);
+        sandbox.assert_file("base", b"base\n");
         assert!(sandbox.root.join(".overgit/local/detached.json").exists());
         fs::remove_file(sandbox.root.join(".git/index.lock")).unwrap();
-        sandbox.git(&["add", "--all"]);
-        assert!(
-            sandbox
-                .git(&["diff", "--cached", "--name-only"])
-                .stdout
-                .is_empty()
-        );
-        sandbox.cli(&["attach"], 0);
-        assert_eq!(
-            fs::read(sandbox.root.join("base")).unwrap(),
-            b"private overlay\n"
-        );
+        sandbox.git("add --all");
+        assert!(sandbox.git("diff --cached --name-only").is_empty());
+        sandbox.run("attach");
+        sandbox.assert_file("base", b"private overlay\n");
     }
 }

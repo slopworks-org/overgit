@@ -1,27 +1,11 @@
+mod support;
 #[cfg(test)]
 mod tests {
-    use std::{fs, path::Path, process::Command};
+    use crate::support::assert_file;
+    use std::{fs, path::Path};
 
     fn run(root: &Path, program: &str, args: &[&str]) {
-        let output = Command::new(program)
-            .current_dir(root)
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_AUTHOR_NAME", "Path Test")
-            .env("GIT_AUTHOR_EMAIL", "path@example.invalid")
-            .env("GIT_COMMITTER_NAME", "Path Test")
-            .env("GIT_COMMITTER_EMAIL", "path@example.invalid")
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "{program} {args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        crate::support::checked(crate::support::command(program, root).args(args), 0);
     }
 
     #[test]
@@ -45,9 +29,9 @@ mod tests {
         fs::write(root.join("tracked"), b"overlay\n").unwrap();
         run(&root, binary, &["add", "tracked"]);
         run(&root, binary, &["detach"]);
-        assert_eq!(fs::read(root.join("tracked")).unwrap(), b"base\n");
+        assert_file(&root, "tracked", b"base\n");
         run(&root, binary, &["attach"]);
-        assert_eq!(fs::read(root.join("tracked")).unwrap(), b"overlay\n");
+        assert_file(&root, "tracked", b"overlay\n");
         fs::write(root.join("private"), b"private\n").unwrap();
         run(&root, binary, &["add", "private"]);
         run(&root, binary, &["commit", "-m", "overlay"]);
@@ -55,7 +39,7 @@ mod tests {
         run(&root, binary, &["hooks", "install"]);
         fs::remove_file(root.join("private")).unwrap();
         run(&root, "git", &["checkout", "-b", "next"]);
-        assert_eq!(fs::read(root.join("private")).unwrap(), b"private\n");
+        assert_file(&root, "private", b"private\n");
         let linked = temporary.path().join("linked\n");
         run(
             &root,
@@ -65,8 +49,8 @@ mod tests {
         run(&linked, binary, &["hooks", "install"]);
         fs::remove_file(linked.join("private")).unwrap();
         run(&linked, "git", &["checkout", "-b", "linked-next"]);
-        assert_eq!(fs::read(linked.join("private")).unwrap(), b"private\n");
-        assert_eq!(fs::read(sibling.join("tracked")).unwrap(), b"base\n");
+        assert_file(&linked, "private", b"private\n");
+        assert_file(&sibling, "tracked", b"base\n");
         assert_eq!(
             fs::read(sibling.join(".git/index")).unwrap(),
             original_index

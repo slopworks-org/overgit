@@ -1,325 +1,192 @@
-#[cfg(test)]
-mod tests {
-    use std::{
-        fs,
-        path::Path,
-        process::{Command, Output},
-    };
+#![cfg(test)]
+mod support;
+use std::{fs, os::unix::fs::MetadataExt as _, path::Path};
+use support::{Sandbox, assert_file, cli_code, clone_base, git_ok, run};
 
-    fn run(root: &Path, program: &str, args: &[&str], code: i32) -> Output {
-        let output = Command::new(program)
-            .current_dir(root)
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_AUTHOR_NAME", "Unicode Test")
-            .env("GIT_AUTHOR_EMAIL", "unicode@example.invalid")
-            .env("GIT_COMMITTER_NAME", "Unicode Test")
-            .env("GIT_COMMITTER_EMAIL", "unicode@example.invalid")
-            .args(args)
-            .output()
-            .unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(code),
-            "{args:?}: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        output
-    }
-    fn cli(root: &Path, args: &[&str], code: i32) -> Output {
-        run(root, env!("CARGO_BIN_EXE_overgit"), args, code)
-    }
-    fn init(root: &Path, precompose: &str) {
-        run(root, "git", &["init", "--initial-branch=main"], 0);
-        run(
-            root,
-            "git",
-            &["config", "core.precomposeunicode", precompose],
-            0,
-        );
-        run(root, "git", &["commit", "--allow-empty", "-m", "base"], 0);
-        cli(root, &["init"], 0);
-        cli(
-            root,
-            &["git", "config", "core.precomposeunicode", precompose],
-            0,
-        );
-    }
-    fn state(root: &Path) -> Vec<Vec<u8>> {
-        [
-            ".overgit/manifest.json",
-            ".overgit/.git/index",
-            ".git/index",
-            ".git/info/exclude",
-        ]
-        .iter()
-        .map(|path| fs::read(root.join(path)).unwrap())
-        .collect()
-    }
-    #[test]
-    fn canonical_alias_is_refused_before_losing_the_first_staged_version() {
-        for precompose in ["true", "false"] {
-            let temp = tempfile::tempdir().unwrap();
-            let root = temp.path();
-            init(root, precompose);
-            fs::write(root.join("é"), b"first staged only\n").unwrap();
-            cli(root, &["add", "é"], 0);
-            let before = state(root);
-            fs::write(root.join("e\u{301}"), b"second working bytes\n").unwrap();
-            cli(root, &["add", "e\u{301}"], 1);
-            assert_eq!(state(root), before);
-            cli(root, &["git", "gc", "--prune=now"], 0);
-            assert_eq!(
-                cli(root, &["git", "show", ":é"], 0).stdout,
-                b"first staged only\n"
-            );
-            assert_eq!(
-                fs::read(root.join("e\u{301}")).unwrap(),
-                b"second working bytes\n"
-            );
-        }
-    }
-    #[test]
-    fn single_decomposed_path_keeps_exact_spelling_through_owned_lifecycle() {
-        for precompose in ["true", "false"] {
-            let temp = tempfile::tempdir().unwrap();
-            let root = temp.path();
-            init(root, precompose);
-            let name = "e\u{301}";
-            fs::write(root.join(name), b"private\n").unwrap();
-            cli(root, &["add", name], 0);
-            cli(root, &["commit", "-m", "decomposed"], 0);
-            let indexed = cli(
-                root,
-                &[
-                    "git",
-                    "-c",
-                    "core.precomposeunicode=false",
-                    "ls-files",
-                    "-z",
-                ],
-                0,
-            )
-            .stdout;
-            assert!(
-                indexed
-                    .split(|byte| *byte == 0)
-                    .any(|path| path == name.as_bytes())
-            );
-            cli(root, &["detach"], 0);
-            assert!(!root.join(name).exists());
-            cli(root, &["attach"], 0);
-            assert_eq!(fs::read(root.join(name)).unwrap(), b"private\n");
-            fs::write(root.join(name), b"edited private\n").unwrap();
-            cli(root, &["commit", "-m", "edited"], 0);
-            cli(root, &["detach"], 0);
-            cli(root, &["attach"], 0);
-            assert_eq!(fs::read(root.join(name)).unwrap(), b"edited private\n");
-            run(root, "git", &["add", "--all"], 0);
-            assert!(
-                run(root, "git", &["diff", "--cached", "--name-only"], 0)
-                    .stdout
-                    .is_empty()
-            );
-            cli(root, &["doctor"], 0);
-        }
-    }
-    #[test]
-    fn canonical_base_alias_is_refused_before_ownership_changes() {
-        for precompose in ["true", "false"] {
-            let temp = tempfile::tempdir().unwrap();
-            let root = temp.path();
-            init(root, precompose);
-            fs::write(root.join("é"), b"base\n").unwrap();
-            run(root, "git", &["add", "é"], 0);
-            run(root, "git", &["commit", "-m", "base file"], 0);
-            let before = state(root);
-            fs::write(root.join("e\u{301}"), b"private edit\n").unwrap();
-            cli(root, &["add", "e\u{301}"], 1);
-            assert_eq!(state(root), before);
-            assert_eq!(fs::read(root.join("e\u{301}")).unwrap(), b"private edit\n");
-        }
-    }
-    #[test]
-    fn manifest_rejects_canonical_case_and_ancestor_aliases() {
-        for names in [
-            ["é", "e\u{301}"],
-            ["É", "e\u{301}"],
-            ["É", "e\u{301}/child"],
-            ["Parent", "parent/child"],
-        ] {
-            let temp = tempfile::tempdir().unwrap();
-            let root = temp.path();
-            init(root, "false");
-            let entries = names
-                .into_iter()
-                .map(|name| (name, serde_json::json!({"kind":"add","base":null})))
-                .collect::<std::collections::BTreeMap<_, _>>();
-            let manifest =
-                serde_json::to_vec(&serde_json::json!({"version":2,"entries":entries})).unwrap();
-            fs::write(root.join(".overgit/manifest.json"), &manifest).unwrap();
-            cli(root, &["list"], 1);
-            assert_eq!(
-                fs::read(root.join(".overgit/manifest.json")).unwrap(),
-                manifest
-            );
-        }
-    }
+const NFC: &str = "é";
+const NFD: &str = "e\u{301}";
 
-    #[test]
-    fn decomposed_paths_survive_local_clone_pull_and_sibling_exclusions() {
-        let source = tempfile::tempdir().unwrap();
-        let root = source.path();
-        init(root, "true");
-        let name = "e\u{301}";
-        fs::write(root.join(name), b"initial private\n").unwrap();
-        cli(root, &["add", name], 0);
-        cli(root, &["commit", "-m", "initial"], 0);
-        let destination = tempfile::tempdir().unwrap();
-        let copy = destination.path();
-        run(
-            root,
-            "git",
-            &["clone", root.to_str().unwrap(), copy.to_str().unwrap()],
-            0,
-        );
-        let overlay = root.join(".overgit/.git");
-        cli(copy, &["clone", overlay.to_str().unwrap()], 0);
-        assert_eq!(fs::read(copy.join(name)).unwrap(), b"initial private\n");
-        fs::write(root.join(name), b"updated private\n").unwrap();
-        cli(root, &["commit", "-m", "updated"], 0);
-        cli(copy, &["pull", "--ff-only"], 0);
-        assert_eq!(fs::read(copy.join(name)).unwrap(), b"updated private\n");
-        run(copy, "git", &["add", "--all"], 0);
-        assert!(
-            run(copy, "git", &["diff", "--cached", "--name-only"], 0)
-                .stdout
-                .is_empty()
-        );
-        let sibling_temp = tempfile::tempdir().unwrap();
-        let sibling = sibling_temp.path().join("linked");
-        cli(
-            copy,
-            &["worktree", "add", sibling.to_str().unwrap(), "-b", "linked"],
-            0,
-        );
-        cli(copy, &["detach"], 0);
-        run(&sibling, "git", &["add", "--all"], 0);
-        assert!(
-            run(&sibling, "git", &["diff", "--cached", "--name-only"], 0)
-                .stdout
-                .is_empty()
-        );
-        cli(copy, &["attach"], 0);
-    }
+fn repository(precompose: &str) -> Sandbox {
+    let repo = Sandbox::new(&[]);
+    let config = ["config", "core.precomposeunicode", precompose];
+    repo.git(&config);
+    repo.init();
+    repo.overlay(&config);
+    repo
+}
 
-    #[test]
-    fn normalization_variants_are_reserved_in_base_exclusions() {
-        for precompose in ["true", "false"] {
-            let temp = tempfile::tempdir().unwrap();
-            let root = temp.path();
-            init(root, precompose);
-            fs::write(root.join("e\u{301}"), b"private\n").unwrap();
-            // On normalization-insensitive filesystems, an NFC argument may name an NFD entry.
-            let spelling = if root.join("é").exists() {
-                "é"
+fn stage_base(root: &Path) {
+    git_ok(root, "add --all");
+    assert!(git_ok(root, "diff --cached --name-only").is_empty());
+}
+
+#[test]
+fn canonical_alias_cannot_replace_a_base_or_overlay_index_entry() {
+    for precompose in ["true", "false"] {
+        for base in [true, false] {
+            let repo = repository(precompose);
+            if base {
+                repo.write(NFC, b"base\n");
+                repo.commit_base(&[NFC], "base file");
             } else {
-                "e\u{301}"
-            };
-            cli(root, &["add", spelling], 0);
-            run(root, "git", &["add", "--all"], 0);
-            assert!(
-                run(root, "git", &["diff", "--cached", "--name-only"], 0)
-                    .stdout
-                    .is_empty()
-            );
-            for alias in ["é", "e\u{301}"] {
-                run(root, "git", &["check-ignore", "--no-index", alias], 0);
+                repo.own_file(NFC, b"first staged only\n");
             }
+            let before = repo.metadata();
+            repo.write(NFD, b"second working bytes\n");
+            repo.cli(&["add", NFD], 1);
+            assert_eq!(repo.metadata(), before);
+            repo.overlay("gc --prune=now");
+            if !base {
+                assert_eq!(repo.overlay("show :é"), b"first staged only\n");
+            }
+            repo.assert_file(NFD, b"second working bytes\n");
         }
     }
+}
 
-    #[test]
-    fn exact_decomposed_base_and_canonical_gitlink_ancestors_are_protected() {
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        init(root, "true");
-        let name = "e\u{301}";
-        fs::write(root.join(name), b"base bytes\n").unwrap();
-        run(
-            root,
-            "git",
-            &["-c", "core.precomposeunicode=false", "add", name],
-            0,
-        );
-        run(root, "git", &["commit", "-m", "decomposed base"], 0);
-        fs::write(root.join(name), b"private override\n").unwrap();
-        cli(root, &["add", name], 0);
-        cli(root, &["detach"], 0);
-        assert_eq!(fs::read(root.join(name)).unwrap(), b"base bytes\n");
-        cli(root, &["attach"], 0);
-        assert_eq!(fs::read(root.join(name)).unwrap(), b"private override\n");
-        run(root, "git", &["add", "--all"], 0);
-        assert!(
-            run(root, "git", &["diff", "--cached", "--name-only"], 0)
-                .stdout
-                .is_empty()
-        );
-        let head = String::from_utf8(run(root, "git", &["rev-parse", "HEAD"], 0).stdout).unwrap();
-        run(
-            root,
-            "git",
-            &[
-                "update-index",
-                "--add",
-                "--cacheinfo",
-                "160000",
-                head.trim(),
-                "É-module",
-            ],
-            0,
-        );
-        fs::create_dir(root.join("e\u{301}-module")).unwrap();
-        fs::write(root.join("e\u{301}-module/child"), b"submodule content\n").unwrap();
-        let before = state(root);
-        cli(root, &["add", "e\u{301}-module/child"], 1);
-        assert_eq!(state(root), before);
-    }
-    #[test]
-    fn existing_distinct_unowned_normalized_sibling_is_not_hidden() {
-        use std::os::unix::fs::MetadataExt as _;
-        let temp = tempfile::tempdir().unwrap();
-        let root = temp.path();
-        init(root, "false");
-        fs::write(root.join("é"), b"unowned sibling\n").unwrap();
-        fs::write(root.join("e\u{301}"), b"requested overlay\n").unwrap();
-        if fs::metadata(root.join("é")).unwrap().ino()
-            == fs::metadata(root.join("e\u{301}")).unwrap().ino()
-        {
-            return; // This filesystem cannot represent distinct canonical siblings.
+#[test]
+fn single_decomposed_path_keeps_exact_spelling_through_owned_lifecycle() {
+    for precompose in ["true", "false"] {
+        let repo = repository(precompose);
+        repo.commit_file(NFD, b"private\n", "decomposed");
+        let indexed = repo.overlay("-c core.precomposeunicode=false ls-files -z");
+        assert!(indexed.split(|b| *b == 0).any(|p| p == NFD.as_bytes()));
+        for data in [b"private\n".as_slice(), b"edited private\n"] {
+            if data != b"private\n" {
+                repo.write(NFD, data);
+                repo.run("commit -m edited");
+            }
+            repo.run("detach");
+            repo.assert_paths(&[], &[NFD]);
+            repo.run("attach");
+            repo.assert_file(NFD, data);
         }
-        let before = state(root);
-        cli(root, &["add", "e\u{301}"], 1);
-        assert_eq!(state(root), before);
-        assert_eq!(fs::read(root.join("é")).unwrap(), b"unowned sibling\n");
-        assert_eq!(
-            fs::read(root.join("e\u{301}")).unwrap(),
-            b"requested overlay\n"
-        );
-        run(root, "git", &["check-ignore", "--no-index", "é"], 1);
-        run(root, "git", &["check-ignore", "--no-index", "e\u{301}"], 1);
-        fs::remove_file(root.join("e\u{301}")).unwrap();
-        fs::hard_link(root.join("é"), root.join("e\u{301}")).unwrap();
-        cli(root, &["add", "e\u{301}"], 1);
-        assert_eq!(state(root), before);
-        fs::create_dir(root.join("édir")).unwrap();
-        fs::create_dir(root.join("e\u{301}dir")).unwrap();
-        fs::write(root.join("édir/file"), b"unowned nested sibling\n").unwrap();
-        fs::hard_link(root.join("édir/file"), root.join("e\u{301}dir/file")).unwrap();
-        cli(root, &["add", "e\u{301}dir/file"], 1);
-        assert_eq!(state(root), before);
+        stage_base(&repo.root);
+        repo.run("doctor");
     }
+}
+
+#[test]
+fn manifest_rejects_canonical_case_and_ancestor_aliases() {
+    for names in [
+        [NFC, NFD],
+        ["É", NFD],
+        ["É", "e\u{301}/child"],
+        ["Parent", "parent/child"],
+    ] {
+        let repo = repository("false");
+        let entries: serde_json::Map<_, _> = names
+            .into_iter()
+            .map(|name| (name.into(), serde_json::json!({"kind":"add","base":null})))
+            .collect();
+        let bytes =
+            serde_json::to_vec(&serde_json::json!({"version":2,"entries":entries})).unwrap();
+        repo.write(".overgit/manifest.json", &bytes);
+        repo.cli("list", 1);
+        repo.assert_file(".overgit/manifest.json", &bytes);
+    }
+}
+
+#[test]
+fn decomposed_paths_survive_local_clone_pull_and_sibling_exclusions() {
+    let repo = repository("true");
+    repo.commit_file(NFD, b"initial private\n", "initial");
+    let copy = repo.temporary.path().join("copy");
+    clone_base(&repo.root, &repo.root, &copy);
+    cli_code(
+        &copy,
+        &["clone", repo.root.join(".overgit/.git").to_str().unwrap()],
+        0,
+    );
+    assert_file(&copy, NFD, b"initial private\n");
+    repo.write(NFD, b"updated private\n");
+    repo.run("commit -m updated");
+    cli_code(&copy, "pull --ff-only", 0);
+    assert_file(&copy, NFD, b"updated private\n");
+    stage_base(&copy);
+    let sibling = repo.temporary.path().join("linked");
+    cli_code(
+        &copy,
+        &["worktree", "add", sibling.to_str().unwrap(), "-b", "linked"],
+        0,
+    );
+    cli_code(&copy, "detach", 0);
+    stage_base(&sibling);
+    cli_code(&copy, "attach", 0);
+}
+
+#[test]
+fn normalization_variants_are_reserved_in_base_exclusions() {
+    for precompose in ["true", "false"] {
+        let repo = repository(precompose);
+        repo.write(NFD, b"private\n");
+        // On normalization-insensitive filesystems, an NFC argument may name an NFD entry.
+        let spelling = if repo.root.join(NFC).exists() {
+            NFC
+        } else {
+            NFD
+        };
+        repo.run(&["add", spelling]);
+        stage_base(&repo.root);
+        for alias in [NFC, NFD] {
+            repo.git(&["check-ignore", "--no-index", alias]);
+        }
+    }
+}
+
+#[test]
+fn exact_decomposed_base_and_canonical_gitlink_ancestors_are_protected() {
+    let repo = repository("true");
+    repo.write(NFD, b"base bytes\n");
+    repo.git(&["-c", "core.precomposeunicode=false", "add", NFD]);
+    repo.git("commit -m 'decomposed base'");
+    repo.own_file(NFD, b"private override\n");
+    repo.run("detach");
+    repo.assert_file(NFD, b"base bytes\n");
+    repo.run("attach");
+    repo.assert_file(NFD, b"private override\n");
+    stage_base(&repo.root);
+    let head = String::from_utf8(repo.git("rev-parse HEAD")).unwrap();
+    repo.git(&[
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        "160000",
+        head.trim(),
+        "É-module",
+    ]);
+    let child = "e\u{301}-module/child";
+    repo.write(child, b"submodule content\n");
+    let before = repo.metadata();
+    repo.cli(&["add", child], 1);
+    assert_eq!(repo.metadata(), before);
+}
+
+#[test]
+fn existing_distinct_unowned_normalized_sibling_is_not_hidden() {
+    let repo = repository("false");
+    repo.write(NFC, b"unowned sibling\n");
+    repo.write(NFD, b"requested overlay\n");
+    let root = &repo.root;
+    if fs::metadata(root.join(NFC)).unwrap().ino() == fs::metadata(root.join(NFD)).unwrap().ino() {
+        return; // This filesystem cannot represent distinct canonical siblings.
+    }
+    let before = repo.metadata();
+    let reject = |name| {
+        repo.cli(&["add", name], 1);
+        assert_eq!(repo.metadata(), before);
+    };
+    reject(NFD);
+    repo.assert_file(NFC, b"unowned sibling\n");
+    repo.assert_file(NFD, b"requested overlay\n");
+    for name in [NFC, NFD] {
+        run("git", root, &["check-ignore", "--no-index", name], 1);
+    }
+    fs::remove_file(root.join(NFD)).unwrap();
+    fs::hard_link(root.join(NFC), root.join(NFD)).unwrap();
+    reject(NFD);
+    repo.write("édir/file", b"unowned nested sibling\n");
+    fs::create_dir(root.join("e\u{301}dir")).unwrap();
+    fs::hard_link(root.join("édir/file"), root.join("e\u{301}dir/file")).unwrap();
+    reject("e\u{301}dir/file");
 }

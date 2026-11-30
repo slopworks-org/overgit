@@ -1,4 +1,6 @@
+mod support;
 use std::process::Command;
+use support::OutputExt as _;
 
 #[test]
 fn every_command_help_works_without_git_or_a_repository() -> anyhow::Result<()> {
@@ -50,12 +52,9 @@ fn every_command_help_works_without_git_or_a_repository() -> anyhow::Result<()> 
         assert!(
             output.status.success(),
             "{command}: {}",
-            String::from_utf8_lossy(&output.stderr)
+            output.stderr_text()
         );
-        assert!(
-            String::from_utf8_lossy(&output.stdout).contains("Usage:"),
-            "{command}"
-        );
+        assert!(output.stdout_text().contains("Usage:"), "{command}");
     }
     assert_eq!(std::fs::read_dir(temp.path())?.count(), 0);
     Ok(())
@@ -70,14 +69,7 @@ fn version_matches_build_or_package_version() -> anyhow::Result<()> {
     let output = Command::new(env!("CARGO_BIN_EXE_overgit"))
         .arg("--version")
         .output()?;
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
-    assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
-        format!("overgit {expected}")
-    );
+    output.assert_success();
+    assert_eq!(output.stdout_text().trim(), format!("overgit {expected}"));
     Ok(())
 }

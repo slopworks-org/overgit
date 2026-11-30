@@ -1,147 +1,50 @@
+mod support;
 #[cfg(test)]
 mod tests {
-    use std::{
-        fs,
-        path::{Path, PathBuf},
-        process::{Command, Output},
+    use crate::support::assert_file;
+    use crate::support::contains_bytes;
+    use crate::support::{
+        OVERGIT, Pair, cli_code as cli, command, git_ok as git, with_git_wrapper,
     };
-    use tempfile::TempDir;
+    use std::{fs, path::Path};
 
-    struct Pair {
-        temporary: TempDir,
-        source: PathBuf,
-        destination: PathBuf,
-    }
-    fn command(executable: &str, cwd: &Path) -> Command {
-        let mut command = Command::new(executable);
-        command
-            .current_dir(cwd)
-            .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap())
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_TERMINAL_PROMPT", "0")
-            .env("GIT_AUTHOR_NAME", "Audit Pull")
-            .env("GIT_AUTHOR_EMAIL", "audit@example.invalid")
-            .env("GIT_COMMITTER_NAME", "Audit Pull")
-            .env("GIT_COMMITTER_EMAIL", "audit@example.invalid")
-            .env("GIT_EDITOR", "true")
-            .env("GIT_PAGER", "cat");
-        command
-    }
-    fn run(executable: &str, cwd: &Path, args: &[&str], code: i32) -> Output {
-        let output = command(executable, cwd).args(args).output().unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(code),
-            "{args:?}\nstdout {}\nstderr {}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        output
-    }
-    fn git(cwd: &Path, args: &[&str]) -> Vec<u8> {
-        run("git", cwd, args, 0).stdout
-    }
-    fn cli(cwd: &Path, args: &[&str], code: i32) -> Output {
-        run(env!("CARGO_BIN_EXE_overgit"), cwd, args, code)
-    }
-    impl Pair {
-        fn new() -> Self {
-            let temporary = tempfile::tempdir().unwrap();
-            let source = temporary.path().join("source");
-            let destination = temporary.path().join("destination");
-            fs::create_dir(&source).unwrap();
-            git(&source, &["init", "--initial-branch=main"]);
-            fs::write(source.join("f"), b"base\n").unwrap();
-            fs::write(source.join("unrelated"), b"base only\n").unwrap();
-            git(&source, &["add", "f", "unrelated"]);
-            git(&source, &["commit", "-m", "base"]);
-            cli(&source, &["init"], 0);
-            fs::write(source.join("f"), b"common overlay\n").unwrap();
-            cli(&source, &["add", "f"], 0);
-            cli(&source, &["commit", "-m", "common overlay"], 0);
-            git(
-                temporary.path(),
-                &[
-                    "clone",
-                    source.to_str().unwrap(),
-                    destination.to_str().unwrap(),
-                ],
-            );
-            cli(
-                &destination,
-                &["clone", source.join(".overgit/.git").to_str().unwrap()],
-                0,
-            );
-            Self {
-                temporary,
-                source,
-                destination,
-            }
-        }
-        fn commit(root: &Path, data: &[u8], message: &str) {
-            fs::write(root.join("f"), data).unwrap();
-            cli(root, &["commit", "-m", message], 0);
-        }
-    }
     #[test]
     fn interrupted_pull_rescues_staged_bytes_and_preserves_current_excludes() {
-        use std::os::unix::{fs::PermissionsExt as _, process::ExitStatusExt as _};
+        use std::os::unix::process::ExitStatusExt as _;
         let pair = Pair::new();
         Pair::commit(&pair.source, b"upstream\n", "upstream");
-        cli(
-            &pair.destination,
-            &["git", "update-index", "--split-index"],
-            0,
-        );
-        git(&pair.destination, &["update-index", "--split-index"]);
-        let real_git =
-            String::from_utf8(run("sh", &pair.destination, &["-c", "command -v git"], 0).stdout)
-                .unwrap();
-        let binaries = pair.temporary.path().join("bin");
-        fs::create_dir(&binaries).unwrap();
-        let wrapper = binaries.join("git");
-        fs::write(&wrapper, b"#!/bin/sh\ncase \"$*\" in\n *\"read-tree \"*) \"$AUDIT_REAL_GIT\" \"$@\" || exit $?; kill -KILL \"$PPID\"; exit 0;;\nesac\nexec \"$AUDIT_REAL_GIT\" \"$@\"\n").unwrap();
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
-        let killed = command(env!("CARGO_BIN_EXE_overgit"), &pair.destination)
-            .args(["pull", "--ff-only"])
-            .env("AUDIT_REAL_GIT", real_git.trim())
-            .env(
-                "PATH",
-                format!("{}:{}", binaries.display(), std::env::var("PATH").unwrap()),
-            )
-            .output()
-            .unwrap();
+        cli(&pair.destination, "git update-index --split-index", 0);
+        git(&pair.destination, "update-index --split-index");
+        let killed = with_git_wrapper(
+            command(OVERGIT, &pair.destination),
+            pair.temporary.path(),
+            r#"
+case "$*" in *"read-tree "*) "$REAL_GIT" "$@" || exit $?; kill -KILL "$PPID"; exit 0;; esac"#,
+        )
+        .args(["pull", "--ff-only"])
+        .output()
+        .unwrap();
         assert_eq!(killed.status.signal(), Some(9));
         assert!(
             pair.destination
                 .join(".overgit/local/pull/install.json")
                 .exists()
         );
-        cli(
-            &pair.destination,
-            &["git", "update-index", "--no-split-index"],
-            0,
-        );
-        git(&pair.destination, &["update-index", "--no-split-index"]);
+        cli(&pair.destination, "git update-index --no-split-index", 0);
+        git(&pair.destination, "update-index --no-split-index");
         remove_shared_indexes(&pair.destination);
         git(
             &pair.destination,
-            &["update-index", "--assume-unchanged", "unrelated"],
+            "update-index --assume-unchanged unrelated",
         );
-        git(
-            &pair.destination,
-            &["update-index", "--skip-worktree", "unrelated"],
-        );
+        git(&pair.destination, "update-index --skip-worktree unrelated");
         assert_eq!(
             git(&pair.destination, &["ls-files", "-v", "unrelated"]),
             b"s unrelated\n"
         );
         let staged = b"unique staged after interrupted pull\n";
         fs::write(pair.destination.join("f"), staged).unwrap();
-        cli(&pair.destination, &["git", "add", "f"], 0);
+        cli(&pair.destination, "git add f", 0);
         fs::write(pair.destination.join("f"), b"common overlay\n").unwrap();
         let exclude = pair.destination.join(".git/info/exclude");
         let mut rules = fs::read(&exclude).unwrap();
@@ -150,24 +53,20 @@ mod tests {
         let edited_manifest = edit_manifest(&pair.destination);
         let lock = pair.destination.join(".git/index.lock");
         fs::write(&lock, b"external lock").unwrap();
-        cli(&pair.destination, &["pull", "--abort"], 1);
+        cli(&pair.destination, "pull --abort", 1);
         assert_eq!(
             git(&pair.destination, &["ls-files", "-v", "unrelated"]),
             b"s unrelated\n"
         );
         fs::remove_file(lock).unwrap();
-        cli(&pair.destination, &["pull", "--abort"], 0);
-        cli(&pair.destination, &["git", "ls-files", "--stage"], 0);
+        cli(&pair.destination, "pull --abort", 0);
+        cli(&pair.destination, "git ls-files --stage", 0);
         assert_eq!(
             git(&pair.destination, &["ls-files", "-v", "unrelated"]),
             b"s unrelated\n"
         );
-        cli(
-            &pair.destination,
-            &["git", "reflog", "expire", "--expire=now", "--all"],
-            0,
-        );
-        cli(&pair.destination, &["git", "gc", "--prune=now"], 0);
+        cli(&pair.destination, "git reflog expire --expire=now --all", 0);
+        cli(&pair.destination, "git gc --prune=now", 0);
         assert!(contains_bytes(
             &pair.destination.join(".overgit/local/backups"),
             &edited_manifest
@@ -181,10 +80,58 @@ mod tests {
                 .unwrap()
                 .contains("manual-protection-after-crash")
         );
-        assert_eq!(
-            fs::read(pair.destination.join("f")).unwrap(),
-            b"common overlay\n"
-        );
+        assert_file(&pair.destination, "f", b"common overlay\n");
+    }
+    #[test]
+    fn pull_journals_mask_membership_at_installation() {
+        use std::os::unix::process::ExitStatusExt as _;
+        for (when, releasing) in [
+            ("fetch", false),
+            ("fetch", true),
+            ("read-tree", false),
+            ("read-tree", true),
+        ] {
+            let pair = Pair::new();
+            let source = &pair.source;
+            let dest = &pair.destination;
+            cli(source, "rm --pattern '*.mask'", 0);
+            cli(source, "commit -m mask", 0);
+            if releasing {
+                cli(dest, "pull --ff-only", 0);
+                cli(source, "restore --pattern '*.mask'", 0);
+                cli(source, "commit -m release", 0);
+            }
+            let script = r#"
+if [ "$GIT_WORK_TREE" = "$DEST" ]; then
+    case " $* " in
+        *" $WHEN "*)
+            if [ ! -e "$ONCE" ]; then
+                touch "$ONCE"
+                printf 'concurrent base content\n' > "$DEST/late.mask"
+                (unset GIT_DIR GIT_WORK_TREE; "$REAL_GIT" add -f -- late.mask && "$REAL_GIT" commit -qm concurrent) || exit $?
+                if [ "$RELEASING" = yes ]; then rm "$DEST/late.mask"; fi
+            fi ;;
+        *" update-ref --stdin "*)
+            if [ "$RELEASING" = no ]; then kill -TERM "$PPID"; exit 1; fi ;;
+    esac
+fi"#;
+            let out = with_git_wrapper(command(OVERGIT, dest), pair.temporary.path(), script)
+                .env("DEST", dest.canonicalize().unwrap())
+                .env("ONCE", pair.temporary.path().join("imported"))
+                .env("WHEN", when)
+                .env("RELEASING", if releasing { "yes" } else { "no" })
+                .args(["pull", "--ff-only"])
+                .output()
+                .unwrap();
+            if releasing {
+                crate::support::OutputExt::assert_success(&out);
+            } else {
+                assert_eq!(out.status.signal(), Some(15));
+                cli(dest, "pull --abort", 0);
+            }
+            crate::support::assert_file(dest, "late.mask", b"concurrent base content\n");
+            assert_eq!(git(dest, "ls-files -v -- late.mask"), b"H late.mask\n");
+        }
     }
     fn edit_manifest(root: &Path) -> Vec<u8> {
         use base64::Engine as _;
@@ -212,15 +159,5 @@ mod tests {
                 }
             }
         }
-    }
-    fn contains_bytes(directory: &Path, bytes: &[u8]) -> bool {
-        fs::read_dir(directory).unwrap().any(|entry| {
-            let path = entry.unwrap().path();
-            if path.is_dir() {
-                contains_bytes(&path, bytes)
-            } else {
-                fs::read(path).unwrap() == bytes
-            }
-        })
     }
 }

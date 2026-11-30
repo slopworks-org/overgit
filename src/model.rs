@@ -236,6 +236,9 @@ pub fn validate_path(path: &str) -> Result<()> {
 
 /// Portable ownership identity, without changing the stored path spelling.
 pub fn path_identity(path: &str) -> String {
+    if path.is_ascii() {
+        return path.to_ascii_lowercase();
+    }
     path.nfc().flat_map(char::to_lowercase).nfc().collect()
 }
 

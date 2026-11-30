@@ -1,65 +1,63 @@
 use crate::{
     git,
-    model::{Kind, MANIFEST, Manifest, Snapshot},
+    model::{Kind, MANIFEST, Manifest, WorkingFiles},
+    mutation::{restore_shared_indexes, shared_indexes},
     ops,
-    repo::{Repo, atomic_write},
+    repo::{Repo, atomic_write, optional_bytes},
 };
 use anyhow::{Context as _, Result, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
-    ffi::OsString,
+    fmt::Write as _,
     fs,
     path::Path,
     sync::atomic::Ordering,
 };
 
-#[derive(serde::Serialize, serde::Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Session {
-    version: u32,
-    started_at_unix: u64,
-    head: String,
-    branch: Option<String>,
-    refs: BTreeMap<String, Reference>,
-    manifest: Vec<u8>,
-    index: Vec<u8>,
-    base_head: Option<String>,
-    base_index: Option<Vec<u8>>,
-    work: BTreeMap<String, Option<Snapshot>>,
+// Read each durable field the same way when starting and checking a pull.
+// Keep the wire struct flat so Serde can stream large index byte arrays.
+macro_rules! pull_session {
+    ($repo:ident; $($field:ident: $ty:ty = $read:expr;)*) => {
+        #[derive(serde::Serialize, serde::Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Session {
+            version: u32,
+            started_at_unix: u64,
+            $($field: $ty,)*
+            work: WorkingFiles,
+        }
+        impl Session {
+            fn capture($repo: &Repo, manifest: &Manifest) -> Result<Self> {
+                let files = $repo.managed_files(manifest)?;
+                let $repo = &$repo.with_layout(files.keys());
+                Ok(Self {
+                    version: 1, started_at_unix: crate::repo::unix_seconds()?,
+                    $($field: $read,)*
+                    work: $repo.working_files(files.into_keys())?,
+                })
+            }
+            fn original_unchanged(&self, $repo: &Repo) -> Result<bool> {
+                Ok($(self.$field == $read)&&*)
+            }
+        }
+    }
+}
+pull_session! {
+    repo;
+    head: String = repo.overlay_head()?;
+    branch: Option<String> = repo.branch(true, false)?;
+    refs: BTreeMap<String, Reference> = refs(repo)?;
+    manifest: Vec<u8> = fs::read(repo.root.join(MANIFEST))?;
+    index: Vec<u8> = fs::read(repo.index_path(true)?)?;
+    base_head: Option<String> = repo.head(false)?;
+    base_index: Option<Vec<u8>> = optional_bytes(&repo.index_path(false)?)?;
 }
 impl Session {
-    fn capture(repo: &Repo, manifest: &Manifest) -> Result<Self> {
-        let files = repo.managed_files(manifest)?;
-        let repo = &repo.with_layout(files.keys());
-        Ok(Self {
-            version: 1,
-            started_at_unix: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_secs(),
-            head: git::text(repo.overlay(["rev-parse", "HEAD"])?)?,
-            branch: head_branch(repo)?,
-            refs: refs(repo)?,
-            manifest: fs::read(repo.root.join(MANIFEST))?,
-            index: fs::read(index_path(repo, true)?)?,
-            base_head: base_head(repo)?,
-            base_index: optional_bytes(&index_path(repo, false)?)?,
-            work: files
-                .into_keys()
-                .map(|path| Ok((path.clone(), repo.work(&path)?)))
-                .collect::<Result<_>>()?,
-        })
-    }
     fn ensure_unchanged(&self, repo: &Repo) -> Result<()> {
         let repo = &repo.with_layout(self.work.keys());
         ensure!(self.version == 1, "unsupported pending pull version");
         ensure!(
-            self.head == git::text(repo.overlay(["rev-parse", "HEAD"])?)?
-                && self.branch == head_branch(repo)?
-                && self.refs == refs(repo)?
-                && self.manifest == fs::read(repo.root.join(MANIFEST))?
-                && self.index == fs::read(index_path(repo, true)?)?
-                && self.base_head == base_head(repo)?
-                && self.base_index == optional_bytes(&index_path(repo, false)?)?,
+            self.original_unchanged(repo)?,
             "original repository changed while pull was pending; preserve those changes, then abort this pull and retry"
         );
         for (path, value) in &self.work {
@@ -89,20 +87,15 @@ pub fn state_summary(repo: &Repo) -> Result<Option<serde_json::Value>> {
 }
 
 pub fn run(repo: &Repo, args: &[String]) -> Result<i32> {
-    repo.assert_attached()?;
-    repo.assert_no_sync()?;
+    repo.require_mounted()?;
     match args.first().map(String::as_str) {
-        Some("--continue") => {
-            ensure!(args.len() == 1, "pull --continue takes no extra arguments");
-            return continue_pull(repo);
-        }
-        Some("--abort") => {
-            ensure!(args.len() == 1, "pull --abort takes no extra arguments");
-            return abort_pull(repo);
-        }
-        Some("--status") => {
-            ensure!(args.len() == 1, "pull --status takes no extra arguments");
-            return status(repo);
+        Some(option @ ("--continue" | "--abort" | "--status")) => {
+            ensure!(args.len() == 1, "pull {option} takes no extra arguments");
+            return match option {
+                "--continue" => continue_pull(repo),
+                "--abort" => abort_pull(repo),
+                _ => status(repo),
+            };
         }
         Some("--git") => {
             ensure!(args.len() > 1, "pull --git requires Git arguments");
@@ -133,16 +126,12 @@ pub fn run(repo: &Repo, args: &[String]) -> Result<i32> {
             return Err(error);
         }
     };
-    atomic_write(
-        &directory.join("session.json"),
-        &serde_json::to_vec(&state)?,
-    )?;
+    crate::repo::write_json(&directory.join("session.json"), &state)?;
     let arguments = normalize_arguments(repo, args)?;
     let code = user_git(&checkout, "pull", &arguments)?;
     if code != 0 {
         if operation(&checkout)?.is_some() {
-            report_pending(repo, &checkout);
-            return Ok(3);
+            return Ok(report_pending(repo, &checkout));
         }
         fs::remove_dir_all(&directory)?;
         return Ok(code);
@@ -161,50 +150,35 @@ fn read_session(repo: &Repo) -> Result<Session> {
     let state: Session =
         serde_json::from_slice(&fs::read(path).context("no readable pending pull session")?)?;
     ensure!(state.version == 1, "unsupported pending pull version");
-    let manifest: Manifest = serde_json::from_slice(&state.manifest)?;
-    manifest.validate()?;
+    Manifest::parse(&state.manifest)?;
     let repo = &repo.with_layout(state.work.keys());
-    for (path, value) in &state.work {
-        repo.validate_leaf(path)?;
-        if let Some(value) = value {
-            value.validate()?;
-        }
-    }
+    repo.validate_work(&state.work)?;
     Ok(state)
 }
 fn open_checkout(repo: &Repo) -> Result<Repo> {
     let root = session_dir(repo)?.join("tree");
-    crate::repo::ensure_not_symlink(&root)?;
-    isolated_repo(&root)
+    Repo::isolated(&root)
 }
-fn isolated_repo(root: &Path) -> Result<Repo> {
-    // A persistent sandbox is nested under .overgit. Ordinary discovery deliberately
-    // leaves that directory, so open the explicitly created disposable base directly.
-    Repo::isolated(root)
-}
-
 fn operation(checkout: &Repo) -> Result<Option<&'static str>> {
     let metadata = overlay_git_dir(checkout)?;
-    if metadata.join("rebase-merge").exists() || metadata.join("rebase-apply").exists() {
-        return Ok(Some("rebase"));
+    for (marker, name) in [
+        ("rebase-merge", "rebase"),
+        ("rebase-apply", "rebase"),
+        ("MERGE_HEAD", "merge"),
+        ("CHERRY_PICK_HEAD", "manual"),
+        ("REVERT_HEAD", "manual"),
+        ("sequencer", "manual"),
+    ] {
+        if metadata.join(marker).exists() {
+            return Ok(Some(name));
+        }
     }
-    if metadata.join("MERGE_HEAD").exists() {
-        return Ok(Some("merge"));
-    }
-    if ["CHERRY_PICK_HEAD", "REVERT_HEAD", "sequencer"]
-        .iter()
-        .any(|name| metadata.join(name).exists())
-    {
-        return Ok(Some("manual"));
-    }
-    let dirty = checkout.overlay(["status", "--porcelain", "--untracked-files=no"])?;
-    Ok(if dirty.is_empty() {
-        None
-    } else {
-        Some("changes")
-    })
+    Ok((!checkout
+        .overlay(["status", "--porcelain", "--untracked-files=no"])?
+        .is_empty())
+    .then_some("changes"))
 }
-fn report_pending(repo: &Repo, checkout: &Repo) {
+fn report_pending(repo: &Repo, checkout: &Repo) -> i32 {
     crate::say!("pull is pending in {}", checkout.root.display());
     crate::say!(
         "edit files there, stage with `overgit -C {:?} pull --git add <path>`, then `overgit pull --continue`",
@@ -213,25 +187,21 @@ fn report_pending(repo: &Repo, checkout: &Repo) {
     crate::say!(
         "`overgit pull --abort` leaves the original repository unchanged and archives the isolated work"
     );
+    3
 }
 fn user_git(checkout: &Repo, name: &str, arguments: &[String]) -> Result<i32> {
-    let mut command = checkout.interactive_cmd();
-    command.arg(name);
-    if name == "pull" && crate::QUIET.load(Ordering::Relaxed) {
-        command.arg("--quiet");
-    }
-    let status = command
-        .args(arguments)
-        .stdin(std::process::Stdio::inherit())
-        .stdout(std::process::Stdio::inherit())
-        .stderr(std::process::Stdio::inherit())
-        .status()?;
-    Ok(status.code().unwrap_or(1))
+    let quiet = (name == "pull" && crate::QUIET.load(Ordering::Relaxed)).then_some("--quiet");
+    checkout.passthrough(
+        [name]
+            .into_iter()
+            .chain(quiet)
+            .chain(arguments.iter().map(String::as_str)),
+    )
 }
 fn status(repo: &Repo) -> Result<i32> {
     let summary = state_summary(repo)?.context("no pull is pending")?;
     crate::say!("{}", serde_json::to_string_pretty(&summary)?);
-    open_checkout(repo)?.passthrough(&["status".into(), "--short".into()])
+    open_checkout(repo)?.passthrough(["status", "--short"])
 }
 fn continue_pull(repo: &Repo) -> Result<i32> {
     let state = read_session(repo)?;
@@ -243,8 +213,7 @@ fn continue_pull(repo: &Repo) -> Result<i32> {
     state.ensure_unchanged(repo)?;
     let unmerged = checkout.overlay(["ls-files", "--unmerged", "-z"])?;
     if !unmerged.is_empty() {
-        report_pending(repo, &checkout);
-        return Ok(3);
+        return Ok(report_pending(repo, &checkout));
     }
     let code = match operation(&checkout)? {
         Some("merge") => user_git(&checkout, "commit", &["--no-edit".into()])?,
@@ -257,47 +226,36 @@ fn continue_pull(repo: &Repo) -> Result<i32> {
         _ => 0,
     };
     if code != 0 || operation(&checkout)?.is_some() {
-        report_pending(repo, &checkout);
-        return Ok(3);
+        return Ok(report_pending(repo, &checkout));
     }
     complete(repo, &checkout, &state)
 }
 fn complete(repo: &Repo, checkout: &Repo, state: &Session) -> Result<i32> {
     if operation(checkout)?.is_some() {
-        report_pending(repo, checkout);
-        return Ok(3);
+        return Ok(report_pending(repo, checkout));
     }
     state.ensure_unchanged(repo)?;
     ensure!(
-        head_branch(checkout)? == state.branch,
+        checkout.branch(true, false)? == state.branch,
         "isolated checkout changed branch; restore its original branch before continuing"
     );
     let isolated_refs = refs(checkout)?;
-    let unchanged_branches = |references: &BTreeMap<String, Reference>| {
-        references
-            .iter()
-            .filter(|(name, _)| {
-                name.starts_with("refs/heads/") && Some(name.as_str()) != state.branch.as_deref()
-            })
-            .map(|(name, value)| (name.clone(), (value.oid.clone(), value.symbolic.clone())))
-            .collect::<BTreeMap<_, _>>()
-    };
+    let other_branch =
+        |name: &str| name.starts_with("refs/heads/") && Some(name) != state.branch.as_deref();
     ensure!(
-        unchanged_branches(&state.refs) == unchanged_branches(&isolated_refs),
+        state
+            .refs
+            .iter()
+            .filter(|(name, _)| other_branch(name))
+            .eq(isolated_refs.iter().filter(|(name, _)| other_branch(name))),
         "isolated checkout changed unrelated branches; restore them before continuing"
     );
     let value = checkout
         .indexed(MANIFEST, true)?
         .context("pulled overlay has no manifest")?;
-    ensure!(
-        value.mode == "100644",
-        "pulled manifest must be a regular file"
-    );
-    let manifest: Manifest = serde_json::from_slice(&value.data)?;
-    manifest.validate()?;
+    let manifest = value.manifest("pulled manifest")?;
     ops::validate_overlay(checkout, &manifest)?;
     let previous = repo.manifest()?;
-    preflight(repo, &previous, &manifest)?;
     install(repo, checkout, &previous, &value.data, &manifest)?;
     fs::remove_dir_all(session_dir(repo)?)?;
     Ok(0)
@@ -323,36 +281,6 @@ fn abort_pull(repo: &Repo) -> Result<i32> {
         backup.display()
     );
     Ok(0)
-}
-fn index_path(repo: &Repo, overlay: bool) -> Result<std::path::PathBuf> {
-    let args = ["rev-parse", "--path-format=absolute", "--git-path", "index"];
-    let data = if overlay {
-        repo.overlay(args)?
-    } else {
-        repo.base(args)?
-    };
-    Ok(git::text(data)?.into())
-}
-fn optional_bytes(path: &Path) -> Result<Option<Vec<u8>>> {
-    match fs::read(path) {
-        Ok(bytes) => Ok(Some(bytes)),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-
-fn base_head(repo: &Repo) -> Result<Option<String>> {
-    let result = git::output(
-        repo.base_cmd()
-            .args(["rev-parse", "--verify", "--quiet", "HEAD"]),
-        None,
-    )?;
-    if result.status.success() {
-        Ok(Some(git::text(result.stdout)?))
-    } else {
-        ensure!(result.status.code() == Some(1), "cannot read base HEAD");
-        Ok(None)
-    }
 }
 fn normalize_arguments(repo: &Repo, args: &[String]) -> Result<Vec<String>> {
     let mut result = args.to_vec();
@@ -408,18 +336,14 @@ fn temporary_checkout(repo: &Repo, directory: &Path) -> Result<Repo> {
     // A disposable base lets the normal path validator inspect the temporary overlay.
     // Source base files are never copied, checked out or modified here.
     git::run(&root, ["init", "--quiet"])?;
-    git::run(
-        &root,
-        [
-            OsString::from("clone"),
-            OsString::from("--shared"),
-            OsString::from("--no-checkout"),
-            OsString::from("--"),
-            repo.overlay_dir().into_os_string(),
-            root.join(".overgit").into_os_string(),
-        ],
+    git::checked(
+        git::command(&root)
+            .args(["clone", "--shared", "--no-checkout", "--"])
+            .arg(repo.overlay_dir())
+            .arg(root.join(".overgit")),
+        None,
     )?;
-    let checkout = isolated_repo(&root)?;
+    let checkout = Repo::isolated(&root)?;
     // clone's origin and tracking refs refer to the source checkout. Replace them with
     // the source's actual configuration and refs before asking Git to pull.
     checkout.overlay(["config", "--remove-section", "remote.origin"])?;
@@ -438,10 +362,10 @@ fn temporary_checkout(repo: &Repo, directory: &Path) -> Result<Repo> {
             checkout.overlay(["symbolic-ref", name, &reference.symbolic])?;
         }
     }
-    if let Some(branch) = head_branch(repo)? {
+    if let Some(branch) = repo.branch(true, false)? {
         checkout.overlay(["symbolic-ref", "HEAD", &branch])?;
     } else {
-        let head = git::text(repo.overlay(["rev-parse", "HEAD"])?)?;
+        let head = repo.overlay_head()?;
         checkout.overlay(["update-ref", "--no-deref", "HEAD", &head])?;
     }
     checkout.overlay(["reset", "--hard", "HEAD"])?;
@@ -544,28 +468,16 @@ fn refs(repo: &Repo) -> Result<BTreeMap<String, Reference>> {
         })
         .collect()
 }
-fn head_branch(repo: &Repo) -> Result<Option<String>> {
-    let output = git::output(
-        repo.overlay_cmd().args(["symbolic-ref", "--quiet", "HEAD"]),
-        None,
-    )?;
-    if output.status.success() {
-        Ok(Some(git::text(output.stdout)?))
-    } else if output.status.code() == Some(1) {
-        Ok(None)
-    } else {
-        git::check(&output)?;
-        Ok(None)
-    }
-}
 fn overlay_git_dir(repo: &Repo) -> Result<std::path::PathBuf> {
     Ok(git::text(repo.overlay(["rev-parse", "--absolute-git-dir"])?)?.into())
 }
 
-fn preflight(repo: &Repo, previous: &Manifest, incoming: &Manifest) -> Result<()> {
-    let previous_files = repo.managed_files(previous)?;
-    let incoming_files = repo.managed_files(incoming)?;
-    let repo = &repo.with_layout(previous_files.keys().chain(incoming_files.keys()));
+type Managed = BTreeMap<String, Kind>;
+
+fn preflight(repo: &Repo, previous: &Manifest, incoming: &Manifest) -> Result<(Managed, Managed)> {
+    let old_files = repo.managed_files(previous)?;
+    let files = repo.managed_files(incoming)?;
+    let repo = &repo.with_layout(old_files.keys().chain(files.keys()));
     for dir in incoming.opaque.difference(&previous.opaque) {
         repo.assert_base_unstaged(dir)?;
     }
@@ -576,20 +488,90 @@ fn preflight(repo: &Repo, previous: &Manifest, incoming: &Manifest) -> Result<()
             .difference(&previous.patterns)
             .map(String::as_str),
     )?;
-    for (path, kind) in incoming_files {
-        if !previous_files.contains_key(&path) {
-            repo.staged_base_safe(&path)?;
+    for (path, kind) in &files {
+        if !old_files.contains_key(path) {
+            repo.staged_base_safe(path)?;
         }
         // An obstruction must fail before any original refs, indexes or files change.
-        repo.work(&path)?;
-        if kind == Kind::Add {
+        repo.work(path)?;
+        if *kind == Kind::Add {
             ensure!(
                 !path.contains('\n') && !path.ends_with('\r'),
                 "added path cannot be represented in Git exclude at {path:?}"
             );
         }
     }
-    Ok(())
+    Ok((old_files, files))
+}
+
+struct Publication {
+    original: String,
+    head: String,
+    commands: String,
+}
+impl Publication {
+    fn import(repo: &Repo, checkout: &Repo) -> Result<Self> {
+        let old_refs = refs(repo)?;
+        let new_refs = refs(checkout)?;
+        let old_head = repo.overlay_head()?;
+        let new_head = checkout.overlay_head()?;
+        // Side refs may reference commits and tags unreachable from the new HEAD.
+        let source = checkout.overlay_dir();
+        let fetch = |oid: &str| {
+            git::checked(
+                repo.overlay_cmd()
+                    .args([
+                        "fetch",
+                        "--quiet",
+                        "--no-tags",
+                        "--no-write-fetch-head",
+                        "--no-auto-maintenance",
+                        "--",
+                    ])
+                    .arg(&source)
+                    .arg(oid),
+                None,
+            )
+        };
+        fetch(&new_head)?;
+        let mut commands = String::from("start\n");
+        for (name, reference) in &new_refs {
+            if !reference.symbolic.is_empty() {
+                continue;
+            }
+            let old = old_refs.get(name);
+            if old.is_none_or(|old| old.oid != reference.oid) {
+                fetch(&reference.oid)?;
+            }
+            let old = old.filter(|old| old.symbolic.is_empty());
+            if old.is_none_or(|old| old.oid != reference.oid) {
+                let previous =
+                    old.map_or_else(|| "0".repeat(reference.oid.len()), |old| old.oid.clone());
+                writeln!(commands, "update {name} {} {previous}", reference.oid)?;
+            }
+        }
+        for (name, reference) in &old_refs {
+            if reference.symbolic.is_empty() && !new_refs.contains_key(name) {
+                writeln!(commands, "delete {name} {}", reference.oid)?;
+            }
+        }
+        Ok(Self {
+            original: old_head,
+            head: new_head,
+            commands,
+        })
+    }
+    fn commit(&mut self, repo: &Repo) -> Result<()> {
+        if repo.branch(true, false)?.is_none() && self.head != self.original {
+            writeln!(self.commands, "update HEAD {} {}", self.head, self.original)?;
+        }
+        self.commands.push_str("prepare\ncommit\n");
+        git::checked(
+            repo.overlay_cmd().args(["update-ref", "--stdin"]),
+            Some(self.commands.as_bytes()),
+        )?;
+        Ok(())
+    }
 }
 
 fn install(
@@ -599,56 +581,60 @@ fn install(
     bytes: &[u8],
     manifest: &Manifest,
 ) -> Result<()> {
-    let old_refs = refs(repo)?;
-    let new_refs = refs(checkout)?;
-    let old_head = git::text(repo.overlay(["rev-parse", "HEAD"])?)?;
-    let new_head = git::text(checkout.overlay(["rev-parse", "HEAD"])?)?;
-    repo.overlay([
-        OsString::from("fetch"),
-        OsString::from("--quiet"),
-        OsString::from("--no-tags"),
-        OsString::from("--no-write-fetch-head"),
-        OsString::from("--no-auto-maintenance"),
-        OsString::from("--"),
-        checkout.overlay_dir().into_os_string(),
-        OsString::from(&new_head),
-    ])?;
-    // Import any fetched side refs too, including tags not reachable from the new HEAD.
-    for (name, reference) in &new_refs {
-        if reference.symbolic.is_empty()
-            && old_refs
-                .get(name)
-                .is_none_or(|old| old.oid != reference.oid)
-        {
-            repo.overlay([
-                OsString::from("fetch"),
-                OsString::from("--quiet"),
-                OsString::from("--no-tags"),
-                OsString::from("--no-write-fetch-head"),
-                OsString::from("--no-auto-maintenance"),
-                OsString::from("--"),
-                checkout.overlay_dir().into_os_string(),
-                OsString::from(&reference.oid),
-            ])?;
-        }
-    }
-    let recovery = BeforeInstall::capture(repo, previous, manifest, old_head.clone())?;
+    preflight(repo, previous, manifest)?;
+    let mut publication = Publication::import(repo, checkout)?;
+    // Native Git may commit or stage paths during fetch. Journal the same
+    // post-fetch mask membership that will be installed or released.
+    let (old_files, incoming) = preflight(repo, previous, manifest)?;
+    let paths: BTreeSet<_> = old_files.keys().chain(incoming.keys()).cloned().collect();
+    let repo = &repo.with_layout(&paths);
+    let mut recovery = BeforeInstall::capture(repo, paths, publication.original.clone())?;
     let recovery_path = session_dir(repo)?.join("install.json");
-    atomic_write(&recovery_path, &serde_json::to_vec(&recovery)?)?;
-    if let Err(error) = apply_result(
-        repo,
-        previous,
-        bytes,
-        manifest,
-        (&old_refs, &new_refs),
-        (&old_head, &new_head),
-    ) {
+    crate::repo::write_json(&recovery_path, &recovery)?;
+    let mut publish = || -> Result<()> {
+        // The original checkout was clean. Its old content remains recoverable in old HEAD,
+        // and every unexpected base-side file is backed up by reconciliation before replacement.
+        repo.overlay(["read-tree", &publication.head])?;
+        // read-tree changes only the overlay index. A concurrent base commit can
+        // still change which working leaves we must journal before touching them.
+        let current = Repo::discover(&repo.root)?;
+        let (previous_now, incoming_now) = preflight(&current, previous, manifest)?;
+        let paths: BTreeSet<_> = previous_now
+            .keys()
+            .chain(incoming_now.keys())
+            .cloned()
+            .collect();
+        let repo = &current.with_layout(&paths);
+        if previous_now != old_files
+            || incoming_now != incoming
+            || repo.base(["ls-files", "--stage", "-z"])? != recovery.base_entries
+        {
+            recovery.snapshot_base(repo, paths)?;
+            crate::repo::write_json(&recovery_path, &recovery)?;
+        }
+        let mut released = Vec::new();
+        for path in previous_now
+            .keys()
+            .filter(|path| !incoming_now.contains_key(*path))
+        {
+            released.push((path, repo.indexed(path, false)?));
+        }
+        released.sort_by_key(|(_, base)| base.is_some());
+        for (path, base) in released {
+            repo.replace_managed(previous, path, base.as_ref(), true, false)?;
+            repo.skip(path, false)?;
+        }
+        atomic_write(&repo.root.join(MANIFEST), bytes)?;
+        ops::reconcile_pull(repo, manifest, &incoming_now)?;
+        publication.commit(repo)
+    };
+    if let Err(error) = publish() {
         return match recovery.restore(repo) {
             Ok(()) => {
                 fs::remove_file(&recovery_path)?;
                 Err(error.context("pull could not be installed; original overlay state was restored"))
             },
-            Err(rollback) => Err(error.context(format!("pull could not be installed; rollback also failed ({rollback:#}); previous content remains in overlay commit {old_head} and rescued files are under .overgit/local/backups"))),
+            Err(rollback) => Err(error.context(format!("pull could not be installed; rollback also failed ({rollback:#}); previous content remains in overlay commit {} and rescued files are under .overgit/local/backups", publication.original))),
         };
     }
     fs::remove_file(&recovery_path)?;
@@ -661,11 +647,11 @@ fn recover_install(repo: &Repo) -> Result<bool> {
         return Ok(false);
     }
     crate::repo::ensure_not_symlink(&path)?;
-    let recovery: BeforeInstall = serde_json::from_slice(&fs::read(&path)?)?;
+    let recovery: BeforeInstall = crate::repo::read_json(&path)?;
     let state = read_session(repo)?;
     let checkout = open_checkout(repo)?;
-    let current_head = git::text(repo.overlay(["rev-parse", "HEAD"])?)?;
-    let target_head = git::text(checkout.overlay(["rev-parse", "HEAD"])?)?;
+    let current_head = repo.overlay_head()?;
+    let target_head = checkout.overlay_head()?;
     let current_refs = refs(repo)?;
     if current_head == target_head
         && current_refs == refs(&checkout)?
@@ -685,79 +671,11 @@ fn recover_install(repo: &Repo) -> Result<bool> {
     Ok(false)
 }
 
-fn apply_result(
-    repo: &Repo,
-    previous: &Manifest,
-    bytes: &[u8],
-    manifest: &Manifest,
-    refs: (&BTreeMap<String, Reference>, &BTreeMap<String, Reference>),
-    heads: (&str, &str),
-) -> Result<()> {
-    let (old_refs, new_refs) = refs;
-    let (old_head, new_head) = heads;
-    // The original checkout was clean. Its old content remains recoverable in old HEAD,
-    // and every unexpected base-side file is backed up by reconciliation before replacement.
-    repo.overlay(["read-tree", new_head])?;
-    let incoming = repo.managed_files(manifest)?;
-    let old_files = repo.managed_files(previous)?;
-    let repo = &repo.with_layout(old_files.keys().chain(incoming.keys()));
-    let mut released = Vec::new();
-    for path in old_files
-        .keys()
-        .filter(|path| !incoming.contains_key(*path))
-    {
-        released.push((path, repo.indexed(path, false)?));
-    }
-    released.sort_by_key(|(_, base)| base.is_some());
-    for (path, base) in released {
-        repo.replace(path, base.as_ref(), true, false)?;
-        if base.is_none() {
-            ops::prune_opaque_parents(repo, previous, path)?;
-        }
-        repo.skip(path, false)?;
-    }
-    atomic_write(&repo.root.join(MANIFEST), bytes)?;
-    ops::reconcile_pull(repo)?;
-    let mut commands = String::from("start\n");
-    for (name, reference) in new_refs {
-        if !reference.symbolic.is_empty() {
-            continue;
-        }
-        let old = old_refs.get(name).filter(|old| old.symbolic.is_empty());
-        if old.is_none_or(|old| old.oid != reference.oid) {
-            use std::fmt::Write as _;
-            writeln!(
-                commands,
-                "update {name} {} {}",
-                reference.oid,
-                old.map_or_else(|| "0".repeat(reference.oid.len()), |old| old.oid.clone())
-            )?;
-        }
-    }
-    for (name, reference) in old_refs {
-        if reference.symbolic.is_empty() && !new_refs.contains_key(name) {
-            use std::fmt::Write as _;
-            writeln!(commands, "delete {name} {}", reference.oid)?;
-        }
-    }
-    if head_branch(repo)?.is_none() && new_head != old_head {
-        use std::fmt::Write as _;
-        writeln!(commands, "update HEAD {new_head} {old_head}")?;
-    }
-    commands.push_str("prepare\ncommit\n");
-    let output = git::output(
-        repo.overlay_cmd().args(["update-ref", "--stdin"]),
-        Some(commands.as_bytes()),
-    )?;
-    git::check(&output)?;
-    Ok(())
-}
-
-#[derive(serde::Serialize, serde::Deserialize)]
+#[derive(Default, serde::Serialize, serde::Deserialize)]
 struct BeforeInstall {
     head: String,
     manifest: Vec<u8>,
-    work: BTreeMap<String, Option<Snapshot>>,
+    work: WorkingFiles,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     directories: BTreeMap<String, bool>,
     overlay_index: Vec<u8>,
@@ -770,173 +688,93 @@ struct BeforeInstall {
     exclude: Option<Vec<u8>>,
 }
 impl BeforeInstall {
-    fn capture(
-        repo: &Repo,
-        previous: &Manifest,
-        incoming: &Manifest,
-        head: String,
-    ) -> Result<Self> {
-        let paths: BTreeSet<_> = repo
-            .managed_files(previous)?
-            .into_keys()
-            .chain(repo.managed_files(incoming)?.into_keys())
-            .collect();
-        let repo = &repo.with_layout(&paths);
-        let directories = crate::mutation::directory_state(repo, &paths)?;
-        let work = paths
-            .into_iter()
-            .map(|path| Ok((path.clone(), repo.work(&path)?)))
-            .collect::<Result<_>>()?;
-        let exclude = match fs::read(repo.common.join("info/exclude")) {
-            Ok(bytes) => Some(bytes),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
-        };
-        Ok(Self {
+    fn capture(repo: &Repo, paths: BTreeSet<String>, head: String) -> Result<Self> {
+        let index = repo.index_path(true)?;
+        let mut before = Self {
             head,
             manifest: fs::read(repo.root.join(MANIFEST))?,
-            work,
-            directories,
-            overlay_index: fs::read(index_path(repo, true)?)?,
-            overlay_shared_indexes: shared_indexes(&index_path(repo, true)?)?,
-            base_index: optional_bytes(&index_path(repo, false)?)?,
-            base_shared_indexes: shared_indexes(&index_path(repo, false)?)?,
-            base_entries: repo.base(["ls-files", "--stage", "-z"])?,
-            exclude,
-        })
+            overlay_index: fs::read(&index)?,
+            overlay_shared_indexes: shared_indexes(&index, |path| Ok(Some(fs::read(path)?)))?,
+            exclude: optional_bytes(&repo.common.join("info/exclude"))?,
+            ..Self::default()
+        };
+        before.snapshot_base(repo, paths)?;
+        Ok(before)
+    }
+    fn snapshot_base(&mut self, repo: &Repo, paths: BTreeSet<String>) -> Result<()> {
+        let index = repo.index_path(false)?;
+        self.base_index = optional_bytes(&index)?;
+        self.base_shared_indexes = shared_indexes(&index, |path| Ok(Some(fs::read(path)?)))?;
+        self.base_entries = repo.base(["ls-files", "--stage", "-z"])?;
+        self.directories = crate::mutation::directory_state(repo, &paths)?;
+        self.work = repo.working_files(paths)?;
+        Ok(())
     }
     fn restore(self, repo: &Repo) -> Result<()> {
         let repo = &repo.with_layout(self.work.keys());
-        let base_lock = index_path(repo, false)?.with_file_name("index.lock");
+        let base_lock = repo.index_path(false)?.with_file_name("index.lock");
         crate::repo::ensure_not_symlink(&base_lock)?;
         ensure!(!base_lock.exists(), "base Git index is locked");
         ensure!(
             repo.base(["ls-files", "--stage", "-z"])? == self.base_entries,
             "base index entries changed after pull installation began; preserve the pull recovery session before retrying"
         );
-        let manifest: Manifest = serde_json::from_slice(&self.manifest)?;
-        manifest.validate()?;
+        let manifest = Manifest::parse(&self.manifest)?;
         let protection = ops::exclude_bytes(repo, Some(&manifest), !repo.detached())?;
-        let index = index_path(repo, true)?;
-        let lock = index.with_file_name("index.lock");
-        crate::repo::ensure_not_symlink(&lock)?;
-        let _guard = crate::mutation::GitIndexLock::acquire(lock)?;
+        let index = repo.index_path(true)?;
+        let _guard = crate::mutation::GitIndexLock::acquire(&index)?;
         restore_shared_indexes(&index, &self.overlay_shared_indexes)?;
-        restore_shared_indexes(&index_path(repo, false)?, &self.base_shared_indexes)?;
+        restore_shared_indexes(&repo.index_path(false)?, &self.base_shared_indexes)?;
         let original_flags = saved_base_flags(repo, self.base_index.as_deref(), &self.work)?;
         // External staging after interruption can hold the only copy of new bytes.
         // Rescue payloads before replacing their last index reference. Parsing the
         // index also refuses an unresolved external merge before changing files.
-        for path in repo.index(true)?.keys() {
-            if let Some(value) = repo.indexed(path, true)? {
-                repo.rescue(path, &value)?;
-            }
-        }
-        let manifest_path = repo.root.join(MANIFEST);
-        crate::repo::ensure_not_symlink(&manifest_path)?;
-        if let Some(current) = crate::repo::read_snapshot(&manifest_path)?
-            && (current.data != self.manifest || current.mode != "100644")
-        {
-            repo.rescue(MANIFEST, &current)?;
-        }
-        crate::mutation::recover_work(repo, &self.work, &self.directories)?;
-        atomic_write(&repo.root.join(MANIFEST), &self.manifest)?;
-        atomic_write(&index, &self.overlay_index)?;
+        repo.restore_objects(&BTreeMap::new(), repo.overlay_snapshots(false)?)?;
+        crate::repo::ensure_not_symlink(&repo.root.join(MANIFEST))?;
+        crate::mutation::restore_checkout(
+            repo,
+            &index,
+            &crate::model::Snapshot::regular(self.manifest),
+            &self.overlay_index,
+            &self.work,
+            &self.directories,
+        )?;
         // Restore only owned paths on the current index, preserving unrelated flags
         // even if a Git index lock or another interruption makes recovery retry.
         for (path, flag) in original_flags {
-            for option in [
-                if flag.eq_ignore_ascii_case(&b'S') {
-                    "--skip-worktree"
-                } else {
-                    "--no-skip-worktree"
-                },
-                if flag.is_ascii_lowercase() {
-                    "--assume-unchanged"
-                } else {
-                    "--no-assume-unchanged"
-                },
-            ] {
-                repo.base([
-                    OsString::from("update-index"),
-                    OsString::from(option),
-                    OsString::from("--"),
-                    path.clone(),
-                ])?;
+            // If an external writer removed an owned entry, Git must reject
+            // this rollback so that the recovery journal remains available.
+            for option in git::IndexFlags::from(flag).options() {
+                repo.base(["update-index", option, "--", &path])?;
             }
         }
-        let exclude = repo.common.join("info/exclude");
         // Other worktrees and manual ignore rules can change while recovery waits.
-        atomic_write(&exclude, &protection)?;
+        repo.protect(&protection)?;
         Ok(())
     }
-}
-
-fn shared_indexes(index: &Path) -> Result<BTreeMap<String, Vec<u8>>> {
-    let mut snapshots = BTreeMap::new();
-    for entry in fs::read_dir(index.parent().context("index has no parent")?)? {
-        let entry = entry?;
-        if let Some(name) = entry.file_name().to_str()
-            && name.starts_with("sharedindex.")
-        {
-            crate::repo::ensure_not_symlink(&entry.path())?;
-            snapshots.insert(name.to_owned(), fs::read(entry.path())?);
-        }
-    }
-    Ok(snapshots)
-}
-
-fn restore_shared_indexes(index: &Path, snapshots: &BTreeMap<String, Vec<u8>>) -> Result<()> {
-    let directory = index.parent().context("index has no parent")?;
-    for (name, bytes) in snapshots {
-        ensure!(
-            name.starts_with("sharedindex.") && !name.contains('/'),
-            "invalid shared index snapshot name"
-        );
-        let path = directory.join(name);
-        crate::repo::ensure_not_symlink(&path)?;
-        if !path.try_exists()? {
-            atomic_write(&path, bytes)?;
-        }
-    }
-    Ok(())
 }
 
 fn saved_base_flags(
     repo: &Repo,
     bytes: Option<&[u8]>,
-    work: &BTreeMap<String, Option<Snapshot>>,
-) -> Result<Vec<(OsString, u8)>> {
+    work: &WorkingFiles,
+) -> Result<Vec<(String, u8)>> {
     let Some(bytes) = bytes else {
         return Ok(Vec::new());
     };
-    let index = index_path(repo, false)?;
+    let index = repo.index_path(false)?;
     let temporary =
         tempfile::NamedTempFile::new_in(index.parent().context("index has no parent")?)?;
     fs::write(temporary.path(), bytes)?;
-    let output = git::output(
-        repo.base_cmd()
-            .env("GIT_INDEX_FILE", temporary.path())
-            .args(["ls-files", "-v", "-z"]),
-        None,
-    )?;
-    git::check(&output)?;
-    output
-        .stdout
-        .split(|byte| *byte == 0)
-        .filter(|record| !record.is_empty())
-        .filter_map(|record| {
-            let path = record
-                .get(2..)
-                .and_then(|path| std::str::from_utf8(path).ok())?;
-            work.contains_key(path).then_some((path, record))
-        })
-        .map(|(path, record)| {
-            ensure!(
-                record.len() >= 3 && record[1] == b' ',
-                "invalid base flag record"
-            );
-            Ok((OsString::from(path), record[0]))
-        })
-        .collect()
+    let flags = repo.flag_bytes(Some(temporary.path()))?;
+    let mut saved = Vec::new();
+    for row in git::records(&flags) {
+        if let Some(path) = row.get(2..).and_then(|p| str::from_utf8(p).ok())
+            && work.contains_key(path)
+        {
+            ensure!(row.len() >= 3 && row[1] == b' ', "invalid base flag record");
+            saved.push((path.to_owned(), row[0]));
+        }
+    }
+    Ok(saved)
 }

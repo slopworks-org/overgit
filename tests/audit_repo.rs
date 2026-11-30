@@ -1,74 +1,17 @@
+mod support;
 #[cfg(test)]
 mod tests {
+    use crate::support::assert_file;
+    use crate::support::{OutputExt as _, Sandbox};
     use std::{
         ffi::OsString,
         fs,
-        io::Write as _,
-        os::unix::{
-            ffi::OsStringExt as _,
-            fs::{PermissionsExt as _, symlink},
-        },
+        os::unix::{ffi::OsStringExt as _, fs::symlink},
         path::{Path, PathBuf},
-        process::{Command, Output, Stdio},
     };
-    use tempfile::TempDir;
-
-    struct Sandbox {
-        temporary: TempDir,
-        root: PathBuf,
-    }
     impl Sandbox {
-        fn new() -> Self {
-            let temporary = tempfile::tempdir().unwrap();
-            let root = temporary.path().join("base");
-            fs::create_dir(&root).unwrap();
-            let sandbox = Self { temporary, root };
-            sandbox.git(&["init", "--initial-branch=main"]);
-            fs::write(sandbox.root.join("tracked.txt"), b"base\n").unwrap();
-            sandbox.git(&["add", "--all"]);
-            sandbox.git(&["commit", "-m", "base"]);
-            sandbox.cli(&["init"], 0);
-            sandbox
-        }
-        fn command(&self, executable: &str) -> Command {
-            let mut command = Command::new(executable);
-            command
-                .current_dir(&self.root)
-                .env_clear()
-                .env("PATH", std::env::var_os("PATH").unwrap())
-                .env("HOME", self.temporary.path())
-                .env("GIT_CONFIG_GLOBAL", "/dev/null")
-                .env("GIT_CONFIG_SYSTEM", "/dev/null")
-                .env("GIT_CONFIG_NOSYSTEM", "1")
-                .env("GIT_AUTHOR_NAME", "Audit Test")
-                .env("GIT_AUTHOR_EMAIL", "audit@example.invalid")
-                .env("GIT_COMMITTER_NAME", "Audit Test")
-                .env("GIT_COMMITTER_EMAIL", "audit@example.invalid")
-                .env("GIT_EDITOR", "true")
-                .env("GIT_PAGER", "cat");
-            command
-        }
-        fn checked(&self, executable: &str, args: &[&str], code: i32) -> Output {
-            let output = self.command(executable).args(args).output().unwrap();
-            assert_eq!(
-                output.status.code(),
-                Some(code),
-                "{args:?}\n{}\n{}",
-                String::from_utf8_lossy(&output.stdout),
-                String::from_utf8_lossy(&output.stderr)
-            );
-            output
-        }
-        fn git(&self, args: &[&str]) -> Output {
-            self.checked("git", args, 0)
-        }
-        fn cli(&self, args: &[&str], code: i32) -> Output {
-            self.checked(env!("CARGO_BIN_EXE_overgit"), args, code)
-        }
         fn own(&self) {
-            fs::write(self.root.join("tracked.txt"), b"overlay\n").unwrap();
-            self.cli(&["add", "tracked.txt"], 0);
-            self.cli(&["commit", "-m", "overlay"], 0);
+            self.commit_file("tracked.txt", b"overlay\n", "overlay");
         }
     }
 
@@ -82,42 +25,33 @@ mod tests {
 
     #[test]
     fn base_info_parent_symlink_is_rejected_before_any_external_write() {
-        let sandbox = Sandbox::new();
+        let sandbox = Sandbox::new(&[("tracked.txt", b"base\n")]).initialized();
         sandbox.own();
         let outside = redirect_directory(&sandbox, ".git/info", "base-info");
         let before = fs::read(outside.join("exclude")).unwrap();
-        sandbox.cli(&["apply"], 1);
+        sandbox.cli("apply", 1);
         assert_eq!(fs::read(outside.join("exclude")).unwrap(), before);
-        assert_eq!(
-            fs::read(sandbox.root.join("tracked.txt")).unwrap(),
-            b"overlay\n"
-        );
+        sandbox.assert_file("tracked.txt", b"overlay\n");
     }
 
     #[test]
     fn overlay_info_parent_symlink_is_rejected_before_doctor_fix() {
-        let sandbox = Sandbox::new();
+        let sandbox = Sandbox::new(&[("tracked.txt", b"base\n")]).initialized();
         let outside = redirect_directory(&sandbox, ".overgit/.git/info", "overlay-info");
         fs::write(outside.join("exclude"), b"# external sentinel\n").unwrap();
-        sandbox.cli(&["doctor", "--fix"], 1);
-        assert_eq!(
-            fs::read(outside.join("exclude")).unwrap(),
-            b"# external sentinel\n"
-        );
+        sandbox.cli("doctor --fix", 1);
+        assert_file(&outside, "exclude", b"# external sentinel\n");
     }
 
     #[test]
     fn git_object_parent_symlink_cannot_redirect_owned_content() {
-        let sandbox = Sandbox::new();
+        let sandbox = Sandbox::new(&[("tracked.txt", b"base\n")]).initialized();
         let outside = redirect_directory(&sandbox, ".overgit/.git/objects", "overlay-objects");
         let before = directory_entries(&outside);
-        fs::write(sandbox.root.join("private"), b"never outside\n").unwrap();
-        sandbox.cli(&["add", "private"], 1);
+        sandbox.write("private", b"never outside\n");
+        sandbox.cli("add private", 1);
         assert_eq!(directory_entries(&outside), before);
-        assert_eq!(
-            fs::read(sandbox.root.join("private")).unwrap(),
-            b"never outside\n"
-        );
+        sandbox.assert_file("private", b"never outside\n");
     }
 
     fn directory_entries(path: &Path) -> Vec<PathBuf> {
@@ -135,31 +69,24 @@ mod tests {
 
     #[test]
     fn custom_hook_parent_symlink_cannot_redirect_hook_installation() {
-        let sandbox = Sandbox::new();
+        let sandbox = Sandbox::new(&[("tracked.txt", b"base\n")]).initialized();
         let outside = sandbox.temporary.path().join("outside-hooks");
         fs::create_dir(&outside).unwrap();
         fs::create_dir(sandbox.root.join("settings")).unwrap();
         symlink(&outside, sandbox.root.join("settings/redirect")).unwrap();
-        sandbox.git(&["config", "core.hooksPath", "settings/redirect/hooks"]);
-        sandbox.cli(&["hooks", "install"], 1);
+        sandbox.git("config core.hooksPath settings/redirect/hooks");
+        sandbox.cli("hooks install", 1);
         assert!(fs::read_dir(outside).unwrap().next().is_none());
     }
 
     #[test]
     fn unrelated_non_utf8_base_path_does_not_block_utf8_ownership() {
-        let sandbox = Sandbox::new();
-        let oid = sandbox.git(&["rev-parse", "HEAD:tracked.txt"]).stdout;
+        let sandbox = Sandbox::new(&[("tracked.txt", b"base\n")]).initialized();
+        let oid = sandbox.git("rev-parse HEAD:tracked.txt");
         let mut record =
             format!("100644 {}\t", String::from_utf8(oid).unwrap().trim()).into_bytes();
         record.extend_from_slice(b"raw-\xff\0");
-        let mut child = sandbox
-            .command("git")
-            .args(["update-index", "-z", "--index-info"])
-            .stdin(Stdio::piped())
-            .spawn()
-            .unwrap();
-        child.stdin.take().unwrap().write_all(&record).unwrap();
-        assert!(child.wait().unwrap().success());
+        sandbox.git_input(&[], &["update-index", "-z", "--index-info"], &record);
         let raw = OsString::from_vec(b"raw-\xff".to_vec());
         let hidden = sandbox
             .command("git")
@@ -167,74 +94,42 @@ mod tests {
             .arg(&raw)
             .output()
             .unwrap();
-        assert!(
-            hidden.status.success(),
-            "{}",
-            String::from_utf8_lossy(&hidden.stderr)
-        );
-        sandbox.git(&["commit", "-m", "raw name"]);
+        hidden.assert_success();
+        sandbox.git("commit -m 'raw name'");
         sandbox.own();
-        sandbox.cli(&["detach"], 0);
-        assert_eq!(
-            fs::read(sandbox.root.join("tracked.txt")).unwrap(),
-            b"base\n"
-        );
-        sandbox.cli(&["attach"], 0);
-        sandbox.git(&["add", "--all"]);
-        assert!(
-            sandbox
-                .git(&["diff", "--cached", "--name-only", "-z"])
-                .stdout
-                .is_empty()
-        );
+        sandbox.run("detach");
+        sandbox.assert_file("tracked.txt", b"base\n");
+        sandbox.run("attach");
+        sandbox.git("add --all");
+        assert!(sandbox.git("diff --cached --name-only -z").is_empty());
     }
 
     #[test]
     fn passthrough_preserves_git_quiet_color_and_wildcard_options() {
-        let sandbox = Sandbox::new();
+        let sandbox = Sandbox::new(&[("tracked.txt", b"base\n")]).initialized();
         sandbox.own();
-        fs::write(sandbox.root.join("tracked.txt"), b"modified\n").unwrap();
-        let quiet = sandbox.cli(&["diff", "--quiet"], 1);
+        sandbox.write("tracked.txt", b"modified\n");
+        let quiet = sandbox.cli("diff --quiet", 1);
         assert!(quiet.stdout.is_empty());
-        let wildcard = sandbox.cli(&["diff", "--", "*.txt"], 0);
-        assert!(String::from_utf8_lossy(&wildcard.stdout).contains("modified"));
-        let log = sandbox.cli(&["log", "--color=always", "--oneline", "-1"], 0);
+        let wildcard = sandbox.run("diff -- '*.txt'");
+        assert!(wildcard.stdout_text().contains("modified"));
+        let log = sandbox.run("log --color=always --oneline -1");
         assert!(log.stdout.contains(&0x1b));
     }
 
     #[test]
     fn passthrough_inherits_user_prompt_and_external_diff_environment() {
-        let sandbox = Sandbox::new();
+        let sandbox = Sandbox::new(&[("tracked.txt", b"base\n")]).initialized();
         sandbox.own();
-        let wrapper_dir = sandbox.temporary.path().join("bin");
-        fs::create_dir(&wrapper_dir).unwrap();
-        let real_git = std::env::split_paths(&std::env::var_os("PATH").unwrap())
-            .map(|entry| entry.join("git"))
-            .find(|path| path.is_file())
-            .unwrap();
-        let wrapper = wrapper_dir.join("git");
-        fs::write(&wrapper, b"#!/bin/sh\nprintf '%s|%s|%s\\n' \"$*\" \"${GIT_TERMINAL_PROMPT-unset}\" \"${GIT_EXTERNAL_DIFF-unset}\" >> \"$WRAPPER_LOG\"\nexec \"$REAL_GIT\" \"$@\"\n").unwrap();
-        fs::set_permissions(&wrapper, fs::Permissions::from_mode(0o755)).unwrap();
         let log = sandbox.temporary.path().join("git-calls");
-        let path = std::env::join_paths(
-            std::iter::once(wrapper_dir)
-                .chain(std::env::split_paths(&std::env::var_os("PATH").unwrap())),
-        )
-        .unwrap();
-        let output = sandbox
-            .command(env!("CARGO_BIN_EXE_overgit"))
+        let output = sandbox.wrapped_cli(r#"printf '%s|%s|%s\n' "$*" "${GIT_TERMINAL_PROMPT-unset}" "${GIT_EXTERNAL_DIFF-unset}" >> "$WRAPPER_LOG""#)
             .args(["git", "status", "--porcelain"])
-            .env("PATH", path)
-            .env("REAL_GIT", real_git)
             .env("WRAPPER_LOG", &log)
+            .env_remove("GIT_TERMINAL_PROMPT")
             .env("GIT_EXTERNAL_DIFF", "audit-diff-helper")
             .output()
             .unwrap();
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
+        output.assert_success();
         let calls = fs::read_to_string(log).unwrap();
         assert!(
             calls
@@ -249,14 +144,14 @@ mod tests {
     }
     #[test]
     fn file_and_directory_rescues_include_named_recovery_metadata() {
-        let sandbox = Sandbox::new();
+        let sandbox = Sandbox::new(&[("tracked.txt", b"base\n")]).initialized();
         sandbox.own();
-        fs::write(sandbox.root.join("tracked.txt"), b"unexpected edit\n").unwrap();
-        sandbox.cli(&["apply"], 0);
+        sandbox.write("tracked.txt", b"unexpected edit\n");
+        sandbox.run("apply");
         fs::remove_file(sandbox.root.join("tracked.txt")).unwrap();
         fs::create_dir(sandbox.root.join("tracked.txt")).unwrap();
-        fs::write(sandbox.root.join("tracked.txt/child"), b"directory edit\n").unwrap();
-        sandbox.cli(&["apply", "--force"], 0);
+        sandbox.write("tracked.txt/child", b"directory edit\n");
+        sandbox.run("apply --force");
         let mut types = Vec::new();
         for entry in fs::read_dir(sandbox.root.join(".overgit/local/backups")).unwrap() {
             let directory = entry.unwrap().path();
@@ -268,13 +163,10 @@ mod tests {
             assert!(!metadata["reason"].as_str().unwrap().is_empty());
             assert!(!metadata["original_mode"].as_str().unwrap().is_empty());
             assert_eq!(metadata["content_location"], "content");
-            assert_eq!(fs::read(directory.join("path")).unwrap(), b"tracked.txt");
+            assert_file(&directory, "path", b"tracked.txt");
             types.push(metadata["original_type"].as_str().unwrap().to_owned());
             if metadata["original_type"] == "directory" {
-                assert_eq!(
-                    fs::read(directory.join("content/child")).unwrap(),
-                    b"directory edit\n"
-                );
+                assert_file(&directory, "content/child", b"directory edit\n");
             }
         }
         types.sort();

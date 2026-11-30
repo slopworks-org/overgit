@@ -1,6 +1,5 @@
 use crate::{
-    git,
-    model::{MANIFEST, Snapshot, parents, validate_path},
+    model::{MANIFEST, Snapshot, WorkingFiles, parents, validate_path},
     repo::{Repo, atomic_write, ensure_not_symlink, leaf_metadata},
 };
 use anyhow::{Context as _, Result, bail, ensure};
@@ -22,7 +21,7 @@ struct Before {
     manifest: Option<Snapshot>,
     exclude: Option<Snapshot>,
     detached: Option<Snapshot>,
-    work: BTreeMap<String, Option<Snapshot>>,
+    work: WorkingFiles,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     directories: BTreeMap<String, bool>,
     flags: BTreeMap<String, Option<u8>>,
@@ -40,74 +39,43 @@ pub fn assert_clear(repo: &Repo) -> Result<()> {
 }
 fn raw(path: &Path) -> Result<Option<Snapshot>> {
     ensure_not_symlink(path)?;
-    match fs::read(path) {
-        Ok(data) => Ok(Some(Snapshot {
-            mode: "100644".into(),
-            data,
-        })),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
-        Err(error) => Err(error.into()),
-    }
-}
-fn index_path(repo: &Repo) -> Result<PathBuf> {
-    Ok(
-        git::text(repo.overlay(["rev-parse", "--path-format=absolute", "--git-path", "index"])?)?
-            .into(),
-    )
-}
-fn head(repo: &Repo) -> Result<Option<String>> {
-    let output = git::output(
-        repo.overlay_cmd()
-            .args(["rev-parse", "--verify", "--quiet", "HEAD"]),
-        None,
-    )?;
-    if output.status.success() {
-        return Ok(Some(git::text(output.stdout)?));
-    }
-    ensure!(output.status.code() == Some(1), "cannot read overlay HEAD");
-    Ok(None)
+    Ok(crate::repo::optional_bytes(path)?.map(Snapshot::regular))
 }
 fn capture(repo: &Repo, paths: &[String]) -> Result<Before> {
     let repo = &repo.with_layout(paths);
-    let index = index_path(repo)?;
+    let index = repo.index_path(true)?;
     ensure!(
         !index.with_extension("lock").exists(),
         "overlay Git index is locked"
     );
-    let mut shared_indexes = BTreeMap::new();
-    let directory = index.parent().context("index has no parent")?;
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
-            continue;
-        };
-        if name.starts_with("sharedindex.")
-            && let Some(value) = raw(&entry.path())?
-        {
-            shared_indexes.insert(name, value);
+    // A native Git process can stage unrelated work while we read blobs. Keep the
+    // raw index and its payloads from one generation, including during rollback.
+    for _ in 0..2 {
+        let before = capture_generation(repo, paths, &index)?;
+        if raw(&index)? == before.index {
+            return Ok(before);
         }
     }
-    let mut indexed = BTreeMap::new();
-    for path in repo.index(true)?.keys() {
-        if let Some(value) = repo.indexed(path, true)? {
-            indexed.insert(path.clone(), value);
-        }
-    }
+    bail!("overlay index changed during snapshot; retry")
+}
+fn capture_generation(repo: &Repo, paths: &[String], index: &Path) -> Result<Before> {
+    let raw_index = raw(index)?;
+    let shared_indexes = shared_indexes(index, |path| {
+        Ok(crate::repo::optional_bytes(path)?.map(Snapshot::regular))
+    })?;
+    let indexed = repo.overlay_snapshots(false)?.collect::<Result<_>>()?;
     let mut work = BTreeMap::new();
     let mut flags = BTreeMap::new();
-    let base_flags_raw = repo.base(["ls-files", "-v", "-z"])?;
-    let base_flags: BTreeMap<&[u8], u8> = base_flags_raw
-        .split(|byte| *byte == 0)
-        .filter_map(|row| Some((row.get(2..)?, *row.first()?)))
-        .collect();
+    let flag_bytes = repo.flag_bytes(None)?;
+    let base_flags: BTreeMap<_, _> = crate::git::flag_records(&flag_bytes).collect();
     for path in paths {
         work.insert(path.clone(), repo.work(path)?);
-        flags.insert(path.clone(), base_flags.get(path.as_bytes()).copied());
+        flags.insert(path.clone(), base_flags.get(path.as_str()).copied());
     }
     Ok(Before {
         version: 1,
-        head: head(repo)?,
-        index: raw(&index)?,
+        head: repo.head(true)?,
+        index: raw_index,
         shared_indexes,
         indexed,
         manifest: raw(&repo.root.join(MANIFEST))?,
@@ -121,7 +89,7 @@ fn capture(repo: &Repo, paths: &[String]) -> Result<Before> {
 pub fn run<T>(repo: &Repo, paths: &[String], change: impl FnOnce() -> Result<T>) -> Result<T> {
     assert_clear(repo)?;
     let before = capture(repo, paths)?;
-    atomic_write(&repo.local("mutation.json"), &serde_json::to_vec(&before)?)?;
+    crate::repo::write_json(&repo.local("mutation.json"), &before)?;
     match change() {
         Ok(value) => { fs::remove_file(repo.local("mutation.json"))?; Ok(value) }
         Err(error) => match recover(repo) {
@@ -151,7 +119,7 @@ fn restore_raw(repo: &Repo, path: &Path, label: &str, wanted: Option<&Snapshot>)
     Ok(())
 }
 pub fn recover(repo: &Repo) -> Result<()> {
-    let state: Before = serde_json::from_slice(&fs::read(repo.local("mutation.json"))?)?;
+    let state: Before = crate::repo::read_json(&repo.local("mutation.json"))?;
     let original_files = state
         .manifest
         .as_ref()
@@ -163,48 +131,20 @@ pub fn recover(repo: &Repo) -> Result<()> {
     let repo = &repo.with_layout(state.work.keys().chain(original_files.keys()));
     ensure!(state.version == 1, "unsupported mutation recovery version");
     ensure!(
-        head(repo)? == state.head,
+        repo.head(true)? == state.head,
         "overlay HEAD changed after the interrupted operation; preserve mutation.json and restore it manually"
     );
-    for (path, value) in &state.work {
-        repo.validate_leaf(path)?;
-        if let Some(value) = value {
-            value.validate()?;
-        }
-    }
-    let index = index_path(repo)?;
-    let lock = index.with_file_name("index.lock");
-    ensure_not_symlink(&lock)?;
-    let _index_guard = GitIndexLock::acquire(lock)?;
-    for (name, value) in &state.shared_indexes {
-        ensure!(
-            name.starts_with("sharedindex.") && !name.contains('/'),
-            "invalid shared index name"
-        );
-        let file = index.parent().context("index has no parent")?.join(name);
-        if !file.try_exists()? {
-            atomic_write(&file, &value.data)?;
-        }
-    }
-    // A raw index is not a reachability root after it is moved out of Git metadata.
-    // Rescue the payload of every newly staged version before restoring the old index.
-    // A concurrent unresolved Git merge is rejected by the strict overlay index parser.
-    for path in repo.index(true)?.keys() {
-        if let Some(current) = repo.indexed(path, true)?
-            && state.indexed.get(path) != Some(&current)
-        {
-            repo.rescue(path, &current)?;
-        }
-    }
-    // Recreate saved objects as well as the raw index. Dangling blobs may have been
-    // pruned while recovery was pending, and a split index has an extra dependency.
-    for value in state.indexed.values() {
-        let output = git::output(
-            repo.overlay_cmd().args(["hash-object", "-w", "--stdin"]),
-            Some(&value.data),
-        )?;
-        git::check(&output)?;
-    }
+    repo.validate_work(&state.work)?;
+    let index = repo.index_path(true)?;
+    let _index_guard = GitIndexLock::acquire(&index)?;
+    restore_shared_indexes(
+        &index,
+        state
+            .shared_indexes
+            .iter()
+            .map(|(name, value)| (name, &value.data)),
+    )?;
+    repo.restore_objects(&state.indexed, repo.overlay_snapshots(false)?)?;
     recover_work(repo, &state.work, &state.directories)?;
     restore_raw(
         repo,
@@ -228,15 +168,14 @@ pub fn recover(repo: &Repo) -> Result<()> {
     // bytes and regenerate the union, rather than restoring a stale whole-file copy.
     let protection = recovery_protection(repo, &state)?;
     let exclude = crate::ops::exclude_bytes(repo, Some(&protection), !repo.detached())?;
-    atomic_write(&repo.common.join("info/exclude"), &exclude)?;
-    let current_raw = repo.base(["ls-files", "-v", "-z"])?;
-    let current_paths: std::collections::BTreeSet<&[u8]> = current_raw
-        .split(|byte| *byte == 0)
-        .filter_map(|row| row.get(2..))
+    repo.protect(&exclude)?;
+    let flag_bytes = repo.flag_bytes(None)?;
+    let current_paths: std::collections::BTreeSet<_> = crate::git::flag_records(&flag_bytes)
+        .map(|(path, _)| path)
         .collect();
     let mut flag_updates = Vec::new();
     for (path, flag) in &state.flags {
-        if !current_paths.contains(path.as_bytes()) {
+        if !current_paths.contains(path.as_str()) {
             continue;
         }
         let Some(flag) = flag else {
@@ -244,11 +183,7 @@ pub fn recover(repo: &Repo) -> Result<()> {
                 "base started tracking {path:?} while recovery was pending; resolve it explicitly"
             );
         };
-        flag_updates.push((
-            path.as_str(),
-            flag.eq_ignore_ascii_case(&b'S'),
-            flag.is_ascii_lowercase(),
-        ));
+        flag_updates.push((path.as_str(), (*flag).into()));
     }
     repo.set_base_flags(flag_updates)?;
     fs::remove_file(repo.local("mutation.json"))?;
@@ -274,7 +209,7 @@ pub(crate) fn directory_state<'a>(
 
 pub(crate) fn recover_work(
     repo: &Repo,
-    work: &BTreeMap<String, Option<Snapshot>>,
+    work: &WorkingFiles,
     directories: &BTreeMap<String, bool>,
 ) -> Result<()> {
     for dir in directories.keys() {
@@ -328,12 +263,35 @@ pub(crate) fn recover_work(
     Ok(())
 }
 
+/// Sync and pull publish the manifest and overlay index only after all original
+/// working files and directories are back in place.
+pub(crate) fn restore_checkout(
+    repo: &Repo,
+    index: &Path,
+    manifest: &Snapshot,
+    index_bytes: &[u8],
+    work: &WorkingFiles,
+    directories: &BTreeMap<String, bool>,
+) -> Result<()> {
+    let path = repo.root.join(MANIFEST);
+    if let Some(current) = crate::repo::read_snapshot(&path)?
+        && current != *manifest
+    {
+        repo.rescue(MANIFEST, &current)?;
+    }
+    recover_work(repo, work, directories)?;
+    atomic_write(&path, &manifest.data)?;
+    atomic_write(index, index_bytes)
+}
+
 pub(crate) struct GitIndexLock {
     path: PathBuf,
     _file: fs::File,
 }
 impl GitIndexLock {
-    pub(crate) fn acquire(path: PathBuf) -> Result<Self> {
+    pub(crate) fn acquire(index: &Path) -> Result<Self> {
+        let path = index.with_file_name("index.lock");
+        ensure_not_symlink(&path)?;
         let file = fs::File::options()
             .write(true)
             .create_new(true)
@@ -365,21 +323,50 @@ fn recovery_protection(repo: &Repo, state: &Before) -> Result<crate::model::Mani
         {
             if crate::model::validate_path(path).is_ok() {
                 let base = repo.indexed(path, false)?;
-                manifest.entries.insert(
-                    path.clone(),
-                    crate::model::Entry {
-                        kind: if base.is_some() {
-                            crate::model::Kind::Override
-                        } else {
-                            crate::model::Kind::Add
-                        },
-                        base,
-                    },
-                );
+                manifest
+                    .entries
+                    .insert(path.clone(), crate::model::Entry::owned(base));
             }
         }
         manifest.validate()?;
         manifest
     };
     Ok(manifest)
+}
+pub fn shared_indexes<T>(
+    index: &Path,
+    read: impl Fn(&Path) -> Result<Option<T>>,
+) -> Result<BTreeMap<String, T>> {
+    let mut snapshots = BTreeMap::new();
+    for entry in fs::read_dir(index.parent().context("index has no parent")?)? {
+        let entry = entry?;
+        if let Some(name) = entry.file_name().to_str()
+            && name.starts_with("sharedindex.")
+        {
+            ensure_not_symlink(&entry.path())?;
+            if let Some(snapshot) = read(&entry.path())? {
+                snapshots.insert(name.to_owned(), snapshot);
+            }
+        }
+    }
+    Ok(snapshots)
+}
+
+pub fn restore_shared_indexes<'a>(
+    index: &Path,
+    snapshots: impl IntoIterator<Item = (&'a String, &'a Vec<u8>)>,
+) -> Result<()> {
+    let directory = index.parent().context("index has no parent")?;
+    for (name, bytes) in snapshots {
+        ensure!(
+            name.starts_with("sharedindex.") && !name.contains('/'),
+            "invalid shared index snapshot name"
+        );
+        let path = directory.join(name);
+        ensure_not_symlink(&path)?;
+        if !path.try_exists()? {
+            atomic_write(&path, bytes)?;
+        }
+    }
+    Ok(())
 }

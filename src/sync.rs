@@ -1,6 +1,6 @@
 use crate::{
     git,
-    model::{Entry, Kind, MANIFEST, Manifest, Snapshot, validate_path},
+    model::{Entry, Kind, MANIFEST, Manifest, Snapshot, WorkingFiles, validate_path},
     repo::{Repo, atomic_write},
 };
 use anyhow::{Context as _, Result, bail, ensure};
@@ -8,8 +8,6 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
-    io::Write as _,
-    path::PathBuf,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -32,13 +30,6 @@ struct Pending {
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-struct BaseFlags {
-    skip: bool,
-    assume: bool,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
 struct SharedIndex {
     name: String,
     snapshot: Snapshot,
@@ -53,10 +44,10 @@ struct State {
     index: Snapshot,
     indexed: BTreeMap<String, Snapshot>,
     shared_index: Option<SharedIndex>,
-    work: BTreeMap<String, Option<Snapshot>>,
+    work: WorkingFiles,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     directories: BTreeMap<String, bool>,
-    base_flags: BTreeMap<String, BaseFlags>,
+    base_flags: BTreeMap<String, git::IndexFlags>,
     pending: BTreeMap<String, Pending>,
 }
 
@@ -69,18 +60,15 @@ enum Action {
     Drop,
 }
 
-struct Planned {
-    path: String,
-    before: Option<Snapshot>,
-    action: Action,
+struct Plan {
+    work: WorkingFiles,
+    actions: Vec<(String, Action)>,
 }
 
 fn read_state(repo: &Repo) -> Result<Option<State>> {
     let path = repo.local("sync.json");
-    let data = match fs::read(path) {
-        Ok(data) => data,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(error) => return Err(error.into()),
+    let Some(data) = crate::repo::optional_bytes(&path)? else {
+        return Ok(None);
     };
     let state: State = serde_json::from_slice(&data)
         .context("sync state is corrupt; preserve it before attempting recovery")?;
@@ -88,8 +76,7 @@ fn read_state(repo: &Repo) -> Result<Option<State>> {
         state.version == 2,
         "unsupported sync state version; preserve state and recover it before retrying"
     );
-    let manifest: Manifest = serde_json::from_slice(&state.manifest.data)?;
-    manifest.validate()?;
+    let manifest = Manifest::parse(&state.manifest.data)?;
     let repo = &repo.with_layout(state.work.keys().chain(manifest.entries.keys()));
     for snapshot in state.indexed.values() {
         snapshot.validate()?;
@@ -98,12 +85,7 @@ fn read_state(repo: &Repo) -> Result<Option<State>> {
         validate_shared_name(&shared.name)?;
         shared.snapshot.validate()?;
     }
-    for (path, snapshot) in &state.work {
-        repo.validate_leaf(path)?;
-        if let Some(snapshot) = snapshot {
-            snapshot.validate()?;
-        }
-    }
+    repo.validate_work(&state.work)?;
     for path in state.base_flags.keys() {
         ensure!(
             state.work.contains_key(path),
@@ -128,64 +110,30 @@ fn save_state(repo: &Repo, state: &State) -> Result<()> {
     atomic_write(&repo.local("sync.json"), &serde_json::to_vec_pretty(state)?)
 }
 
-fn index_path(repo: &Repo) -> Result<PathBuf> {
-    Ok(PathBuf::from(git::text(repo.overlay([
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-path",
-        "index",
-    ])?)?))
-}
-
-fn original_state(repo: &Repo, work: BTreeMap<String, Option<Snapshot>>) -> Result<State> {
+fn original_state(repo: &Repo, work: WorkingFiles) -> Result<State> {
+    let manifest = Snapshot::regular(fs::read(repo.root.join(MANIFEST))?);
+    Manifest::parse(&manifest.data)?;
+    let index_path = repo.index_path(true)?;
+    let index = Snapshot::regular(fs::read(&index_path)?);
+    let shared_index = shared_index(repo)?;
+    let entries = repo.overlay_snapshots(true)?;
+    ensure!(
+        fs::read(index_path)? == index.data,
+        "overlay index changed during snapshot; retry"
+    );
+    let indexed = entries.collect::<Result<_>>()?;
     Ok(State {
         version: 2,
         completed: false,
-        manifest: Snapshot {
-            mode: "100644".into(),
-            data: fs::read(repo.root.join(MANIFEST))?,
-        },
-        index: Snapshot {
-            mode: "100644".into(),
-            data: fs::read(index_path(repo)?)?,
-        },
-        indexed: indexed_content(repo)?,
-        shared_index: shared_index(repo)?,
+        manifest,
+        index,
+        indexed,
+        shared_index,
         base_flags: base_flags(repo, &work)?,
         directories: crate::mutation::directory_state(repo, work.keys())?,
         work,
         pending: BTreeMap::new(),
     })
-}
-
-fn indexed_content(repo: &Repo) -> Result<BTreeMap<String, Snapshot>> {
-    let mut indexed = BTreeMap::new();
-    for path in repo.index(true)?.keys() {
-        let snapshot = repo
-            .indexed(path, true)?
-            .with_context(|| format!("overlay content disappeared at {path:?}"))?;
-        snapshot.validate()?;
-        indexed.insert(path.clone(), snapshot);
-    }
-    Ok(indexed)
-}
-
-fn restore_indexed_objects(repo: &Repo, original: &BTreeMap<String, Snapshot>) -> Result<()> {
-    // Parse and load every current stage-zero payload before changing any index or
-    // worktree bytes. An unresolved Git merge is rejected instead of being flattened.
-    for (path, current) in indexed_content(repo)? {
-        if original.get(&path) != Some(&current) {
-            repo.rescue(&path, &current)?;
-        }
-    }
-    for snapshot in original.values() {
-        let output = git::output(
-            repo.overlay_cmd().args(["hash-object", "-w", "--stdin"]),
-            Some(&snapshot.data),
-        )?;
-        git::check(&output)?;
-    }
-    Ok(())
 }
 
 fn validate_shared_name(name: &str) -> Result<()> {
@@ -205,7 +153,8 @@ fn shared_index(repo: &Repo) -> Result<Option<SharedIndex>> {
         return Ok(None);
     }
     let path = repo.root.join(path);
-    let parent = index_path(repo)?
+    let parent = repo
+        .index_path(true)?
         .parent()
         .context("index has no parent")?
         .canonicalize()?;
@@ -225,10 +174,7 @@ fn shared_index(repo: &Repo) -> Result<Option<SharedIndex>> {
     crate::repo::ensure_not_symlink(&path)?;
     Ok(Some(SharedIndex {
         name,
-        snapshot: Snapshot {
-            mode: "100644".into(),
-            data: fs::read(path)?,
-        },
+        snapshot: Snapshot::regular(fs::read(path)?),
     }))
 }
 
@@ -236,7 +182,8 @@ fn restore_shared_index(repo: &Repo, shared: Option<&SharedIndex>) -> Result<()>
     let Some(shared) = shared else {
         return Ok(());
     };
-    let path = index_path(repo)?
+    let path = repo
+        .index_path(true)?
         .parent()
         .context("index has no parent")?
         .join(&shared.name);
@@ -244,81 +191,21 @@ fn restore_shared_index(repo: &Repo, shared: Option<&SharedIndex>) -> Result<()>
     if let Ok(bytes) = fs::read(&path)
         && bytes != shared.snapshot.data
     {
-        repo.rescue(
-            &shared.name,
-            &Snapshot {
-                mode: "100644".into(),
-                data: bytes,
-            },
-        )?;
+        repo.rescue(&shared.name, &Snapshot::regular(bytes))?;
     }
     atomic_write(&path, &shared.snapshot.data)
 }
 
-fn base_flags(
-    repo: &Repo,
-    work: &BTreeMap<String, Option<Snapshot>>,
-) -> Result<BTreeMap<String, BaseFlags>> {
-    let mut flags = BTreeMap::new();
-    let selected: BTreeMap<_, _> = work.keys().map(|path| (path.as_bytes(), path)).collect();
-    for row in repo
-        .base(["ls-files", "-v", "-z"])?
-        .split(|byte| *byte == 0)
-        .filter(|row| !row.is_empty())
-    {
-        let bytes = row.get(2..).context("invalid base flag record")?;
-        if let Some(path) = selected.get(bytes) {
-            flags.insert(
-                (*path).clone(),
-                BaseFlags {
-                    skip: row[0].eq_ignore_ascii_case(&b'S'),
-                    assume: row[0].is_ascii_lowercase(),
-                },
-            );
-        }
-    }
-    Ok(flags)
-}
-
-fn restore_flags(repo: &Repo, flags: &BTreeMap<String, BaseFlags>) -> Result<()> {
-    repo.set_base_flags(
-        flags
-            .iter()
-            .map(|(path, flag)| (path.as_str(), flag.skip, flag.assume)),
-    )
-}
-
-pub(crate) fn upstream(repo: &Repo, path: &str) -> Result<Option<Snapshot>> {
-    if !repo.base_head_exists()? {
-        return repo.indexed(path, false);
-    }
-    let bytes = repo.base_tree_entry(path)?;
-    if bytes.is_empty() {
-        return Ok(None);
-    }
-    let record = bytes
-        .split(|byte| *byte == 0)
-        .next()
-        .context("empty tree record")?;
-    let tab = record
-        .iter()
-        .position(|byte| *byte == b'\t')
-        .context("invalid tree record")?;
-    let mut fields = std::str::from_utf8(&record[..tab])?.split_whitespace();
-    let mode = fields.next().context("tree mode missing")?.to_owned();
-    let object_type = fields.next();
-    if object_type == Some("tree") && repo.file_or_directory(path) {
-        return Ok(None);
-    }
+fn base_flags(repo: &Repo, work: &WorkingFiles) -> Result<BTreeMap<String, git::IndexFlags>> {
+    let bytes = repo.flag_bytes(None)?;
     ensure!(
-        object_type == Some("blob"),
-        "base path {path:?} is not a file"
+        git::records(&bytes).all(|row| row.len() >= 2),
+        "invalid base flag record"
     );
-    let oid = fields.next().context("tree oid missing")?;
-    let data = repo.read_object(path, false, &mode, oid)?;
-    let snapshot = Snapshot { mode, data };
-    snapshot.validate()?;
-    Ok(Some(snapshot))
+    Ok(git::flag_records(&bytes)
+        .filter(|(p, _)| work.contains_key(*p))
+        .map(|(path, tag)| (path.to_owned(), tag.into()))
+        .collect())
 }
 
 enum Merge {
@@ -355,12 +242,10 @@ fn merge(
         ours.mode.clone()
     };
     let directory = tempfile::tempdir()?;
-    let ours_path = directory.path().join("ours");
-    let base_path = directory.path().join("base");
-    let theirs_path = directory.path().join("upstream");
-    fs::write(&ours_path, &ours.data)?;
-    fs::write(&base_path, &base.data)?;
-    fs::write(&theirs_path, &theirs.data)?;
+    let files = ["ours", "base", "upstream"].map(|name| directory.path().join(name));
+    for (path, snapshot) in files.iter().zip([ours, base, theirs]) {
+        fs::write(path, &snapshot.data)?;
+    }
     let mut command = git::command(&repo.root);
     command.args([
         "merge-file",
@@ -375,7 +260,7 @@ fn merge(
     if style != "merge" {
         command.arg(format!("--{style}"));
     }
-    let output = git::output(command.arg(ours_path).arg(base_path).arg(theirs_path), None)?;
+    let output = git::output(command.args(files), None)?;
     let code = output
         .status
         .code()
@@ -396,106 +281,64 @@ fn merge(
     })
 }
 
-fn overlay_input(
+fn action(
     repo: &Repo,
     path: &str,
-    current: &Snapshot,
-    theirs: Option<&Snapshot>,
-) -> Result<Snapshot> {
-    if let Some(saved) = repo.indexed(path, true)?
-        && saved != *current
-        && (Some(current) == theirs || Some(current) == repo.indexed(path, false)?.as_ref())
-    {
-        return Ok(saved);
-    }
-    Ok(current.clone())
-}
-
-fn plan(repo: &Repo, path: &str, entry: &Entry, style: &str) -> Result<Planned> {
-    let before = repo.work(path)?;
-    let theirs = upstream(repo, path)?;
-    let action = if entry.kind == Kind::Delete {
-        match theirs {
+    entry: &Entry,
+    work: Option<&Snapshot>,
+    style: &str,
+) -> Result<Action> {
+    let upstream = repo.tree_snapshot(path, false)?;
+    if entry.kind == Kind::Delete {
+        return Ok(match upstream {
             None => Action::Drop,
-            Some(theirs) if entry.base.as_ref() != Some(&theirs) || before.is_some() => {
-                Action::Update(
-                    Entry {
-                        kind: Kind::Delete,
-                        base: Some(theirs),
-                    },
-                    None,
-                )
-            }
+            Some(base) if Some(&base) != entry.base.as_ref() || work.is_some() => Action::Update(
+                Entry {
+                    kind: Kind::Delete,
+                    base: Some(base),
+                },
+                None,
+            ),
             Some(_) => Action::None,
-        }
-    } else if let Some(current) = before.as_ref() {
-        let ours = overlay_input(repo, path, current, theirs.as_ref())?;
-        match (entry.kind, theirs) {
-            (Kind::Add, None) => Action::None,
-            (Kind::Add, Some(theirs)) => Action::Pending(
-                Pending {
-                    situation: Situation::Collision,
-                    ours: ours.clone(),
-                    upstream: Some(theirs),
-                },
-                None,
-            ),
-            (Kind::Override, None) => Action::Pending(
-                Pending {
-                    situation: Situation::Deleted,
-                    ours: ours.clone(),
-                    upstream: None,
-                },
-                None,
-            ),
-            (Kind::Override, Some(theirs)) => {
-                let base = entry
-                    .base
-                    .as_ref()
-                    .context("override has no fork snapshot")?;
-                if base == &theirs {
-                    Action::None
-                } else {
-                    match merge(repo, base, &ours, &theirs, style)? {
-                        Merge::Clean(merged) => Action::Update(
-                            Entry {
-                                kind: Kind::Override,
-                                base: Some(theirs),
-                            },
-                            Some(merged),
-                        ),
-                        Merge::Conflict(merged) => Action::Pending(
-                            Pending {
-                                situation: Situation::Conflict,
-                                ours: ours.clone(),
-                                upstream: Some(theirs),
-                            },
-                            Some(merged),
-                        ),
-                        Merge::Binary => Action::Pending(
-                            Pending {
-                                situation: Situation::Binary,
-                                ours: ours.clone(),
-                                upstream: Some(theirs),
-                            },
-                            None,
-                        ),
-                    }
-                }
-            }
-            (Kind::Delete, _) => bail!("invalid non-whiteout merge plan"),
-        }
-    } else {
-        Action::Missing
+        });
+    }
+    let Some(work) = work else {
+        return Ok(Action::Missing);
     };
-    Ok(Planned {
-        path: path.to_owned(),
-        before,
-        action,
-    })
+    // Git may have written the base checkout over a saved overlay.
+    let saved = repo.indexed(path, true)?;
+    let ours = match saved.as_ref() {
+        Some(saved)
+            if saved != work
+                && (Some(work) == upstream.as_ref()
+                    || Some(work) == repo.indexed(path, false)?.as_ref()) =>
+        {
+            saved
+        }
+        _ => work,
+    };
+    let (situation, markers) = match (&entry.base, upstream.as_ref()) {
+        (None, None) => return Ok(Action::None),
+        (None, Some(_)) => (Situation::Collision, None),
+        (Some(_), None) => (Situation::Deleted, None),
+        (Some(fork), Some(theirs)) if fork == theirs => return Ok(Action::None),
+        (Some(fork), Some(theirs)) => match merge(repo, fork, ours, theirs, style)? {
+            Merge::Clean(value) => return Ok(Action::Update(Entry::owned(upstream), Some(value))),
+            Merge::Conflict(value) => (Situation::Conflict, Some(value)),
+            Merge::Binary => (Situation::Binary, None),
+        },
+    };
+    Ok(Action::Pending(
+        Pending {
+            situation,
+            ours: ours.clone(),
+            upstream,
+        },
+        markers,
+    ))
 }
 
-fn plans(repo: &Repo, only: &[String], style: &str) -> Result<Vec<Planned>> {
+fn plans(repo: &Repo, only: &[String], style: &str) -> Result<Plan> {
     ensure!(
         matches!(style, "merge" | "diff3" | "zdiff3"),
         "invalid conflict style {style:?}"
@@ -515,27 +358,25 @@ fn plans(repo: &Repo, only: &[String], style: &str) -> Result<Vec<Planned>> {
     } else {
         BTreeSet::new()
     };
-    files
-        .into_keys()
-        .filter(|path| selected(&manifest, only, path))
-        .map(|path| {
-            if let Some(entry) = manifest.entries.get(&path) {
-                return plan(repo, &path, entry, style);
-            }
-            let before = repo.work(&path)?;
-            let action = if before.is_some() || !skipped.contains(&path) {
-                ensure!(!staged.contains(&path), "base has staged changes at {path:?}; commit or unstage them before syncing the mask");
-                Action::Hide
-            } else {
-                Action::None
-            };
-            Ok(Planned {
-                path,
-                before,
-                action,
-            })
-        })
-        .collect()
+    let mut work = WorkingFiles::new();
+    let mut actions = Vec::new();
+    for path in files.into_keys().filter(|p| selected(&manifest, only, p)) {
+        let before = repo.work(&path)?;
+        let planned = if let Some(entry) = manifest.entries.get(&path) {
+            action(repo, &path, entry, before.as_ref(), style)?
+        } else if before.is_some() || !skipped.contains(&path) {
+            ensure!(
+                !staged.contains(&path),
+                "base has staged changes at {path:?}; commit or unstage them before syncing the mask"
+            );
+            Action::Hide
+        } else {
+            Action::None
+        };
+        work.insert(path.clone(), before);
+        actions.push((path, planned));
+    }
+    Ok(Plan { work, actions })
 }
 
 fn selected(manifest: &Manifest, only: &[String], path: &str) -> bool {
@@ -546,7 +387,7 @@ fn selected(manifest: &Manifest, only: &[String], path: &str) -> bool {
 }
 
 fn finish(repo: &Repo) -> Result<()> {
-    crate::ops::refresh_excludes(repo)?;
+    crate::ops::excludes(repo)?;
     fs::remove_file(repo.local("sync.json"))?;
     Ok(())
 }
@@ -557,35 +398,29 @@ pub fn run(repo: &Repo, only: &[String], style: &str, dry_run: bool) -> Result<i
     }
     repo.assert_no_sync()?;
     let plans = plans(repo, only, style)?;
-    let changed = plans
-        .iter()
-        .any(|plan| !matches!(plan.action, Action::None | Action::Missing));
-    let missing = plans
-        .iter()
-        .any(|plan| matches!(plan.action, Action::Missing));
-    if dry_run {
-        for plan in &plans {
-            if !matches!(plan.action, Action::None) {
-                crate::say!(
-                    "{}\t{:?}",
-                    if matches!(plan.action, Action::Missing) {
-                        "missing"
-                    } else {
-                        "sync"
-                    },
-                    plan.path
-                );
+    let mut changed = false;
+    let mut missing = false;
+    for (path, action) in &plans.actions {
+        let label = match action {
+            Action::None => continue,
+            Action::Missing => {
+                missing = true;
+                if !dry_run {
+                    eprintln!("missing {path:?}; run `overgit apply` before syncing it");
+                }
+                "missing"
             }
+            _ => {
+                changed = true;
+                "sync"
+            }
+        };
+        if dry_run {
+            crate::say!("{label}\t{path:?}");
         }
-        return Ok(if changed || missing { 4 } else { 0 });
     }
-    for plan in &plans {
-        if matches!(plan.action, Action::Missing) {
-            eprintln!(
-                "missing {:?}; run `overgit apply` before syncing it",
-                plan.path
-            );
-        }
+    if dry_run {
+        return Ok(if changed || missing { 4 } else { 0 });
     }
     if !changed {
         if missing {
@@ -628,34 +463,22 @@ fn preview_pending(state: &State, only: &[String]) -> Result<i32> {
 }
 
 pub(crate) fn is_interrupted(repo: &Repo) -> bool {
-    fs::read(repo.local("sync.json"))
+    crate::repo::read_json::<serde_json::Value>(&repo.local("sync.json"))
         .ok()
-        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
         .is_some_and(|state| state["completed"] == false)
 }
 
-fn apply_plans(repo: &Repo, plans: Vec<Planned>) -> Result<i32> {
+fn apply_plans(repo: &Repo, plan: Plan) -> Result<i32> {
     let manifest = repo.manifest()?;
-    let repo = &repo.with_layout(
-        plans
-            .iter()
-            .map(|plan| &plan.path)
-            .chain(manifest.entries.keys()),
-    );
-    let mut state = original_state(
-        repo,
-        plans
-            .iter()
-            .map(|plan| (plan.path.clone(), plan.before.clone()))
-            .collect(),
-    )?;
-    for plan in &plans {
-        if let Action::Pending(pending, _) = &plan.action {
-            state.pending.insert(plan.path.clone(), pending.clone());
+    let repo = &repo.with_layout(plan.work.keys().chain(manifest.entries.keys()));
+    let mut state = original_state(repo, plan.work)?;
+    for (path, action) in &plan.actions {
+        if let Action::Pending(pending, _) = action {
+            state.pending.insert(path.clone(), pending.clone());
         }
     }
     save_state(repo, &state)?;
-    match apply_plans_inner(repo, plans, &mut state) {
+    match apply_plans_inner(repo, plan.actions, &mut state) {
         Ok(code) => Ok(code),
         Err(error) => match abort(repo) {
             Ok(_) => Err(error.context("sync failed and was rolled back")),
@@ -666,64 +489,66 @@ fn apply_plans(repo: &Repo, plans: Vec<Planned>) -> Result<i32> {
     }
 }
 
-fn apply_plans_inner(repo: &Repo, plans: Vec<Planned>, state: &mut State) -> Result<i32> {
+fn apply_plans_inner(
+    repo: &Repo,
+    actions: Vec<(String, Action)>,
+    state: &mut State,
+) -> Result<i32> {
     let mut manifest = repo.manifest()?;
-    let update_manifest = plans.iter().any(|p| {
+    let update_manifest = actions.iter().any(|(_, action)| {
         matches!(
-            p.action,
+            action,
             Action::Drop | Action::Update(..) | Action::Pending(..)
         )
     });
     repo.skip_many(
-        plans
+        actions
             .iter()
-            .filter(|p| matches!(p.action, Action::Hide))
-            .map(|p| p.path.as_str()),
+            .filter_map(|(path, action)| matches!(action, Action::Hide).then_some(path.as_str())),
         true,
     )?;
-    for plan in plans {
-        match plan.action {
+    for (path, action) in actions {
+        let before = &state.work[&path];
+        match action {
             Action::None | Action::Missing => {}
             Action::Hide => {
-                if plan.before.is_some() {
-                    let backup = plan.before != repo.indexed(&plan.path, false)?;
-                    repo.replace(&plan.path, None, backup, false)?;
-                    crate::ops::prune_opaque_parents(repo, &manifest, &plan.path)?;
+                if before.is_some() {
+                    let backup = *before != repo.indexed(&path, false)?;
+                    repo.replace_managed(&manifest, &path, None, backup, false)?;
                 }
-                crate::say!("hid {:?}", plan.path);
+                crate::say!("hid {path:?}");
             }
             Action::Drop => {
-                rescue_index(repo, &plan.path, None)?;
-                manifest.entries.remove(&plan.path);
-                repo.unstage_path(&plan.path)?;
-                repo.skip(&plan.path, false)?;
-                repo.replace(&plan.path, None, plan.before.is_some(), false)?;
+                repo.rescue_staged(&path, None)?;
+                manifest.entries.remove(&path);
+                repo.unstage_path(&path)?;
+                repo.skip(&path, false)?;
+                repo.replace(&path, None, before.is_some(), false)?;
             }
             Action::Update(entry, value) => {
-                rescue_index(repo, &plan.path, value.as_ref())?;
-                repo.skip(&plan.path, true)?;
+                repo.rescue_staged(&path, value.as_ref())?;
+                repo.skip(&path, true)?;
                 if let Some(value) = &value {
-                    repo.stage(&plan.path, value)?;
+                    repo.stage(&path, value)?;
                 } else {
-                    repo.unstage_path(&plan.path)?;
+                    repo.unstage_path(&path)?;
                 }
                 repo.replace(
-                    &plan.path,
+                    &path,
                     value.as_ref(),
-                    plan.before.as_ref() != value.as_ref(),
+                    before.as_ref() != value.as_ref(),
                     false,
                 )?;
-                manifest.entries.insert(plan.path.clone(), entry);
-                crate::say!("synced {:?}", plan.path);
+                manifest.entries.insert(path.clone(), entry);
+                crate::say!("synced {path:?}");
             }
             Action::Pending(_, markers) => {
-                repo.skip(&plan.path, true)?;
+                repo.skip(&path, true)?;
                 if let Some(markers) = markers {
-                    repo.replace(&plan.path, Some(&markers), true, false)?;
+                    repo.replace(&path, Some(&markers), true, false)?;
                 }
                 eprintln!(
-                    "decision pending {:?}; edit and resolve, or use --keep / --take-upstream",
-                    plan.path
+                    "decision pending {path:?}; edit and resolve, or use --keep / --take-upstream"
                 );
             }
         }
@@ -735,7 +560,7 @@ fn apply_plans_inner(repo: &Repo, plans: Vec<Planned>, state: &mut State) -> Res
         finish(repo)?;
         Ok(0)
     } else {
-        crate::ops::refresh_excludes(repo)?;
+        crate::ops::excludes(repo)?;
         state.completed = true;
         save_state(repo, state)?;
         Ok(3)
@@ -765,19 +590,25 @@ pub fn abort(repo: &Repo) -> Result<i32> {
     let state = read_state(repo)?.context("no sync is in progress")?;
     let manifest: Manifest = serde_json::from_slice(&state.manifest.data)?;
     let repo = &repo.with_layout(state.work.keys().chain(manifest.entries.keys()));
-    let index = index_path(repo)?;
-    let _index_guard = crate::mutation::GitIndexLock::acquire(index.with_file_name("index.lock"))?;
+    let index = repo.index_path(true)?;
+    let _index_guard = crate::mutation::GitIndexLock::acquire(&index)?;
     restore_shared_index(repo, state.shared_index.as_ref())?;
-    restore_indexed_objects(repo, &state.indexed)?;
-    if let Some(current) = crate::repo::read_snapshot(&repo.root.join(MANIFEST))?
-        && current != state.manifest
-    {
-        repo.rescue(MANIFEST, &current)?;
-    }
-    crate::mutation::recover_work(repo, &state.work, &state.directories)?;
-    atomic_write(&repo.root.join(MANIFEST), &state.manifest.data)?;
-    atomic_write(&index, &state.index.data)?;
-    restore_flags(repo, &state.base_flags)?;
+    let current: BTreeMap<_, _> = repo.overlay_snapshots(true)?.collect::<Result<_>>()?;
+    repo.restore_objects(&state.indexed, current.into_iter().map(Ok))?;
+    crate::mutation::restore_checkout(
+        repo,
+        &index,
+        &state.manifest,
+        &state.index.data,
+        &state.work,
+        &state.directories,
+    )?;
+    repo.set_base_flags(
+        state
+            .base_flags
+            .iter()
+            .map(|(path, flags)| (path.as_str(), *flags)),
+    )?;
     finish(repo)?;
     crate::say!("sync aborted");
     Ok(0)
@@ -785,33 +616,21 @@ pub fn abort(repo: &Repo) -> Result<i32> {
 
 fn markers_remain(data: &[u8]) -> bool {
     data.split(|byte| *byte == b'\n').any(|line| {
-        [
-            b"<<<<<<<".as_slice(),
-            b"=======".as_slice(),
-            b">>>>>>>".as_slice(),
-        ]
-        .iter()
-        .any(|marker| {
-            line.starts_with(marker)
+        [b"<<<<<<<", b"=======", b">>>>>>>"].iter().any(|marker| {
+            line.starts_with(*marker)
                 && (line.len() == 7 || line.get(7).is_some_and(u8::is_ascii_whitespace))
         })
     })
 }
 
 fn valid_decision(pending: &Pending, decision: Option<&str>) -> bool {
-    matches!(
-        (&pending.situation, decision),
-        (
-            Situation::Conflict,
-            None | Some("keep" | "take-upstream" | "drop")
-        ) | (
-            Situation::Binary | Situation::Deleted,
-            Some("keep" | "take-upstream" | "drop")
-        ) | (
-            Situation::Collision,
-            Some("adopt" | "take-upstream" | "drop")
-        ) | (Situation::Whiteout, Some("keep"))
-    )
+    match decision {
+        None => matches!(pending.situation, Situation::Conflict),
+        Some("adopt") => matches!(pending.situation, Situation::Collision),
+        Some("keep") => !matches!(pending.situation, Situation::Collision),
+        Some("take-upstream" | "drop") => !matches!(pending.situation, Situation::Whiteout),
+        _ => false,
+    }
 }
 
 fn resolved(
@@ -854,20 +673,6 @@ fn resolved(
     }
 }
 
-fn rescue_original(repo: &Repo, path: &str, snapshot: &Snapshot) -> Result<()> {
-    repo.rescue(path, snapshot)
-}
-
-fn rescue_index(repo: &Repo, path: &str, value: Option<&Snapshot>) -> Result<()> {
-    if let Some(indexed) = repo.indexed(path, true)?
-        && Some(&indexed) != value
-        && repo.committed(path)?.as_ref() != Some(&indexed)
-    {
-        repo.rescue(path, &indexed)?;
-    }
-    Ok(())
-}
-
 fn rescue_resolution(
     repo: &Repo,
     path: &str,
@@ -881,9 +686,9 @@ fn rescue_resolution(
     }
     if Some(&pending.ours) != value
         && current.as_ref() != Some(&pending.ours)
-        && repo.committed(path)?.as_ref() != Some(&pending.ours)
+        && repo.tree_snapshot(path, true)?.as_ref() != Some(&pending.ours)
     {
-        rescue_original(repo, path, &pending.ours)?;
+        repo.rescue(path, &pending.ours)?;
     }
     Ok(())
 }
@@ -895,15 +700,9 @@ fn resolution_state(repo: &Repo, paths: &[String], decision: Option<&str>) -> Re
     } else {
         ensure!(decision.is_some(), "no sync is in progress");
         let plans = plans(repo, paths, "merge")?;
-        let mut state = original_state(
-            repo,
-            plans
-                .iter()
-                .map(|plan| (plan.path.clone(), plan.before.clone()))
-                .collect(),
-        )?;
-        for plan in plans {
-            let pending = match plan.action {
+        let mut state = original_state(repo, plans.work)?;
+        for (path, action) in plans.actions {
+            let pending = match action {
                 Action::Pending(pending, _) => pending,
                 Action::Update(entry, None)
                     if entry.kind == Kind::Delete && decision == Some("keep") =>
@@ -917,9 +716,9 @@ fn resolution_state(repo: &Repo, paths: &[String], decision: Option<&str>) -> Re
                         upstream: entry.base,
                     }
                 }
-                _ => bail!("path {:?} does not need a decision", plan.path),
+                _ => bail!("path {path:?} does not need a decision"),
             };
-            state.pending.insert(plan.path, pending);
+            state.pending.insert(path, pending);
         }
         state
     };
@@ -952,11 +751,10 @@ pub fn resolve(repo: &Repo, paths: &[String], decision: Option<&str>, force: boo
     save_state(repo, &state)?;
     let mut manifest = repo.manifest()?;
     for (path, (mut value, remaining)) in values {
-        let pending = state
+        let mut pending = state
             .pending
-            .get(&path)
-            .context("resolution disappeared")?
-            .clone();
+            .remove(&path)
+            .context("resolution disappeared")?;
         let drop = matches!(decision, Some("drop"))
             || (matches!(pending.situation, Situation::Deleted | Situation::Collision)
                 && matches!(decision, Some("take-upstream")));
@@ -964,23 +762,16 @@ pub fn resolve(repo: &Repo, paths: &[String], decision: Option<&str>, force: boo
         if hidden {
             value = None;
         }
-        rescue_index(repo, &path, value.as_ref())?;
+        repo.rescue_staged(&path, value.as_ref())?;
         if drop {
             manifest.entries.remove(&path);
             repo.unstage_path(&path)?;
             repo.skip(&path, hidden)?;
         } else {
-            let kind = if matches!(pending.situation, Situation::Whiteout) {
-                Kind::Delete
-            } else if pending.upstream.is_some() {
-                Kind::Override
-            } else {
-                Kind::Add
-            };
-            let entry = Entry {
-                kind,
-                base: pending.upstream.clone(),
-            };
+            let mut entry = Entry::owned(pending.upstream.clone());
+            if matches!(pending.situation, Situation::Whiteout) {
+                entry.kind = Kind::Delete;
+            }
             manifest.entries.insert(path.clone(), entry);
             if let Some(value) = &value {
                 repo.stage(&path, value)?;
@@ -990,23 +781,16 @@ pub fn resolve(repo: &Repo, paths: &[String], decision: Option<&str>, force: boo
         rescue_resolution(repo, &path, &pending, value.as_ref(), decision)?;
         repo.replace(&path, value.as_ref(), false, false)?;
         if hidden {
-            crate::ops::prune_opaque_parents(repo, &manifest, &path)?;
+            repo.prune_masked(&manifest, &path)?;
         }
         if let Some(situation) = remaining {
-            state.pending.insert(
-                path.clone(),
-                Pending {
-                    situation,
-                    ..pending
-                },
-            );
-        } else {
-            state.pending.remove(&path);
+            pending.situation = situation;
+            state.pending.insert(path, pending);
         }
         repo.save_manifest(&manifest)?;
         save_state(repo, &state)?;
     }
-    crate::ops::refresh_excludes(repo)?;
+    crate::ops::excludes(repo)?;
     if state.pending.is_empty() {
         finish(repo)?;
         Ok(0)
@@ -1033,8 +817,6 @@ pub fn inspect(repo: &Repo, path: &str) -> Result<i32> {
         "worktree": repo.work(path)?,
         "saved_overlay": repo.indexed(path, true)?,
     });
-    let mut stdout = std::io::stdout().lock();
-    serde_json::to_writer_pretty(&mut stdout, &report)?;
-    writeln!(stdout)?;
+    crate::print_json(&report)?;
     Ok(0)
 }

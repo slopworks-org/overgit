@@ -1,85 +1,54 @@
+mod support;
 use anyhow::{Result, bail};
 use sha2::{Digest as _, Sha256};
 use std::{
     collections::HashMap,
     fs,
-    io::{Read as _, Write as _},
-    net::TcpListener,
     os::unix::fs::{PermissionsExt as _, symlink},
-    path::{Path, PathBuf},
+    path::PathBuf,
     process::{Command, Output},
-    sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    },
+    sync::Arc,
     thread,
-    time::Duration,
 };
+use support::{Arguments as _, OutputExt as _, checked};
 use tempfile::TempDir;
+use tiny_http::{Response, Server};
 
 struct TestServer {
     base_url: String,
-    stop: Arc<AtomicBool>,
-    handle: Option<thread::JoinHandle<()>>,
+    http: Arc<Server>,
+    worker: Option<thread::JoinHandle<()>>,
 }
-
 impl TestServer {
     fn start(routes: HashMap<String, Vec<u8>>) -> Result<Self> {
-        let listener = TcpListener::bind("127.0.0.1:0")?;
-        let addr = listener.local_addr()?;
-        listener.set_nonblocking(true)?;
-        let stop = Arc::new(AtomicBool::new(false));
-        let flag = Arc::clone(&stop);
-        let handle = thread::spawn(move || {
-            while !flag.load(Ordering::Relaxed) {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        drop(stream.set_read_timeout(Some(Duration::from_secs(5))));
-                        let mut buf = [0u8; 4096];
-                        let n = stream.read(&mut buf).unwrap_or(0);
-                        let req = String::from_utf8_lossy(&buf[..n]);
-                        let path = req
-                            .lines()
-                            .next()
-                            .and_then(|line| line.split_whitespace().nth(1))
-                            .unwrap_or("");
-                        if let Some(body) = routes.get(path) {
-                            let header = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                                body.len()
-                            );
-                            drop(stream.write_all(header.as_bytes()));
-                            drop(stream.write_all(body));
-                        } else {
-                            drop(stream.write_all(
-                                b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
-                            ));
-                        }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(_) => break,
-                }
+        let http = Arc::new(Server::http("127.0.0.1:0").map_err(anyhow::Error::from_boxed)?);
+        let base_url = format!("http://{}", http.server_addr());
+        let listener = http.clone();
+        let worker = thread::spawn(move || {
+            for request in listener.incoming_requests() {
+                let (code, data) = routes
+                    .get(request.url())
+                    .map_or((404, &[][..]), |data| (200, data.as_slice()));
+                drop(request.respond(Response::from_data(data).with_status_code(code)));
             }
         });
         Ok(Self {
-            base_url: format!("http://{addr}"),
-            stop,
-            handle: Some(handle),
+            base_url,
+            http,
+            worker: Some(worker),
         })
     }
 }
-
 impl Drop for TestServer {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Relaxed);
-        if let Some(handle) = self.handle.take() {
-            drop(handle.join());
+        self.http.unblock();
+        if let Some(worker) = self.worker.take()
+            && let Err(panic) = worker.join()
+        {
+            std::panic::resume_unwind(panic);
         }
     }
 }
-
 fn target_triple() -> Result<&'static str> {
     match (std::env::consts::OS, std::env::consts::ARCH) {
         ("linux", "x86_64") => Ok("x86_64-unknown-linux-gnu"),
@@ -94,447 +63,273 @@ fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
 }
 
-fn build_archive(version: &str, reported_version: &str) -> Result<(String, Vec<u8>)> {
-    let work = TempDir::new()?;
-    let target = target_triple()?;
-    let stem = format!("overgit-v{version}-{target}");
-    let dir = work.path().join(&stem);
-    fs::create_dir(&dir)?;
-    let script = format!("#!/bin/sh\necho \"overgit {reported_version}\"\n");
-    let bin = dir.join("overgit");
-    fs::write(&bin, script)?;
-    fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
-    let archive_name = format!("{stem}.tar.gz");
-    let archive_path = work.path().join(&archive_name);
-    let status = Command::new("tar")
-        .args(["-C"])
-        .arg(work.path())
-        .args(["-czf"])
-        .arg(&archive_path)
-        .arg(&stem)
-        .status()?;
-    assert!(status.success());
-    Ok((archive_name, fs::read(&archive_path)?))
+struct Release {
+    version: &'static str,
+    tag: &'static str,
+    commit: &'static str,
+}
+const NEW: Release = Release {
+    version: "0.1.0-main.99.g1234567",
+    tag: "main-99-g1234567",
+    commit: "1234567890abcdef1234567890abcdef12345678",
+};
+const OLD: Release = Release {
+    version: "0.0.1-main.1.gabcdef0",
+    tag: "main-1-gabcdef0",
+    commit: "abcdef0123456789abcdef0123456789abcdef01",
+};
+const OTHER: Release = Release {
+    version: "0.1.0-main.42.gabcdef0",
+    tag: "main-42-gabcdef0",
+    commit: "abcdef0123456789abcdef0123456789abcdef01",
+};
+
+impl Release {
+    fn routes(&self, reported: Option<&str>) -> Result<HashMap<String, Vec<u8>>> {
+        let work = TempDir::new()?;
+        let stem = format!("overgit-v{}-{}", self.version, target_triple()?);
+        let dir = work.path().join(&stem);
+        fs::create_dir(&dir)?;
+        let bin = dir.join("overgit");
+        let mut manifest = format!("version={}\ntag={}\n", self.version, self.tag);
+        if let Some(version) = reported {
+            use std::fmt::Write as _;
+            writeln!(manifest, "commit={}", self.commit)?;
+            fs::write(&bin, format!("#!/bin/sh\necho \"overgit {version}\"\n"))?;
+            fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
+        } else {
+            symlink("/bin/sh", &bin)?;
+        }
+        let archive_name = format!("{stem}.tar.gz");
+        let archive_path = work.path().join(&archive_name);
+        let status = Command::new("tar")
+            .args(["-C"])
+            .arg(work.path())
+            .args(["-czf"])
+            .arg(&archive_path)
+            .arg(&stem)
+            .status()?;
+        assert!(status.success());
+        let archive = fs::read(&archive_path)?;
+        let sum = sha256_hex(&archive);
+        Ok(HashMap::from([
+            ("/channel-main/channel.kv".into(), manifest.into_bytes()),
+            (
+                format!("/{}/SHA256SUMS", self.tag),
+                format!("{sum}  {archive_name}\n").into_bytes(),
+            ),
+            (format!("/{}/{archive_name}", self.tag), archive),
+        ]))
+    }
+    fn serve(&self) -> Result<TestServer> {
+        TestServer::start(self.routes(Some(self.version))?)
+    }
 }
 
-fn release_routes(
-    version: &str,
-    tag: &str,
-    commit: &str,
-    reported_version: &str,
-) -> Result<HashMap<String, Vec<u8>>> {
-    let (archive_name, archive_bytes) = build_archive(version, reported_version)?;
-    let sum = sha256_hex(&archive_bytes);
-    let mut routes = HashMap::new();
-    routes.insert(
-        "/channel-main/channel.kv".into(),
-        format!("version={version}\ntag={tag}\ncommit={commit}\n").into_bytes(),
-    );
-    routes.insert(
-        format!("/{tag}/SHA256SUMS"),
-        format!("{sum}  {archive_name}\n").into_bytes(),
-    );
-    routes.insert(format!("/{tag}/{archive_name}"), archive_bytes);
-    Ok(routes)
+struct Installation {
+    temp: TempDir,
+    bin: PathBuf,
+    config: PathBuf,
 }
-
-fn copy_overgit(dir: &Path) -> Result<PathBuf> {
-    let dst = dir.join("overgit");
-    fs::copy(env!("CARGO_BIN_EXE_overgit"), &dst)?;
-    fs::set_permissions(&dst, fs::Permissions::from_mode(0o755))?;
-    Ok(dst)
-}
-
-fn run_update(bin: &Path, config: &Path, base_url: &str, args: &[&str]) -> Result<Output> {
-    let cwd = config.parent().unwrap_or(config);
-    Ok(Command::new(bin)
-        .current_dir(cwd)
-        .args(["update"])
-        .args(args)
-        .env("XDG_CONFIG_HOME", config)
-        .env("OVERGIT_UPDATE_BASE_URL", base_url)
-        .output()?)
-}
-
-#[test]
-fn update_check_reports_available_without_modifying_binary_or_config() -> Result<()> {
-    let temp = TempDir::new()?;
-    let bin = copy_overgit(temp.path())?;
-    let config = temp.path().join("config");
-    let before = fs::read(&bin)?;
-
-    let routes = release_routes(
-        "0.1.0-main.99.g1234567",
-        "main-99-g1234567",
-        "1234567890abcdef1234567890abcdef12345678",
-        "0.1.0-main.99.g1234567",
-    )?;
-    let server = TestServer::start(routes)?;
-
-    let out = run_update(
-        &bin,
-        &config,
-        &server.base_url,
-        &["--check", "--channel", "main"],
-    )?;
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(
-        stdout.contains("0.1.0-main.99.g1234567 available (channel: main)"),
-        "{stdout}"
-    );
-    assert_eq!(fs::read(&bin)?, before);
-    assert!(!config.join("overgit/update-channel").exists());
-
-    let quiet = Command::new(&bin)
-        .current_dir(temp.path())
-        .args(["-q", "update", "--check"])
-        .env("XDG_CONFIG_HOME", &config)
-        .env("OVERGIT_UPDATE_BASE_URL", &server.base_url)
-        .output()?;
-    assert!(quiet.status.success());
-    assert!(quiet.stdout.is_empty());
-    Ok(())
-}
-
-#[test]
-fn update_installs_verified_binary_and_persists_channel() -> Result<()> {
-    let temp = TempDir::new()?;
-    let bin_dir = temp.path().join("bin");
-    fs::create_dir(&bin_dir)?;
-    let bin = copy_overgit(&bin_dir)?;
-    let config = temp.path().join("config");
-
-    let routes = release_routes(
-        "0.1.0-main.99.g1234567",
-        "main-99-g1234567",
-        "1234567890abcdef1234567890abcdef12345678",
-        "0.1.0-main.99.g1234567",
-    )?;
-    let server = TestServer::start(routes)?;
-
-    let out = run_update(&bin, &config, &server.base_url, &["--channel", "main"])?;
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    assert!(stdout.contains("Updated overgit"), "{stdout}");
-    assert!(
-        stdout.contains("0.1.0-main.99.g1234567 (channel: main)"),
-        "{stdout}"
-    );
-
-    assert_eq!(
-        fs::read_to_string(config.join("overgit/update-channel"))?,
-        "main\n"
-    );
-    assert_eq!(fs::read_dir(&bin_dir)?.count(), 1);
-
-    let version = Command::new(&bin).arg("--version").output()?;
-    assert!(version.status.success());
-    assert_eq!(
-        String::from_utf8_lossy(&version.stdout).trim(),
-        "overgit 0.1.0-main.99.g1234567"
-    );
-    Ok(())
-}
-
-#[test]
-fn update_follows_symlink_and_replaces_target_atomically() -> Result<()> {
-    let temp = TempDir::new()?;
-    let real_dir = temp.path().join("real");
-    let link_dir = temp.path().join("link");
-    fs::create_dir(&real_dir)?;
-    fs::create_dir(&link_dir)?;
-    let real_bin = copy_overgit(&real_dir)?;
-    let link_bin = link_dir.join("overgit");
-    symlink(&real_bin, &link_bin)?;
-    let config = temp.path().join("config");
-
-    let routes = release_routes(
-        "0.1.0-main.42.gabcdef0",
-        "main-42-gabcdef0",
-        "abcdef0123456789abcdef0123456789abcdef01",
-        "0.1.0-main.42.gabcdef0",
-    )?;
-    let server = TestServer::start(routes)?;
-
-    let out = run_update(&link_bin, &config, &server.base_url, &[])?;
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(fs::symlink_metadata(&link_bin)?.file_type().is_symlink());
-    assert_eq!(fs::read_link(&link_bin)?, real_bin);
-
-    let version = Command::new(&link_bin).arg("--version").output()?;
-    assert_eq!(
-        String::from_utf8_lossy(&version.stdout).trim(),
-        "overgit 0.1.0-main.42.gabcdef0"
-    );
-    Ok(())
-}
-
-#[test]
-fn update_skips_when_up_to_date_unless_forced() -> Result<()> {
-    let temp = TempDir::new()?;
-    let bin = copy_overgit(temp.path())?;
-    let config = temp.path().join("config");
-    let before = fs::read(&bin)?;
-
-    let routes = release_routes(
-        "0.0.1-main.1.gabcdef0",
-        "main-1-gabcdef0",
-        "abcdef0123456789abcdef0123456789abcdef01",
-        "0.0.1-main.1.gabcdef0",
-    )?;
-    let server = TestServer::start(routes)?;
-
-    let out = run_update(&bin, &config, &server.base_url, &[])?;
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert!(String::from_utf8_lossy(&out.stdout).contains("already up to date (channel: main)"));
-    assert_eq!(fs::read(&bin)?, before);
-
-    let forced = run_update(&bin, &config, &server.base_url, &["--force"])?;
-    assert!(
-        forced.status.success(),
-        "{}",
-        String::from_utf8_lossy(&forced.stderr)
-    );
-    let version = Command::new(&bin).arg("--version").output()?;
-    assert_eq!(
-        String::from_utf8_lossy(&version.stdout).trim(),
-        "overgit 0.0.1-main.1.gabcdef0"
-    );
-    Ok(())
-}
-
-#[test]
-fn update_rejects_bad_checksum_version_manifest_and_channel() -> Result<()> {
-    let temp = TempDir::new()?;
-    let bin = copy_overgit(temp.path())?;
-    let config = temp.path().join("config");
-    let before = fs::read(&bin)?;
-
-    // 1. Checksum mismatch
-    let mut bad_sum = release_routes(
-        "0.1.0-main.99.g1234567",
-        "main-99-g1234567",
-        "1234567890abcdef1234567890abcdef12345678",
-        "0.1.0-main.99.g1234567",
-    )?;
-    let archive_name = format!(
-        "overgit-v0.1.0-main.99.g1234567-{}.tar.gz",
-        target_triple()?
-    );
-    bad_sum.insert(
-        "/main-99-g1234567/SHA256SUMS".into(),
-        format!("{}  {archive_name}\n", "0".repeat(64)).into_bytes(),
-    );
-    let server = TestServer::start(bad_sum)?;
-    let out = run_update(&bin, &config, &server.base_url, &["--channel", "main"])?;
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("checksum mismatch"));
-    assert_eq!(fs::read(&bin)?, before);
-    assert!(!config.join("overgit/update-channel").exists());
-    drop(server);
-
-    // 2. Missing target in SHA256SUMS
-    let mut missing_target = HashMap::new();
-    missing_target.insert(
-        "/channel-main/channel.kv".into(),
-        b"version=0.1.0-main.99.g1234567\ntag=main-99-g1234567\n".to_vec(),
-    );
-    missing_target.insert(
-        "/main-99-g1234567/SHA256SUMS".into(),
-        format!(
-            "{}  overgit-v0.1.0-main.99.g1234567-other.tar.gz\n",
-            "a".repeat(64)
+impl Installation {
+    fn new() -> Result<Self> {
+        let temp = TempDir::new()?;
+        let dir = temp.path().join("bin");
+        fs::create_dir(&dir)?;
+        let bin = dir.join("overgit");
+        // Keep the writable executable descriptor out of concurrent test children.
+        Command::new("cp")
+            .arg(support::OVERGIT)
+            .arg(&bin)
+            .output()?
+            .assert_success();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755))?;
+        Ok(Self {
+            config: temp.path().join("config"),
+            temp,
+            bin,
+        })
+    }
+    fn command(&self, url: &str) -> Command {
+        let mut cmd = Command::new(&self.bin);
+        cmd.current_dir(self.temp.path())
+            .env("XDG_CONFIG_HOME", &self.config)
+            .env("OVERGIT_UPDATE_BASE_URL", url);
+        cmd
+    }
+    fn update(&self, server: &TestServer, args: &str, code: i32) -> Output {
+        checked(
+            args.append(self.command(&server.base_url).arg("update")),
+            code,
         )
-        .into_bytes(),
-    );
-    let server = TestServer::start(missing_target)?;
-    let out = run_update(&bin, &config, &server.base_url, &[])?;
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("does not include a build for"));
-    drop(server);
+    }
+    fn channel(&self) -> PathBuf {
+        self.config.join("overgit/update-channel")
+    }
+    fn version(&self, version: &str) {
+        let output = checked(Command::new(&self.bin).arg("--version"), 0);
+        assert_eq!(output.stdout_text().trim(), format!("overgit {version}"));
+    }
+    fn rejected(&self, routes: HashMap<String, Vec<u8>>, args: &str, error: &str) -> Result<()> {
+        let server = TestServer::start(routes)?;
+        let out = self.update(&server, args, 1);
+        assert!(out.stderr_text().contains(error), "{}", out.stderr_text());
+        Ok(())
+    }
+}
 
-    // 3. Wrong --version reported by downloaded binary
-    let bad_ver = release_routes(
-        "0.1.0-main.99.g1234567",
-        "main-99-g1234567",
-        "1234567890abcdef1234567890abcdef12345678",
-        "0.1.0-main.1.g0000000",
-    )?;
-    let server = TestServer::start(bad_ver)?;
-    let out = run_update(&bin, &config, &server.base_url, &[])?;
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("expected"));
-    assert_eq!(fs::read(&bin)?, before);
+#[test]
+fn checking_an_update_keeps_the_binary_and_channel_untouched() -> Result<()> {
+    let app = Installation::new()?;
+    let bytes = fs::read(&app.bin)?;
+    let server = NEW.serve()?;
+    let result = app.update(&server, "--check --channel main", 0);
+    assert!(
+        result
+            .stdout_text()
+            .contains("0.1.0-main.99.g1234567 available (channel: main)")
+    );
+    assert!(
+        checked(
+            app.command(&server.base_url)
+                .args(["-q", "update", "--check"]),
+            0
+        )
+        .stdout
+        .is_empty()
+    );
+    assert_eq!(fs::read(&app.bin)?, bytes);
+    assert!(!app.channel().exists());
     Ok(())
 }
 
 #[test]
-fn update_rejects_invalid_manifest_and_recovers_corrupted_channel() -> Result<()> {
-    let temp = TempDir::new()?;
-    let bin = copy_overgit(temp.path())?;
-    let config = temp.path().join("config");
+fn installing_replaces_only_the_executable_target() -> Result<()> {
+    for (release, link) in [(NEW, false), (OTHER, true)] {
+        let mut app = Installation::new()?;
+        let target = app.bin.clone();
+        if link {
+            app.bin = app.temp.path().join("linked-overgit");
+            symlink(&target, &app.bin)?;
+        }
+        let server = release.serve()?;
+        let flags = if link { "" } else { "--channel main" };
+        let result = app.update(&server, flags, 0);
+        assert!(result.stdout_text().contains("Updated overgit"));
+        assert!(
+            result
+                .stdout_text()
+                .contains(&format!("{} (channel: main)", release.version))
+        );
+        assert_eq!(fs::read_dir(target.parent().unwrap())?.count(), 1);
+        if link {
+            assert!(fs::symlink_metadata(&app.bin)?.is_symlink());
+            assert_eq!(fs::read_link(&app.bin)?, target);
+        } else {
+            assert_eq!(fs::read_to_string(app.channel())?, "main\n");
+        }
+        app.version(release.version);
+    }
+    Ok(())
+}
 
+#[test]
+fn up_to_date_builds_are_replaced_only_with_force() -> Result<()> {
+    let app = Installation::new()?;
+    let before = fs::read(&app.bin)?;
+    let server = OLD.serve()?;
+    let result = app.update(&server, "", 0);
+    assert!(
+        result
+            .stdout_text()
+            .contains("already up to date (channel: main)")
+    );
+    assert_eq!(fs::read(&app.bin)?, before);
+    app.update(&server, "--force", 0);
+    app.version(OLD.version);
+    Ok(())
+}
+
+#[test]
+fn damaged_releases_leave_the_executable_and_channel_intact() -> Result<()> {
+    let app = Installation::new()?;
+    let before = fs::read(&app.bin)?;
+    let archive = format!("overgit-v{}-{}.tar.gz", NEW.version, target_triple()?);
+    for (name, expected) in [
+        (archive.as_str(), "checksum mismatch"),
+        ("other.tar.gz", "does not include a build for"),
+    ] {
+        let mut routes = NEW.routes(Some(NEW.version))?;
+        routes.insert(
+            format!("/{}/SHA256SUMS", NEW.tag),
+            format!("{}  {name}\n", "0".repeat(64)).into_bytes(),
+        );
+        app.rejected(routes, "--channel main", expected)?;
+    }
+    for (reported, expected) in [
+        (Some("0.1.0-main.1.g0000000"), "expected"),
+        (None, "not a regular file"),
+    ] {
+        app.rejected(NEW.routes(reported)?, "", expected)?;
+    }
+    assert_eq!(fs::read(&app.bin)?, before);
+    assert!(!app.channel().exists());
+    Ok(())
+}
+
+#[test]
+fn invalid_manifests_options_and_channels_are_refused() -> Result<()> {
+    let app = Installation::new()?;
     for manifest in [
         "version=0.1.0-main.99.g1234567\ntag=../evil\n",
         "version=0.1.0-main.99.g1234567\ntag=main-99-g1234567\ntag=main-99-g1234567\n",
         "version=0.1.0-main.99.g1234567\ntag=main-99-g1234567\ncommit=0000000\n",
         "version=01.0.0-main.1.g1234567\ntag=main-1-g1234567\n",
     ] {
-        let mut bad_manifest = HashMap::new();
-        bad_manifest.insert(
+        let routes = HashMap::from([(
             "/channel-main/channel.kv".into(),
             manifest.as_bytes().to_vec(),
-        );
-        let server = TestServer::start(bad_manifest)?;
-        let out = run_update(&bin, &config, &server.base_url, &["--check"])?;
-        assert!(!out.status.success(), "{manifest}");
-        assert!(String::from_utf8_lossy(&out.stderr).contains("invalid main channel manifest"));
+        )]);
+        app.rejected(routes, "--check", "invalid main channel manifest")?;
     }
-
-    let out = Command::new(&bin)
-        .args(["update", "--channel", "nightly"])
-        .output()?;
-    assert_eq!(out.status.code(), Some(2));
-    let out = Command::new(&bin)
-        .args(["update", "--check", "--force"])
-        .output()?;
-    assert_eq!(out.status.code(), Some(2));
-
-    fs::create_dir_all(config.join("overgit"))?;
-    fs::write(config.join("overgit/update-channel"), "bogus\n")?;
-    let routes = release_routes(
-        "0.0.1-main.1.gabcdef0",
-        "main-1-gabcdef0",
-        "abcdef0123456789abcdef0123456789abcdef01",
-        "0.0.1-main.1.gabcdef0",
-    )?;
-    let server = TestServer::start(routes)?;
-    let out = run_update(&bin, &config, &server.base_url, &["--check"])?;
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("unsupported update channel"));
-
-    let out = run_update(&bin, &config, &server.base_url, &["--channel", "main"])?;
+    let server = OLD.serve()?;
+    for args in ["--channel nightly", "--check --force"] {
+        app.update(&server, args, 2);
+    }
+    fs::create_dir_all(app.channel().parent().unwrap())?;
+    fs::write(app.channel(), "bogus\n")?;
     assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
+        app.update(&server, "--check", 1)
+            .stderr_text()
+            .contains("unsupported update channel")
     );
-    assert_eq!(
-        fs::read_to_string(config.join("overgit/update-channel"))?,
-        "main\n"
-    );
+    app.update(&server, "--channel main", 0);
+    assert_eq!(fs::read_to_string(app.channel())?, "main\n");
     Ok(())
 }
 
 #[test]
-fn update_rejects_non_https_remote_base_url() -> Result<()> {
-    let temp = TempDir::new()?;
-    let config = temp.path().join("config");
-    let out = run_update(
-        Path::new(env!("CARGO_BIN_EXE_overgit")),
-        &config,
-        "http://example.com/releases",
-        &["--check"],
-    )?;
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("must use https://"));
-    Ok(())
-}
-
-#[test]
-fn update_falls_back_to_home_when_xdg_is_unset_or_relative() -> Result<()> {
-    let temp = TempDir::new()?;
-    let bin = copy_overgit(temp.path())?;
-    let home = temp.path().join("home");
+fn update_requires_a_secure_release_url_and_an_absolute_config_directory() -> Result<()> {
+    let app = Installation::new()?;
+    let remote = checked(
+        app.command("http://example.com/releases")
+            .args(["update", "--check"]),
+        1,
+    );
+    assert!(remote.stderr_text().contains("must use https://"));
+    let home = app.temp.path().join("home");
     fs::create_dir(&home)?;
-
-    let routes = release_routes(
-        "0.0.1-main.1.gabcdef0",
-        "main-1-gabcdef0",
-        "abcdef0123456789abcdef0123456789abcdef01",
-        "0.0.1-main.1.gabcdef0",
-    )?;
-    let server = TestServer::start(routes)?;
-
-    let out = Command::new(&bin)
-        .current_dir(temp.path())
-        .args(["update", "--channel", "main"])
-        .env("HOME", &home)
-        .env("XDG_CONFIG_HOME", "relative/path")
-        .env("OVERGIT_UPDATE_BASE_URL", &server.base_url)
-        .output()?;
-    assert!(
-        out.status.success(),
-        "{}",
-        String::from_utf8_lossy(&out.stderr)
-    );
-    assert_eq!(
-        fs::read_to_string(home.join(".config/overgit/update-channel"))?,
-        "main\n"
-    );
-    Ok(())
-}
-
-#[test]
-fn update_rejects_symlink_binary_inside_archive() -> Result<()> {
-    let temp = TempDir::new()?;
-    let bin = copy_overgit(temp.path())?;
-    let config = temp.path().join("config");
-    let before = fs::read(&bin)?;
-
-    let work = TempDir::new()?;
-    let target = target_triple()?;
-    let version = "0.1.0-main.99.g1234567";
-    let tag = "main-99-g1234567";
-    let stem = format!("overgit-v{version}-{target}");
-    let dir = work.path().join(&stem);
-    fs::create_dir(&dir)?;
-    symlink("/bin/sh", dir.join("overgit"))?;
-    let archive_name = format!("{stem}.tar.gz");
-    let archive_path = work.path().join(&archive_name);
-    let status = Command::new("tar")
-        .args(["-C"])
-        .arg(work.path())
-        .args(["-czf"])
-        .arg(&archive_path)
-        .arg(&stem)
-        .status()?;
-    assert!(status.success());
-    let bytes = fs::read(&archive_path)?;
-    let sum = sha256_hex(&bytes);
-
-    let mut routes = HashMap::new();
-    routes.insert(
-        "/channel-main/channel.kv".into(),
-        format!("version={version}\ntag={tag}\n").into_bytes(),
-    );
-    routes.insert(
-        format!("/{tag}/SHA256SUMS"),
-        format!("{sum}  {archive_name}\n").into_bytes(),
-    );
-    routes.insert(format!("/{tag}/{archive_name}"), bytes);
-    let server = TestServer::start(routes)?;
-
-    let out = run_update(&bin, &config, &server.base_url, &[])?;
-    assert!(!out.status.success());
-    assert!(String::from_utf8_lossy(&out.stderr).contains("not a regular file"));
-    assert_eq!(fs::read(&bin)?, before);
+    let server = OLD.serve()?;
+    for xdg in [None, Some("relative/path")] {
+        let path = home.join(".config/overgit/update-channel");
+        let mut cmd = app.command(&server.base_url);
+        cmd.env("HOME", &home).env_remove("XDG_CONFIG_HOME");
+        if let Some(dir) = xdg {
+            cmd.env("XDG_CONFIG_HOME", dir);
+        }
+        checked(cmd.args(["update", "--channel", "main"]), 0);
+        assert_eq!(fs::read_to_string(&path)?, "main\n");
+        fs::remove_file(path)?;
+    }
     Ok(())
 }

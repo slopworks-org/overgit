@@ -16,20 +16,17 @@ use std::{
 const PREVIEW_BYTES: usize = 256;
 const METADATA_LIMIT: u64 = 64 * 1024;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, serde::Serialize)]
+#[serde(rename_all = "kebab-case")]
 enum Format {
     Snapshot,
     Directory,
-    Pull,
+    PullArchive,
 }
-impl Format {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Snapshot => "snapshot",
-            Self::Directory => "directory",
-            Self::Pull => "pull-archive",
-        }
-    }
+
+struct Backup {
+    path: PathBuf,
+    kind: Format,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,43 +54,17 @@ struct Plan {
     overlay_staged_matches: Option<bool>,
 }
 
-pub fn run(repo: &Repo, command: &RecoveryCommand) -> Result<i32> {
-    dispatch(repo, command)
+pub fn run(repo: &Repo, command: RecoveryCommand) -> Result<i32> {
+    command
+        .run(repo)
         .map_err(|error| anyhow::anyhow!("{}", format!("{error:#}").escape_default()))
-}
-fn dispatch(repo: &Repo, command: &RecoveryCommand) -> Result<i32> {
-    match command {
-        RecoveryCommand::List { porcelain } => list(repo, *porcelain),
-        RecoveryCommand::Inspect {
-            id,
-            path,
-            porcelain,
-        } => inspect(repo, id, path.as_deref(), *porcelain),
-        RecoveryCommand::Restore {
-            id,
-            path,
-            to,
-            dry_run,
-            porcelain,
-        } => {
-            let _lock = if *dry_run { None } else { Some(repo.lock()?) };
-            restore(
-                repo,
-                id,
-                path.as_deref(),
-                to.as_deref(),
-                *dry_run,
-                *porcelain,
-            )
-        }
-    }
 }
 fn storage(repo: &Repo) -> Result<PathBuf> {
     let path = repo.local("backups");
     ensure_not_symlink(&path)?;
     Ok(path)
 }
-fn entry(repo: &Repo, id: &str) -> Result<PathBuf> {
+fn entry(repo: &Repo, id: &str) -> Result<Backup> {
     ensure!(
         !id.is_empty() && !id.contains('/') && !id.contains('\0') && !matches!(id, "." | ".."),
         "recovery ID must be an exact entry name without path separators"
@@ -104,7 +75,10 @@ fn entry(repo: &Repo, id: &str) -> Result<PathBuf> {
         fs::symlink_metadata(&path)?.is_dir(),
         "selected recovery entry is not a directory"
     );
-    Ok(path)
+    Ok(Backup {
+        kind: format(&path)?,
+        path,
+    })
 }
 fn plain(path: &Path, limit: Option<u64>) -> Result<Vec<u8>> {
     ensure_not_symlink(path)?;
@@ -123,50 +97,46 @@ fn plain(path: &Path, limit: Option<u64>) -> Result<Vec<u8>> {
     Ok(fs::read(path)?)
 }
 fn ordinary(path: &Path, directory: bool) -> Result<bool> {
-    match fs::symlink_metadata(path) {
-        Ok(metadata) => {
-            ensure!(
-                !metadata.file_type().is_symlink(),
-                "recovery metadata symlink at {}",
-                path.display()
-            );
-            Ok(if directory {
-                metadata.is_dir()
-            } else {
-                metadata.is_file()
-            })
-        }
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(error) => Err(error.into()),
-    }
+    let Some(metadata) = crate::repo::optional(fs::symlink_metadata(path))? else {
+        return Ok(false);
+    };
+    ensure!(
+        !metadata.is_symlink(),
+        "recovery metadata symlink at {}",
+        path.display()
+    );
+    Ok(if directory {
+        metadata.is_dir()
+    } else {
+        metadata.is_file()
+    })
 }
 fn format(path: &Path) -> Result<Format> {
     let snapshot = ordinary(&path.join("snapshot.json"), false)?;
     let directory = ordinary(&path.join("content"), true)?;
     let pull = ordinary(&path.join("tree"), true)?;
-    ensure!(
-        usize::from(snapshot) + usize::from(directory) + usize::from(pull) == 1,
-        "ambiguous, unsupported or incomplete recovery entry; preserve it for manual inspection"
-    );
-    if snapshot {
-        ensure!(
-            ordinary(&path.join("content"), false)?,
-            "snapshot content is missing or not an ordinary file"
-        );
-        Ok(Format::Snapshot)
-    } else if directory {
-        ensure!(
-            ordinary(&path.join("path"), false)?,
-            "directory recovery path is missing"
-        );
-        Ok(Format::Directory)
-    } else {
-        ensure!(
-            ordinary(&path.join("session.json"), false)?,
-            "archived pull session is missing"
-        );
-        Ok(Format::Pull)
-    }
+    let (kind, metadata, message) = match (snapshot, directory, pull) {
+        (true, false, false) => (
+            Format::Snapshot,
+            "content",
+            "snapshot content is missing or not an ordinary file",
+        ),
+        (false, true, false) => (
+            Format::Directory,
+            "path",
+            "directory recovery path is missing",
+        ),
+        (false, false, true) => (
+            Format::PullArchive,
+            "session.json",
+            "archived pull session is missing",
+        ),
+        _ => bail!(
+            "ambiguous, unsupported or incomplete recovery entry; preserve it for manual inspection"
+        ),
+    };
+    ensure!(ordinary(&path.join(metadata), false)?, "{message}");
+    Ok(kind)
 }
 
 fn metadata(path: &Path) -> Result<Metadata> {
@@ -193,100 +163,89 @@ fn metadata_label(path: &str) -> bool {
         )
         || path.starts_with("sharedindex.")
 }
-fn selection(repo: &Repo, id: &str, relative: Option<&str>) -> Result<Selected> {
-    let path = entry(repo, id)?;
-    let format = format(&path)?;
-    match format {
-        Format::Snapshot => {
+impl Backup {
+    fn archive(&self) -> Result<(PathBuf, Option<String>, Value)> {
+        if matches!(self.kind, Format::Directory) {
+            let meta = metadata(&self.path)?;
+            ensure!(
+                meta.original_type == "directory",
+                "saved obstruction is not a directory"
+            );
+            let details = json!({"mode":meta.original_mode,"timestamp_unix":meta.timestamp_unix,"reason":meta.reason});
+            Ok((self.path.join("content"), Some(meta.original_path), details))
+        } else {
+            Ok((self.path.join("tree"), None, Value::Null))
+        }
+    }
+    fn select(&self, relative: Option<&str>) -> Result<Selected> {
+        let (original, snapshot, details) = if matches!(self.kind, Format::Snapshot) {
             ensure!(relative.is_none(), "snapshot entries do not accept --path");
-            let meta = metadata(&path)?;
+            let meta = metadata(&self.path)?;
             let snapshot: Snapshot =
-                serde_json::from_slice(&plain(&path.join("snapshot.json"), None)?)?;
+                serde_json::from_slice(&plain(&self.path.join("snapshot.json"), None)?)?;
             snapshot.validate()?;
             ensure!(
-                snapshot.data == plain(&path.join("content"), None)?,
+                snapshot.data == plain(&self.path.join("content"), None)?,
                 "snapshot and content bytes disagree"
             );
-            let kind = if snapshot.mode == "120000" {
-                "symlink"
-            } else {
-                "file"
-            };
             ensure!(
-                meta.original_type == kind && meta.original_mode == snapshot.mode,
+                meta.original_type == snapshot.file_type() && meta.original_mode == snapshot.mode,
                 "snapshot type or mode disagrees with recovery metadata"
             );
-            Ok(Selected {
-                metadata_only: metadata_label(&meta.original_path),
-                details: json!({"timestamp_unix":meta.timestamp_unix,"reason":meta.reason}),
-                original: meta.original_path,
+            (
+                meta.original_path,
                 snapshot,
-                format,
-            })
-        }
-        Format::Directory | Format::Pull => {
+                json!({"timestamp_unix":meta.timestamp_unix,"reason":meta.reason}),
+            )
+        } else {
             let relative = relative.context("select a file or symlink leaf with --path; whole archives are not restored automatically")?;
-            ensure!(
-                relative != MANIFEST || matches!(format, Format::Pull),
-                "reserved archive path"
-            );
-            if relative != MANIFEST {
+            if relative == MANIFEST {
+                ensure!(
+                    matches!(self.kind, Format::PullArchive),
+                    "reserved archive path"
+                );
+            } else {
                 validate_path(relative)?;
             }
-            let (root, original) = match format {
-                Format::Directory => {
-                    let meta = metadata(&path)?;
-                    ensure!(
-                        meta.original_type == "directory",
-                        "saved obstruction is not a directory"
-                    );
-                    (
-                        path.join("content"),
-                        format!("{}/{relative}", meta.original_path),
-                    )
-                }
-                Format::Pull => (path.join("tree"), relative.to_owned()),
-                Format::Snapshot => bail!("snapshot entries do not select archive leaves"),
-            };
+            let (root, prefix, _) = self.archive()?;
             let leaf = root.join(relative);
             ensure_not_symlink(leaf.parent().context("archive leaf has no parent")?)?;
             let snapshot = read_snapshot(&leaf)?.context("selected archive leaf is missing")?;
             snapshot.validate()?;
-            Ok(Selected {
-                metadata_only: metadata_label(&original),
-                details: Value::Null,
-                original,
-                snapshot,
-                format,
-            })
-        }
+            let original =
+                prefix.map_or_else(|| relative.into(), |dir| format!("{dir}/{relative}"));
+            (original, snapshot, Value::Null)
+        };
+        Ok(Selected {
+            metadata_only: metadata_label(&original),
+            original,
+            snapshot,
+            details,
+            format: self.kind,
+        })
     }
 }
-fn list(repo: &Repo, porcelain: bool) -> Result<i32> {
+pub(crate) fn list(repo: &Repo, porcelain: bool) -> Result<i32> {
     let directory = storage(repo)?;
-    let entries = match fs::read_dir(&directory) {
-        Ok(entries) => Some(entries),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
-        Err(error) => return Err(error.into()),
-    };
     let mut items = Vec::new();
-    if let Some(entries) = entries {
-        for item in entries {
-            let item = item?;
-            let name = item.file_name();
-            let id = name.to_string_lossy().into_owned();
-            let description = if name.to_str().is_none() {
-                Err(anyhow::anyhow!(
-                    "non-UTF-8 recovery IDs require manual inspection"
-                ))
-            } else {
-                entry(repo, &id).and_then(|path| format(&path))
-            };
-            items.push(match description {
-                Ok(kind) => json!({"id":id,"format":kind.name(),"error":null}),
-                Err(error) => json!({"id":id,"format":"unsupported","error":format!("{error:#}")}),
-            });
-        }
+    for item in crate::repo::optional(fs::read_dir(directory))?
+        .into_iter()
+        .flatten()
+    {
+        let item = item?;
+        let name = item.file_name();
+        let id = name.to_string_lossy().into_owned();
+        let description = if name.to_str().is_none() {
+            Err(anyhow::anyhow!(
+                "non-UTF-8 recovery IDs require manual inspection"
+            ))
+        } else {
+            entry(repo, &id).map(|backup| backup.kind)
+        };
+        items.push(match description {
+            Ok(kind) => json!({"id":id,"format":kind,"error":null}),
+            Err(error) => json!({"id":id,"format":"unsupported","error":format!("{error:#}")}),
+        });
     }
     items.sort_by(|a, b| a["id"].as_str().cmp(&b["id"].as_str()));
     let report = json!({"version":1,"location":".overgit/local/backups","entries":items,"note":"entry formats only; payloads have not been validated"});
@@ -309,14 +268,18 @@ fn list(repo: &Repo, porcelain: bool) -> Result<i32> {
     }
     Ok(0)
 }
-fn inspect(repo: &Repo, id: &str, relative: Option<&str>, porcelain: bool) -> Result<i32> {
-    let path = entry(repo, id)?;
-    let kind = format(&path)?;
-    if relative.is_none() && !matches!(kind, Format::Snapshot) {
-        let report = archive_summary(&path, id, kind)?;
+pub(crate) fn inspect(
+    repo: &Repo,
+    id: &str,
+    relative: Option<&str>,
+    porcelain: bool,
+) -> Result<i32> {
+    let backup = entry(repo, id)?;
+    if relative.is_none() && !matches!(backup.kind, Format::Snapshot) {
+        let report = archive_summary(&backup, id)?;
         return show(&report, porcelain);
     }
-    let selected = selection(repo, id, relative)?;
+    let selected = backup.select(relative)?;
     let mut report = selected_report(id, relative, &selected);
     match plan(repo, &selected, None) {
         Ok(plan) => report["restore"] = plan_report(&plan),
@@ -324,21 +287,8 @@ fn inspect(repo: &Repo, id: &str, relative: Option<&str>, porcelain: bool) -> Re
     }
     show(&report, porcelain)
 }
-fn archive_summary(path: &Path, id: &str, kind: Format) -> Result<Value> {
-    let (directory, original, details) = if matches!(kind, Format::Directory) {
-        let meta = metadata(path)?;
-        ensure!(
-            meta.original_type == "directory",
-            "saved obstruction is not a directory"
-        );
-        (
-            path.join("content"),
-            Some(meta.original_path),
-            json!({"mode":meta.original_mode,"timestamp_unix":meta.timestamp_unix,"reason":meta.reason}),
-        )
-    } else {
-        (path.join("tree"), None, Value::Null)
-    };
+fn archive_summary(backup: &Backup, id: &str) -> Result<Value> {
+    let (directory, original, details) = backup.archive()?;
     ensure_not_symlink(&directory)?;
     let mut children = Vec::new();
     for child in fs::read_dir(&directory)? {
@@ -352,7 +302,7 @@ fn archive_summary(path: &Path, id: &str, kind: Format) -> Result<Value> {
     }
     children.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
     Ok(
-        json!({"version":1,"id":id,"format":kind.name(),"original_path":original,"metadata":details,"children":children,"note":"choose --path relative to this tree to inspect or restore one file or symlink; bulk restoration is unsupported"}),
+        json!({"version":1,"id":id,"format":backup.kind,"original_path":original,"metadata":details,"children":children,"note":"choose --path relative to this tree to inspect or restore one file or symlink; bulk restoration is unsupported"}),
     )
 }
 fn plan(repo: &Repo, selected: &Selected, destination: Option<&Path>) -> Result<Plan> {
@@ -388,13 +338,9 @@ fn plan(repo: &Repo, selected: &Selected, destination: Option<&Path>) -> Result<
     );
     if !owned {
         let mut proposed = manifest.clone();
-        proposed.entries.insert(
-            destination.clone(),
-            Entry {
-                kind: Kind::Add,
-                base: None,
-            },
-        );
+        proposed
+            .entries
+            .insert(destination.clone(), Entry::owned(None));
         proposed.validate()?;
     }
     repo.validate_destination_components(&destination)?;
@@ -413,7 +359,7 @@ fn plan(repo: &Repo, selected: &Selected, destination: Option<&Path>) -> Result<
         owned,
     })
 }
-fn restore(
+pub(crate) fn restore(
     repo: &Repo,
     id: &str,
     relative: Option<&str>,
@@ -421,7 +367,8 @@ fn restore(
     dry_run: bool,
     porcelain: bool,
 ) -> Result<i32> {
-    let selected = selection(repo, id, relative)?;
+    let _lock = if dry_run { None } else { Some(repo.lock()?) };
+    let selected = entry(repo, id)?.select(relative)?;
     let plan = plan(repo, &selected, destination)?;
     let paths = [plan.destination.clone()];
     if plan.changed {
@@ -460,10 +407,10 @@ fn snapshot_report(snapshot: &Snapshot) -> Value {
         .flat_map(|byte| std::ascii::escape_default(*byte))
         .map(char::from)
         .collect();
-    json!({"type":if snapshot.mode=="120000"{"symlink"}else{"file"},"mode":snapshot.mode,"bytes":snapshot.data.len(),"preview_escaped":preview,"preview_truncated":snapshot.data.len()>PREVIEW_BYTES})
+    json!({"type":snapshot.file_type(),"mode":snapshot.mode,"bytes":snapshot.data.len(),"preview_escaped":preview,"preview_truncated":snapshot.data.len()>PREVIEW_BYTES})
 }
 fn selected_report(id: &str, relative: Option<&str>, selected: &Selected) -> Value {
-    json!({"version":1,"id":id,"path":relative,"format":selected.format.name(),"original_path":selected.original,"requires_destination":selected.metadata_only,"metadata":selected.details,"saved":snapshot_report(&selected.snapshot)})
+    json!({"version":1,"id":id,"path":relative,"format":selected.format,"original_path":selected.original,"requires_destination":selected.metadata_only,"metadata":selected.details,"saved":snapshot_report(&selected.snapshot)})
 }
 fn plan_report(plan: &Plan) -> Value {
     json!({"eligible":true,"destination":plan.destination,"would_change":plan.changed,"would_rescue_current":plan.changed && plan.current.is_some(),"current":plan.current.as_ref().map(snapshot_report),"owned":plan.owned,"base_staged_matches_saved":plan.base_staged_matches,"overlay_staged_matches_saved":plan.overlay_staged_matches,"effect":"working file only; both indexes and ownership remain unchanged","next":if plan.owned{"use add --force and commit if you want to save the restored work in the overlay"}else{"destination is not overlay-owned; base Git may include it until you explicitly choose ownership"}})
@@ -490,13 +437,8 @@ fn output(report: &Value) -> Result<()> {
     Ok(())
 }
 fn show(report: &Value, porcelain: bool) -> Result<i32> {
-    if porcelain {
+    if porcelain || !crate::QUIET.load(std::sync::atomic::Ordering::Relaxed) {
         output(report)?;
-    } else {
-        // One structured preview in both modes avoids a raw-content display path.
-        if !crate::QUIET.load(std::sync::atomic::Ordering::Relaxed) {
-            output(report)?;
-        }
     }
     Ok(0)
 }

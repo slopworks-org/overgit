@@ -1,165 +1,198 @@
+mod support;
 #[cfg(test)]
 mod tests {
-    use serde_json::{Value, json};
-    use std::{
-        fs,
-        path::{Path, PathBuf},
-        process::{Command, Output},
-    };
+    use crate::support::OutputExt as _;
+    use crate::support::assert_file;
+    use crate::support::row;
+    use serde_json::json;
+    use std::fs;
 
-    fn isolated(mut command: Command) -> Command {
-        for key in [
-            "GIT_DIR",
-            "GIT_WORK_TREE",
-            "GIT_INDEX_FILE",
-            "GIT_OBJECT_DIRECTORY",
-            "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-            "GIT_COMMON_DIR",
-            "GIT_PREFIX",
-            "GIT_CONFIG",
-            "GIT_CONFIG_GLOBAL",
-            "GIT_CONFIG_SYSTEM",
-            "GIT_CONFIG_PARAMETERS",
-            "GIT_CONFIG_COUNT",
+    use crate::support::{Sandbox, cli_code, content, git_ok, manifest, write};
+    fn cloned_overlay(sandbox: &Sandbox) -> std::path::PathBuf {
+        let remote = sandbox.init_remote();
+        sandbox.overlay("config user.name 'Test User'");
+        sandbox.overlay("config user.email test@example.com");
+        sandbox.run("push -u origin main");
+
+        let other = sandbox.clone_overlay(&remote);
+        cli_code(&other, "git config user.name Other", 0);
+        cli_code(&other, "git config user.email o@example.com", 0);
+        other
+    }
+
+    #[test]
+    fn mask_repair_and_restore_preserve_work_index_and_backups() {
+        let path = "rules/SPEC.md";
+        for (rule, field, visible) in [
+            ("rules", "opaque", "opaque-file-visible"),
+            ("--pattern SPEC.md", "patterns", "pattern-file-visible"),
         ] {
-            command.env_remove(key);
-        }
-        command
-            .env("GIT_CONFIG_NOSYSTEM", "1")
-            .env("GIT_CONFIG_SYSTEM", "/dev/null")
-            .env("GIT_CONFIG_GLOBAL", "/dev/null")
-            .env("GIT_ATTR_NOSYSTEM", "1")
-            .env("GIT_AUTHOR_NAME", "Pattern Test")
-            .env("GIT_AUTHOR_EMAIL", "pattern@example.invalid")
-            .env("GIT_COMMITTER_NAME", "Pattern Test")
-            .env("GIT_COMMITTER_EMAIL", "pattern@example.invalid")
-            .env("GIT_TERMINAL_PROMPT", "0");
-        command
-    }
-
-    fn git_ok(dir: &Path, args: &[&str]) -> Vec<u8> {
-        let output = isolated(Command::new("git"))
-            .current_dir(dir)
-            .args(args)
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "git {:?} failed: {}",
-            args,
-            String::from_utf8_lossy(&output.stderr)
-        );
-        output.stdout
-    }
-
-    fn cli_code(dir: &Path, args: &[&str], expected: i32) -> Output {
-        let output = isolated(Command::new(env!("CARGO_BIN_EXE_overgit")))
-            .current_dir(dir)
-            .args(args)
-            .output()
-            .unwrap();
-        assert_eq!(
-            output.status.code(),
-            Some(expected),
-            "overgit {:?} exited {:?}\nstdout:\n{}\nstderr:\n{}",
-            args,
-            output.status.code(),
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        output
-    }
-
-    fn write(root: &Path, path: &str, bytes: &[u8]) {
-        let full = root.join(path);
-        if let Some(parent) = full.parent() {
-            fs::create_dir_all(parent).unwrap();
-        }
-        fs::write(full, bytes).unwrap();
-    }
-
-    fn manifest(root: &Path) -> Value {
-        serde_json::from_slice(&fs::read(root.join(".overgit/manifest.json")).unwrap()).unwrap()
-    }
-
-    fn backup_contents(dir: &Path) -> Vec<Vec<u8>> {
-        let mut found = Vec::new();
-        let Ok(entries) = fs::read_dir(dir) else {
-            return found;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                found.extend(backup_contents(&path));
-            } else if path.file_name().is_some_and(|name| name == "content") {
-                found.push(fs::read(path).unwrap());
+            let repo = Sandbox::new(&[(path, b"original"), ("rules/nested/SPEC.md", b"second")])
+                .initialized();
+            let cmd = |verb: &str| format!("{verb} {rule}");
+            repo.write("rules/local", b"untracked");
+            repo.write(path, b"unstaged");
+            repo.cli(cmd("rm").as_str(), 1);
+            repo.assert_paths(&[path, "rules/nested/SPEC.md"], &[]);
+            assert!(manifest(&repo.root).get(field).is_none());
+            repo.git(&["add", path]);
+            repo.cli(cmd("rm --force").as_str(), 1);
+            repo.git(&["reset", "--", path]);
+            repo.run(cmd("rm --force").as_str());
+            repo.assert_paths(&[], &[path, "rules/nested/SPEC.md"]);
+            repo.assert_file("rules/local", b"untracked");
+            repo.cli("which rules/local", 1);
+            repo.run("commit -m mask");
+            repo.write(path, b"unexpected");
+            repo.git(&["update-index", "--no-skip-worktree", path]);
+            let problems = repo.cli("doctor --porcelain", 4).json();
+            for (code, location) in [(visible, path), ("owned-skip-missing", path)] {
+                assert!(
+                    row(&problems, &json!({"code": code, "path": location})).is_some(),
+                    "{problems}"
+                );
             }
-        }
-        found
-    }
+            assert!(row(&problems, &json!({"code": if field == "opaque" { "opaque-directory" } else { "delete-pattern" }})).is_some());
+            repo.write(".overgit/manifest.json", b"invalid");
+            repo.run("doctor --fix --rebuild");
+            let value = if field == "opaque" {
+                "rules"
+            } else {
+                "SPEC.md"
+            };
+            assert_eq!(manifest(&repo.root)[field], json!([value]));
+            repo.assert_paths(&[], &[path]);
+            repo.assert_backups(&[b"unstaged", b"unexpected"]);
+            repo.run("doctor");
+            assert_eq!(repo.git("status --porcelain -uall"), b"?? rules/local\n");
 
-    struct Sandbox {
-        temporary: tempfile::TempDir,
-        root: PathBuf,
-    }
-
-    impl Sandbox {
-        fn new(files: &[(&str, &[u8])]) -> Self {
-            let temporary = tempfile::tempdir().unwrap();
-            let root = temporary.path().join("repo");
-            fs::create_dir(&root).unwrap();
-            git_ok(&root, &["init", "--initial-branch=main"]);
-            git_ok(&root, &["config", "user.name", "Test User"]);
-            git_ok(&root, &["config", "user.email", "test@example.com"]);
-            for (path, bytes) in files {
-                write(&root, path, bytes);
+            let staged = "rules/new/SPEC.md";
+            repo.write(staged, b"staged base bytes");
+            repo.git(&["add", staged]);
+            for command in ["sync", "apply"] {
+                repo.cli(command, 1);
             }
-            git_ok(&root, &["add", "--all"]);
-            git_ok(&root, &["commit", "--allow-empty", "-m", "initial base"]);
-            Self { temporary, root }
-        }
-
-        fn init(&self) {
-            self.run(&["init"]);
-            self.run(&["git", "config", "user.name", "Test User"]);
-            self.run(&["git", "config", "user.email", "test@example.com"]);
-        }
-
-        fn run(&self, args: &[&str]) -> Output {
-            cli_code(&self.root, args, 0)
-        }
-
-        fn reject(&self, args: &[&str]) -> Output {
-            cli_code(&self.root, args, 1)
-        }
-
-        fn clean_base(&self) {
-            let status = git_ok(
-                &self.root,
-                &["status", "--porcelain=v1", "--untracked-files=all"],
-            );
+            let report = repo.cli("doctor --porcelain", 4).json();
             assert!(
-                status.is_empty(),
-                "base repository is dirty:\n{}",
-                String::from_utf8_lossy(&status)
+                row(
+                    &report,
+                    &json!({"code": "base-index-divergence", "path": staged})
+                )
+                .is_some()
             );
+            repo.cli("doctor --fix", 4);
+            repo.assert_file(staged, b"staged base bytes");
+            assert_eq!(repo.git("show :rules/new/SPEC.md"), b"staged base bytes");
+            assert_eq!(
+                repo.git("ls-files -v rules/new/SPEC.md"),
+                b"H rules/new/SPEC.md\n"
+            );
+            repo.git("commit -m upstream");
+            repo.run("sync");
+            repo.assert_paths(&[], &[staged]);
+            repo.write("rules/nested/SPEC.md", b"new edit");
+            repo.cli(cmd("restore").as_str(), 1);
+            repo.assert_file("rules/nested/SPEC.md", b"new edit");
+            repo.run(cmd("restore --force").as_str());
+            repo.assert_file("rules/nested/SPEC.md", b"second");
+            repo.assert_file(staged, b"staged base bytes");
+            repo.assert_file("rules/local", b"untracked");
+            repo.assert_backups(&[b"new edit"]);
         }
+    }
 
-        fn upstream(&self, changes: &[(&str, Option<&[u8]>)]) {
-            self.run(&["detach"]);
-            for (path, bytes) in changes {
-                if let Some(bytes) = bytes {
-                    write(&self.root, path, bytes);
+    #[test]
+    fn fetching_new_base_files_honors_both_masks_when_attached() {
+        for (rule, sync) in [
+            ("rules", "sync --only rules"),
+            ("--pattern SPEC.md", "sync"),
+        ] {
+            let repo = Sandbox::new(&[("rules/old", b"base")]).initialized();
+            let writer = repo.temporary.path().join("upstream");
+            crate::support::clone_base(&repo.root, &repo.root, &writer);
+            repo.git(&["remote", "add", "origin", writer.to_str().unwrap()]);
+            repo.git("fetch origin");
+            repo.git("branch --set-upstream-to=origin/main");
+            repo.run(format!("rm {rule}").as_str());
+            repo.commit_file("rules/custom", b"my rules", "mask");
+            for (path, pull) in [
+                ("rules/first/SPEC.md", "base pull"),
+                ("rules/nested/SPEC.md", "pull --ff-only"),
+            ] {
+                write(&writer, path, b"upstream spec");
+                write(&writer, "pkg/code.rs", b"ordinary code");
+                git_ok(&writer, "add --all");
+                git_ok(&writer, "commit -m incoming");
+                if pull == "base pull" {
+                    repo.run(pull);
                 } else {
-                    let full = self.root.join(path);
-                    if full.exists() {
-                        fs::remove_file(full).unwrap();
+                    repo.git(pull);
+                    repo.assert_file(path, b"upstream spec");
+                    repo.cli("sync --dry-run", 4);
+                    repo.run(sync);
+                    if rule == "rules" {
+                        repo.assert_paths(&[], &["rules/nested"]);
                     }
                 }
+                repo.assert_paths(&[], &[path]);
+                assert_eq!(
+                    repo.git(&["ls-files", "-v", "--", path]),
+                    format!("S {path}\n").as_bytes()
+                );
+                assert!(manifest(&repo.root)["entries"].get(path).is_none());
+                repo.assert_file("pkg/code.rs", b"ordinary code");
+                repo.assert_file("rules/custom", b"my rules");
+                repo.run("sync --dry-run");
+                repo.clean_base();
+                repo.run("doctor");
             }
-            git_ok(&self.root, &["add", "--all"]);
-            git_ok(&self.root, &["commit", "-m", "upstream"]);
-            self.run(&["attach"]);
+            repo.run("restore --all");
+            repo.assert_file("rules/nested/SPEC.md", b"upstream spec");
+            repo.assert_paths(&[], &["rules/custom"]);
+            repo.clean_base();
+        }
+    }
+
+    #[test]
+    fn overlay_pull_installs_and_releases_both_masks_against_the_local_base() {
+        for (rule, field, value) in [
+            ("dir", "opaque", "dir"),
+            ("--pattern SPEC.md", "patterns", "SPEC.md"),
+        ] {
+            let repo = Sandbox::new(&[("dir/SPEC.md", b"base"), ("dir/nested/SPEC.md", b"nested")]);
+            let remote = repo.init_remote();
+            repo.run("push -u origin main");
+            let reader = repo.clone_overlay(&remote);
+            write(&reader, "dir/local/SPEC.md", b"local base");
+            git_ok(&reader, "add dir/local/SPEC.md");
+            git_ok(&reader, "commit -m local");
+            repo.run(format!("rm {rule}").as_str());
+            repo.commit_file("dir/mine", b"portable addition", "mask");
+            repo.run("push");
+            cli_code(&reader, "pull --ff-only", 0);
+            for path in ["dir/SPEC.md", "dir/local/SPEC.md", "dir/nested/SPEC.md"] {
+                assert!(!reader.join(path).exists());
+            }
+            assert_eq!(manifest(&reader)[field], json!([value]));
+            assert_file(&reader, "dir/mine", b"portable addition");
+            assert!(git_ok(&reader, "status --porcelain -uall").is_empty());
+            repo.run(format!("restore {rule}").as_str());
+            if field == "patterns" {
+                repo.run("restore dir/mine");
+            }
+            repo.run("commit -m release");
+            repo.run("push");
+            cli_code(&reader, "pull --ff-only", 0);
+            assert_file(&reader, "dir/local/SPEC.md", b"local base");
+            assert_file(&reader, "dir/SPEC.md", b"base");
+            assert_file(&reader, "dir/nested/SPEC.md", b"nested");
+            assert!(manifest(&reader).get(field).is_none());
+            assert!(!reader.join("dir/mine").exists());
+            assert_eq!(
+                git_ok(&reader, "ls-files -v -- dir/local/SPEC.md"),
+                b"H dir/local/SPEC.md\n"
+            );
+            assert!(git_ok(&reader, "status --porcelain -uall").is_empty());
         }
     }
 
@@ -174,44 +207,25 @@ mod tests {
         ]);
         let root = &sandbox.root;
         sandbox.init();
-        sandbox.run(&["rm", "a/SPEC.md"]);
+        sandbox.run("rm a/SPEC.md");
         write(root, "untracked/SPEC.md", b"untracked spec\n");
 
         // Run from a subdirectory to prove patterns are repository-wide.
-        cli_code(&root.join("a"), &["rm", "--pattern", "SPEC.md"], 0);
+        cli_code(&root.join("a"), "rm --pattern SPEC.md", 0);
         assert_eq!(manifest(root)["patterns"], json!(["SPEC.md"]));
         assert_eq!(manifest(root)["entries"], json!({}));
-        assert!(!root.join("SPEC.md").exists());
-        assert!(!root.join("a/SPEC.md").exists());
-        assert!(!root.join("a/b/c/SPEC.md").exists());
-        assert_eq!(
-            fs::read(root.join("docs/README.md")).unwrap(),
-            b"keep readme\n"
-        );
-        assert_eq!(
-            fs::read(root.join("SPEC.md_other")).unwrap(),
-            b"keep similar name\n"
-        );
-        assert_eq!(
-            fs::read(root.join("untracked/SPEC.md")).unwrap(),
-            b"untracked spec\n"
-        );
+        sandbox.assert_paths(&[], &["SPEC.md", "a/SPEC.md", "a/b/c/SPEC.md"]);
+        assert_file(root, "docs/README.md", b"keep readme\n");
+        assert_file(root, "SPEC.md_other", b"keep similar name\n");
+        assert_file(root, "untracked/SPEC.md", b"untracked spec\n");
 
         assert_eq!(
-            sandbox
-                .run(&["list", "--kind", "pattern", "--porcelain"])
-                .stdout,
+            sandbox.run("list --kind pattern --porcelain").stdout,
             b"pattern\tSPEC.md\0"
         );
         let which = cli_code(
             root,
-            &[
-                "which",
-                "--porcelain",
-                "a/SPEC.md",
-                "docs/README.md",
-                "untracked/SPEC.md",
-            ],
+            "which --porcelain a/SPEC.md docs/README.md untracked/SPEC.md",
             1,
         );
         assert_eq!(
@@ -219,59 +233,49 @@ mod tests {
         b"overlay\tpattern\ta/SPEC.md\0base\ttracked\tdocs/README.md\0base\tuntracked\tuntracked/SPEC.md\0"
     );
 
-        let status: Value =
-            serde_json::from_slice(&sandbox.run(&["status", "--porcelain"]).stdout).unwrap();
+        let status = sandbox.run("status --porcelain").json();
         assert_eq!(status["patterns"], json!(["SPEC.md"]));
-        let doctor: Value =
-            serde_json::from_slice(&sandbox.run(&["doctor", "--porcelain"]).stdout).unwrap();
+        let doctor = sandbox.run("doctor --porcelain").json();
         assert!(
-            doctor
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|item| item["code"] == "delete-pattern" && item["severity"] == "info")
+            row(
+                &doctor,
+                &serde_json::json!({"code": "delete-pattern", "severity": "info"})
+            )
+            .is_some()
         );
 
         // Explicit replacement overrides the pattern rule.
-        write(root, "a/SPEC.md", b"custom spec\n");
-        sandbox.run(&["add", "a/SPEC.md"]);
-        sandbox.run(&["commit", "-m", "hide specs with one replacement"]);
+        sandbox.own_file("a/SPEC.md", b"custom spec\n");
+        sandbox.run("commit -m 'hide specs with one replacement'");
         assert_eq!(
-            cli_code(root, &["which", "--porcelain", "a/SPEC.md"], 0).stdout,
+            cli_code(root, "which --porcelain a/SPEC.md", 0).stdout,
             b"overlay\toverride\ta/SPEC.md\0"
         );
 
-        sandbox.run(&["detach"]);
-        assert_eq!(fs::read(root.join("SPEC.md")).unwrap(), b"root spec\n");
-        assert_eq!(fs::read(root.join("a/SPEC.md")).unwrap(), b"nested spec\n");
-        assert_eq!(
-            fs::read(root.join("a/b/c/SPEC.md")).unwrap(),
-            b"deep spec\n"
-        );
-        sandbox.run(&["attach"]);
+        sandbox.run("detach");
+        assert_file(root, "SPEC.md", b"root spec\n");
+        assert_file(root, "a/SPEC.md", b"nested spec\n");
+        assert_file(root, "a/b/c/SPEC.md", b"deep spec\n");
+        sandbox.run("attach");
         assert!(!root.join("SPEC.md").exists());
-        assert_eq!(fs::read(root.join("a/SPEC.md")).unwrap(), b"custom spec\n");
+        assert_file(root, "a/SPEC.md", b"custom spec\n");
         assert!(!root.join("a/b/c/SPEC.md").exists());
 
         // Restoring a single replacement leaves the pattern active and re-hides the base file.
-        sandbox.run(&["restore", "a/SPEC.md"]);
+        sandbox.run("restore a/SPEC.md");
         assert!(!root.join("a/SPEC.md").exists());
-        let err = sandbox.reject(&["restore", "a/SPEC.md"]);
-        assert!(String::from_utf8_lossy(&err.stderr).contains("--pattern"));
+        let err = sandbox.cli("restore a/SPEC.md", 1);
+        assert!(err.stderr_text().contains("--pattern"));
 
         // Restoring the pattern keeps explicit overrides intact while restoring pattern-hidden files.
-        write(root, "a/SPEC.md", b"custom spec\n");
-        sandbox.run(&["add", "a/SPEC.md"]);
-        sandbox.run(&["restore", "--pattern", "SPEC.md"]);
+        sandbox.own_file("a/SPEC.md", b"custom spec\n");
+        sandbox.run("restore --pattern SPEC.md");
         assert!(manifest(root).get("patterns").is_none());
-        assert_eq!(fs::read(root.join("SPEC.md")).unwrap(), b"root spec\n");
-        assert_eq!(fs::read(root.join("a/SPEC.md")).unwrap(), b"custom spec\n");
-        assert_eq!(
-            fs::read(root.join("a/b/c/SPEC.md")).unwrap(),
-            b"deep spec\n"
-        );
+        assert_file(root, "SPEC.md", b"root spec\n");
+        assert_file(root, "a/SPEC.md", b"custom spec\n");
+        assert_file(root, "a/b/c/SPEC.md", b"deep spec\n");
 
-        sandbox.run(&["restore", "--all"]);
+        sandbox.run("restore --all");
         fs::remove_dir_all(root.join("untracked")).unwrap();
         sandbox.clean_base();
     }
@@ -290,57 +294,65 @@ mod tests {
             ("item1.txt", b"one\n"),
             ("itema.txt", b"alpha\n"),
             ("star*file", b"literal star\n"),
-        ]);
+            ("item界", b"one Unicode scalar"),
+            ("itemab", b"two Unicode scalars"),
+            ("item/0", b"a slash is never consumed by a class"),
+        ])
+        .initialized();
         let root = &sandbox.root;
-        sandbox.init();
-
-        // Anchored pattern only hides root SPEC.md.
-        sandbox.run(&["rm", "--pattern", "/SPEC.md"]);
-        assert!(!root.join("SPEC.md").exists());
-        assert!(root.join("sub/SPEC.md").exists());
-        sandbox.run(&["restore", "--pattern", "/SPEC.md"]);
-        assert!(root.join("SPEC.md").exists());
-
-        // Slash without ** matches only direct children under docs/.
-        sandbox.run(&["rm", "--pattern", "docs/*.md"]);
-        assert!(!root.join("docs/a.md").exists());
-        assert!(root.join("docs/nested/b.md").exists());
-        assert!(root.join("other/docs/c.md").exists());
-        sandbox.run(&["restore", "--pattern", "docs/*.md"]);
-
-        // ** in middle matches zero or more directories.
-        sandbox.run(&["rm", "--pattern", "docs/**/*.md"]);
-        assert!(!root.join("docs/a.md").exists());
-        assert!(!root.join("docs/nested/b.md").exists());
-        assert!(root.join("other/docs/c.md").exists());
-        sandbox.run(&["restore", "--pattern", "docs/**/*.md"]);
-
-        // Trailing ** requires at least one segment beneath the prefix (does not match file "dir").
-        sandbox.run(&["rm", "--pattern", "dir/**", "--pattern", "tree/**"]);
-        assert!(root.join("dir").exists());
-        assert!(!root.join("tree/one").exists());
-        assert!(!root.join("tree/sub/two").exists());
-        sandbox.run(&["restore", "--all"]);
-
-        // Character classes, ?, and backslash escapes.
-        sandbox.run(&[
-            "rm",
-            "--pattern",
-            "item[0-9].???",
-            "--pattern",
-            r"star\*file",
-        ]);
-        assert!(!root.join("item1.txt").exists());
-        assert!(root.join("itema.txt").exists());
-        assert!(!root.join("star*file").exists());
-        sandbox.run(&["restore", "--all"]);
+        // Each rule is evaluated against the whole fixture, including false positives.
+        let universe = [
+            "SPEC.md",
+            "sub/SPEC.md",
+            "docs/a.md",
+            "docs/nested/b.md",
+            "other/docs/c.md",
+            "dir",
+            "tree/one",
+            "tree/sub/two",
+            "item1.txt",
+            "itema.txt",
+            "star*file",
+            "item界",
+            "itemab",
+            "item/0",
+        ];
+        for (rules, hidden) in [
+            (&["/SPEC.md"][..], &["SPEC.md"][..]),
+            (&["docs/*.md"], &["docs/a.md"]),
+            (&["docs/**/*.md"], &["docs/a.md", "docs/nested/b.md"]),
+            (&["dir/**", "tree/**"], &["tree/one", "tree/sub/two"]),
+            (
+                &["item[0-9].???", r"star\*file"],
+                &["item1.txt", "star*file"],
+            ),
+            (&["item?"], &["item界"]),
+            (&["item[.-0]0"], &[]),
+        ] {
+            let options = rules.iter().flat_map(|rule| ["--pattern", *rule]);
+            let args: Vec<_> = ["rm"].into_iter().chain(options).collect();
+            sandbox.run(&args);
+            for file in universe {
+                assert_eq!(
+                    root.join(file).exists(),
+                    !hidden.contains(&file),
+                    "{rules:?} {file}"
+                );
+            }
+            if let [rule] = rules {
+                sandbox.run(&["restore", "--pattern", rule]);
+            } else {
+                sandbox.run("restore --all");
+            }
+            sandbox.assert_paths(&universe, &[]);
+        }
 
         // Proactive rule with zero current matches succeeds and hides future upstream files.
-        sandbox.run(&["rm", "--pattern", "FUTURE.md"]);
+        sandbox.run("rm --pattern FUTURE.md");
         assert_eq!(manifest(root)["patterns"], json!(["FUTURE.md"]));
         sandbox.upstream(&[("pkg/FUTURE.md", Some(b"later\n"))]);
         assert!(!root.join("pkg/FUTURE.md").exists());
-        sandbox.run(&["restore", "--pattern", "FUTURE.md"]);
+        sandbox.run("restore --pattern FUTURE.md");
         assert!(root.join("pkg/FUTURE.md").exists());
 
         // Invalid patterns are rejected without mutating manifest.
@@ -366,159 +378,9 @@ mod tests {
             "[z-a]",
             "trail\\",
         ] {
-            sandbox.reject(&["rm", "--pattern", invalid]);
+            sandbox.cli(&["rm", "--pattern", invalid], 1);
         }
         assert!(manifest(root).get("patterns").is_none());
-        sandbox.clean_base();
-    }
-
-    #[test]
-    fn pattern_sync_and_base_pull_hide_new_upstream_files() {
-        let sandbox = Sandbox::new(&[("keep.txt", b"keep\n")]);
-        let root = &sandbox.root;
-        let remote = sandbox.temporary.path().join("base-remote.git");
-        git_ok(
-            sandbox.temporary.path(),
-            &[
-                "clone",
-                "--bare",
-                root.to_str().unwrap(),
-                remote.to_str().unwrap(),
-            ],
-        );
-        git_ok(root, &["remote", "add", "origin", remote.to_str().unwrap()]);
-        git_ok(root, &["fetch", "origin"]);
-        git_ok(root, &["branch", "--set-upstream-to=origin/main", "main"]);
-
-        sandbox.init();
-        sandbox.run(&["rm", "--pattern", "SPEC.md"]);
-        sandbox.run(&["commit", "-m", "hide specs"]);
-
-        let writer = sandbox.temporary.path().join("writer");
-        git_ok(
-            sandbox.temporary.path(),
-            &["clone", remote.to_str().unwrap(), writer.to_str().unwrap()],
-        );
-        git_ok(&writer, &["config", "user.name", "Upstream"]);
-        git_ok(&writer, &["config", "user.email", "up@example.com"]);
-        write(&writer, "pkg/nested/SPEC.md", b"upstream spec\n");
-        write(&writer, "pkg/code.rs", b"fn main() {}\n");
-        git_ok(&writer, &["add", "--all"]);
-        git_ok(&writer, &["commit", "-m", "add spec and code"]);
-        git_ok(&writer, &["push"]);
-
-        // Pull via `overgit base pull` automatically hides new pattern matches.
-        sandbox.run(&["base", "pull"]);
-        assert!(!root.join("pkg/nested/SPEC.md").exists());
-        assert_eq!(
-            fs::read(root.join("pkg/code.rs")).unwrap(),
-            b"fn main() {}\n"
-        );
-        sandbox.clean_base();
-        sandbox.run(&["doctor"]);
-
-        // Also test a raw git pull while attached followed by `overgit sync`.
-        write(&writer, "other/SPEC.md", b"second spec\n");
-        git_ok(&writer, &["add", "--all"]);
-        git_ok(&writer, &["commit", "-m", "second spec"]);
-        git_ok(&writer, &["push"]);
-        git_ok(root, &["pull", "--ff-only"]);
-        assert!(root.join("other/SPEC.md").exists());
-        cli_code(root, &["sync", "--dry-run"], 4);
-        sandbox.run(&["sync"]);
-        assert!(!root.join("other/SPEC.md").exists());
-        sandbox.clean_base();
-        sandbox.run(&["doctor"]);
-    }
-
-    #[test]
-    fn pattern_safety_preserves_uncommitted_edits_and_staged_base_changes() {
-        let sandbox = Sandbox::new(&[("a/SPEC.md", b"base a\n"), ("b/SPEC.md", b"base b\n")]);
-        let root = &sandbox.root;
-        sandbox.init();
-
-        // Uncommitted local edit blocks `rm --pattern` without --force, leaving everything untouched.
-        write(root, "a/SPEC.md", b"local edit\n");
-        sandbox.reject(&["rm", "--pattern", "SPEC.md"]);
-        assert!(root.join("a/SPEC.md").exists());
-        assert!(root.join("b/SPEC.md").exists());
-        assert!(manifest(root).get("patterns").is_none());
-
-        // With --force, uncommitted edit is backed up before hiding.
-        sandbox.run(&["rm", "--force", "--pattern", "SPEC.md"]);
-        assert!(!root.join("a/SPEC.md").exists());
-        assert!(!root.join("b/SPEC.md").exists());
-        assert!(
-            backup_contents(&root.join(".overgit/local/backups"))
-                .iter()
-                .any(|bytes| bytes == b"local edit\n")
-        );
-
-        // Unexpected working content at a hidden path blocks `restore --pattern` without --force.
-        write(root, "b/SPEC.md", b"unexpected work\n");
-        sandbox.reject(&["restore", "--pattern", "SPEC.md"]);
-        assert_eq!(
-            fs::read(root.join("b/SPEC.md")).unwrap(),
-            b"unexpected work\n"
-        );
-        sandbox.run(&["restore", "--force", "--pattern", "SPEC.md"]);
-        assert_eq!(fs::read(root.join("b/SPEC.md")).unwrap(), b"base b\n");
-        assert!(
-            backup_contents(&root.join(".overgit/local/backups"))
-                .iter()
-                .any(|bytes| bytes == b"unexpected work\n")
-        );
-
-        // Staged base change blocks `rm --pattern`.
-        write(root, "a/SPEC.md", b"staged change\n");
-        git_ok(root, &["add", "a/SPEC.md"]);
-        sandbox.reject(&["rm", "--pattern", "SPEC.md"]);
-        git_ok(root, &["reset", "--hard", "HEAD"]);
-
-        // Staged base change at a newly matched path blocks sync/apply and is reported by doctor.
-        sandbox.run(&["rm", "--pattern", "SPEC.md"]);
-        write(root, "c/SPEC.md", b"staged new spec\n");
-        git_ok(root, &["add", "c/SPEC.md"]);
-        sandbox.reject(&["sync"]);
-        sandbox.reject(&["apply"]);
-        let doctor = cli_code(root, &["doctor", "--porcelain"], 4);
-        let problems: Value = serde_json::from_slice(&doctor.stdout).unwrap();
-        assert!(
-            problems
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|p| p["code"] == "base-index-divergence" && p["path"] == "c/SPEC.md")
-        );
-    }
-
-    #[test]
-    fn pattern_doctor_hides_visible_file_and_rescues_edits() {
-        let sandbox = Sandbox::new(&[("a/SPEC.md", b"base a\n")]);
-        let root = &sandbox.root;
-        sandbox.init();
-        sandbox.run(&["rm", "--pattern", "SPEC.md"]);
-        sandbox.run(&["commit", "-m", "hide specs"]);
-
-        // Simulate drift where the hidden file reappears with local edits.
-        write(root, "a/SPEC.md", b"drifted edit\n");
-        let doctor = cli_code(root, &["doctor", "--porcelain"], 4);
-        let problems: Value = serde_json::from_slice(&doctor.stdout).unwrap();
-        assert!(
-            problems
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|p| p["code"] == "pattern-file-visible" && p["path"] == "a/SPEC.md")
-        );
-
-        sandbox.run(&["doctor", "--fix"]);
-        assert!(!root.join("a/SPEC.md").exists());
-        assert!(
-            backup_contents(&root.join(".overgit/local/backups"))
-                .iter()
-                .any(|bytes| bytes == b"drifted edit\n")
-        );
         sandbox.clean_base();
     }
 
@@ -531,57 +393,43 @@ mod tests {
         ]);
         let root = &sandbox.root;
         sandbox.init();
-        sandbox.run(&["rm", "docs"]);
-        sandbox.run(&["rm", "--pattern", "SPEC.md", "--pattern", "*.md"]);
+        sandbox.run("rm docs");
+        sandbox.run("rm --pattern SPEC.md --pattern '*.md'");
 
         // Restoring SPEC.md keeps a/SPEC.md hidden under *.md and docs/SPEC.md hidden under docs.
-        sandbox.run(&["restore", "--pattern", "SPEC.md"]);
-        assert!(!root.join("a/SPEC.md").exists());
-        assert!(!root.join("docs/SPEC.md").exists());
-
+        sandbox.run("restore --pattern SPEC.md");
+        sandbox.assert_paths(&[], &["a/SPEC.md", "docs/SPEC.md"]);
         // Restoring *.md exposes a/SPEC.md while keeping docs/SPEC.md hidden under opaque docs.
-        sandbox.run(&["restore", "--pattern", "*.md"]);
-        assert_eq!(fs::read(root.join("a/SPEC.md")).unwrap(), b"a spec\n");
+        sandbox.run("restore --pattern '*.md'");
+        assert_file(root, "a/SPEC.md", b"a spec\n");
         assert!(!root.join("docs/SPEC.md").exists());
 
         // Dropping an explicit addition collision under an active pattern hides the upstream file.
-        sandbox.run(&["rm", "--pattern", "SPEC.md"]);
-        write(root, "new/SPEC.md", b"my addition\n");
-        sandbox.run(&["add", "new/SPEC.md"]);
-        sandbox.run(&["commit", "-m", "add custom spec"]);
+        sandbox.run("rm --pattern SPEC.md");
+        sandbox.own_file("new/SPEC.md", b"my addition\n");
+        sandbox.run("commit -m 'add custom spec'");
         sandbox.upstream(&[("new/SPEC.md", Some(b"upstream spec\n"))]);
-        cli_code(root, &["sync"], 3);
-        sandbox.run(&["resolve", "--drop", "new/SPEC.md"]);
+        cli_code(root, "sync", 3);
+        sandbox.run("resolve --drop new/SPEC.md");
         assert!(!root.join("new/SPEC.md").exists());
         sandbox.clean_base();
 
         // Recovery restore refuses to write directly onto a pattern-masked whiteout.
-        let list: Value =
-            serde_json::from_slice(&sandbox.run(&["recovery", "list", "--porcelain"]).stdout)
-                .unwrap();
+        let list = sandbox.run("recovery list --porcelain").json();
         let id = list["entries"][0]["id"].as_str().unwrap();
-        sandbox.reject(&["recovery", "restore", id]);
+        sandbox.recovery("restore", id, "", 1);
 
         // restore --keep-file preserves an untracked Add matching a pattern, and hides if tracked.
-        write(root, "private/SPEC.md", b"private\n");
-        sandbox.run(&["add", "private/SPEC.md"]);
-        sandbox.run(&["restore", "--keep-file", "private/SPEC.md"]);
-        assert_eq!(
-            fs::read(root.join("private/SPEC.md")).unwrap(),
-            b"private\n"
-        );
+        sandbox.own_file("private/SPEC.md", b"private\n");
+        sandbox.run("restore --keep-file private/SPEC.md");
+        assert_file(root, "private/SPEC.md", b"private\n");
         fs::remove_dir_all(root.join("private")).unwrap();
 
-        write(root, "collide/SPEC.md", b"personal\n");
-        sandbox.run(&["add", "collide/SPEC.md"]);
+        sandbox.own_file("collide/SPEC.md", b"personal\n");
         sandbox.upstream(&[("collide/SPEC.md", Some(b"upstream\n"))]);
-        sandbox.run(&["restore", "--keep-file", "collide/SPEC.md"]);
+        sandbox.run("restore --keep-file collide/SPEC.md");
         assert!(!root.join("collide/SPEC.md").exists());
-        assert!(
-            backup_contents(&root.join(".overgit/local/backups"))
-                .iter()
-                .any(|bytes| bytes == b"personal\n")
-        );
+        sandbox.assert_backups(&[b"personal\n"]);
         sandbox.clean_base();
     }
 
@@ -607,57 +455,9 @@ mod tests {
                 ".overgit/manifest.json",
                 &serde_json::to_vec_pretty(&invalid).unwrap(),
             );
-            sandbox.reject(&["list"]);
-            sandbox.reject(&["apply"]);
+            sandbox.cli("list", 1);
+            sandbox.cli("apply", 1);
         }
-    }
-
-    #[test]
-    fn overlay_pull_installs_and_releases_patterns() {
-        let sandbox = Sandbox::new(&[("a/SPEC.md", b"a\n"), ("b/SPEC.md", b"b\n")]);
-        let root = &sandbox.root;
-        let remote = sandbox.temporary.path().join("overlay.git");
-        git_ok(
-            sandbox.temporary.path(),
-            &[
-                "init",
-                "--bare",
-                "--initial-branch=main",
-                remote.to_str().unwrap(),
-            ],
-        );
-        cli_code(root, &["init", "--remote", remote.to_str().unwrap()], 0);
-        sandbox.run(&["git", "config", "user.name", "Test User"]);
-        sandbox.run(&["git", "config", "user.email", "test@example.com"]);
-        sandbox.run(&["push", "-u", "origin", "main"]);
-
-        let other = sandbox.temporary.path().join("other");
-        git_ok(
-            sandbox.temporary.path(),
-            &["clone", root.to_str().unwrap(), other.to_str().unwrap()],
-        );
-        cli_code(&other, &["clone", remote.to_str().unwrap()], 0);
-        cli_code(&other, &["git", "config", "user.name", "Other"], 0);
-        cli_code(&other, &["git", "config", "user.email", "o@example.com"], 0);
-        cli_code(&other, &["rm", "--pattern", "SPEC.md"], 0);
-        cli_code(&other, &["commit", "-m", "add spec pattern"], 0);
-        cli_code(&other, &["push"], 0);
-
-        sandbox.run(&["pull"]);
-        assert!(!root.join("a/SPEC.md").exists());
-        assert!(!root.join("b/SPEC.md").exists());
-        assert_eq!(manifest(root)["patterns"], json!(["SPEC.md"]));
-        sandbox.clean_base();
-
-        cli_code(&other, &["restore", "--pattern", "SPEC.md"], 0);
-        cli_code(&other, &["commit", "-m", "remove spec pattern"], 0);
-        cli_code(&other, &["push"], 0);
-
-        sandbox.run(&["pull"]);
-        assert_eq!(fs::read(root.join("a/SPEC.md")).unwrap(), b"a\n");
-        assert_eq!(fs::read(root.join("b/SPEC.md")).unwrap(), b"b\n");
-        assert!(manifest(root).get("patterns").is_none());
-        sandbox.clean_base();
     }
 
     #[test]
@@ -667,30 +467,21 @@ mod tests {
         sandbox.init();
         write(root, "a/SPEC.md", b"my override\n");
         write(root, "notes/SPEC.md", b"my addition\n");
-        sandbox.run(&["add", "a/SPEC.md", "notes/SPEC.md"]);
-        sandbox.run(&["commit", "-m", "own two specs"]);
+        sandbox.run("add a/SPEC.md notes/SPEC.md");
+        sandbox.run("commit -m 'own two specs'");
 
-        sandbox.run(&["rm", "--pattern", "SPEC.md"]);
-        assert_eq!(fs::read(root.join("a/SPEC.md")).unwrap(), b"my override\n");
-        assert_eq!(
-            fs::read(root.join("notes/SPEC.md")).unwrap(),
-            b"my addition\n"
-        );
+        sandbox.run("rm --pattern SPEC.md");
+        assert_file(root, "a/SPEC.md", b"my override\n");
+        assert_file(root, "notes/SPEC.md", b"my addition\n");
         assert!(!root.join("b/SPEC.md").exists());
 
         // Repeating `rm --pattern` with an existing rule is a no-op and preserves replacements.
-        let before = fs::read(root.join(".overgit/manifest.json")).unwrap();
-        let again = sandbox.run(&["rm", "--pattern", "SPEC.md"]);
+        let before = content(root, ".overgit/manifest.json");
+        let again = sandbox.run("rm --pattern SPEC.md");
         assert!(again.stdout.is_empty());
-        assert_eq!(
-            fs::read(root.join(".overgit/manifest.json")).unwrap(),
-            before
-        );
-        assert_eq!(fs::read(root.join("a/SPEC.md")).unwrap(), b"my override\n");
-        assert_eq!(
-            fs::read(root.join("notes/SPEC.md")).unwrap(),
-            b"my addition\n"
-        );
+        assert_eq!(content(root, ".overgit/manifest.json"), before);
+        assert_file(root, "a/SPEC.md", b"my override\n");
+        assert_file(root, "notes/SPEC.md", b"my addition\n");
         sandbox.clean_base();
     }
 
@@ -698,37 +489,15 @@ mod tests {
     fn staged_base_deletion_blocks_pattern_rm_and_pull() {
         let sandbox = Sandbox::new(&[("a/SPEC.md", b"base a\n"), ("keep.txt", b"keep\n")]);
         let root = &sandbox.root;
-        let remote = sandbox.temporary.path().join("overlay.git");
-        git_ok(
-            sandbox.temporary.path(),
-            &[
-                "init",
-                "--bare",
-                "--initial-branch=main",
-                remote.to_str().unwrap(),
-            ],
-        );
-        cli_code(root, &["init", "--remote", remote.to_str().unwrap()], 0);
-        sandbox.run(&["git", "config", "user.name", "Test User"]);
-        sandbox.run(&["git", "config", "user.email", "test@example.com"]);
-        sandbox.run(&["push", "-u", "origin", "main"]);
+        let other = cloned_overlay(&sandbox);
+        cli_code(&other, "rm --pattern SPEC.md", 0);
+        cli_code(&other, "commit -m 'add pattern'", 0);
+        cli_code(&other, "push", 0);
 
-        let other = sandbox.temporary.path().join("other");
-        git_ok(
-            sandbox.temporary.path(),
-            &["clone", root.to_str().unwrap(), other.to_str().unwrap()],
-        );
-        cli_code(&other, &["clone", remote.to_str().unwrap()], 0);
-        cli_code(&other, &["git", "config", "user.name", "Other"], 0);
-        cli_code(&other, &["git", "config", "user.email", "o@example.com"], 0);
-        cli_code(&other, &["rm", "--pattern", "SPEC.md"], 0);
-        cli_code(&other, &["commit", "-m", "add pattern"], 0);
-        cli_code(&other, &["push"], 0);
-
-        git_ok(root, &["rm", "a/SPEC.md"]);
-        sandbox.reject(&["rm", "--pattern", "SPEC.md"]);
+        git_ok(root, "rm a/SPEC.md");
+        sandbox.cli("rm --pattern SPEC.md", 1);
         assert!(manifest(root).get("patterns").is_none());
-        sandbox.reject(&["pull"]);
+        sandbox.cli("pull", 1);
         assert!(manifest(root).get("patterns").is_none());
     }
 
@@ -737,17 +506,17 @@ mod tests {
         let sandbox = Sandbox::new(&[("target.txt", b"target\n")]);
         let root = &sandbox.root;
         std::os::unix::fs::symlink("target.txt", root.join("SPEC.md")).unwrap();
-        git_ok(root, &["add", "SPEC.md"]);
-        git_ok(root, &["commit", "-m", "add symlink spec"]);
+        git_ok(root, "add SPEC.md");
+        git_ok(root, "commit -m 'add symlink spec'");
 
         let sub_source = sandbox.temporary.path().join("sub-source");
         fs::create_dir(&sub_source).unwrap();
-        git_ok(&sub_source, &["init", "--initial-branch=main"]);
-        git_ok(&sub_source, &["config", "user.name", "Test User"]);
-        git_ok(&sub_source, &["config", "user.email", "test@example.com"]);
+        git_ok(&sub_source, "init --initial-branch=main");
+        git_ok(&sub_source, "config user.name 'Test User'");
+        git_ok(&sub_source, "config user.email test@example.com");
         write(&sub_source, "file", b"sub\n");
-        git_ok(&sub_source, &["add", "--all"]);
-        git_ok(&sub_source, &["commit", "-m", "sub"]);
+        git_ok(&sub_source, "add --all");
+        git_ok(&sub_source, "commit -m sub");
         git_ok(
             root,
             &[
@@ -759,17 +528,17 @@ mod tests {
                 "vendor/mod",
             ],
         );
-        git_ok(root, &["commit", "-m", "add submodule"]);
+        git_ok(root, "commit -m 'add submodule'");
 
         sandbox.init();
         // Submodule match is rejected without touching it.
-        sandbox.reject(&["rm", "--pattern", "mod"]);
+        sandbox.cli("rm --pattern mod", 1);
         assert!(root.join("vendor/mod/file").exists());
 
         // Symlink leaf is hidden without modifying its target, and restored as a symlink.
-        sandbox.run(&["rm", "--pattern", "SPEC.md"]);
+        sandbox.run("rm --pattern SPEC.md");
         assert!(!root.join("SPEC.md").exists());
-        assert_eq!(fs::read(root.join("target.txt")).unwrap(), b"target\n");
+        assert_file(root, "target.txt", b"target\n");
 
         // On case-insensitive filesystems, an untracked case-variant file is not deleted by doctor --fix.
         write(root, "probe_CASE", b"1");
@@ -777,24 +546,21 @@ mod tests {
         fs::remove_file(root.join("probe_CASE")).unwrap();
         if case_insensitive {
             write(root, "spec.md", b"untracked lowercase\n");
-            let doctor = cli_code(root, &["doctor", "--porcelain"], 4);
-            let problems: Value = serde_json::from_slice(&doctor.stdout).unwrap();
+            let doctor = cli_code(root, "doctor --porcelain", 4);
+            let problems = doctor.json();
             assert!(
-                problems
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .any(|p| p["code"] == "path-case-mismatch" && p["path"] == "SPEC.md")
+                row(
+                    &problems,
+                    &serde_json::json!({"code": "path-case-mismatch", "path": "SPEC.md"})
+                )
+                .is_some()
             );
-            cli_code(root, &["doctor", "--fix"], 4);
-            assert_eq!(
-                fs::read(root.join("spec.md")).unwrap(),
-                b"untracked lowercase\n"
-            );
+            cli_code(root, "doctor --fix", 4);
+            assert_file(root, "spec.md", b"untracked lowercase\n");
             fs::remove_file(root.join("spec.md")).unwrap();
         }
 
-        sandbox.run(&["restore", "--pattern", "SPEC.md"]);
+        sandbox.run("restore --pattern SPEC.md");
         assert!(
             fs::symlink_metadata(root.join("SPEC.md"))
                 .unwrap()

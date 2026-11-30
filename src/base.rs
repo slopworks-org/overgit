@@ -2,7 +2,7 @@ use crate::{mutation, ops, repo::Repo};
 use anyhow::{Context as _, Result, ensure};
 use std::{
     ffi::{OsStr, OsString},
-    fs::{self, TryLockError},
+    fs::TryLockError,
     os::unix::prelude::{CommandExt as _, ExitStatusExt as _, OsStrExt as _, OsStringExt as _},
     path::{Path, PathBuf},
     process::Command,
@@ -165,7 +165,7 @@ fn hooks(cwd: &Path, args: &[OsString], root: &Path) -> Result<Hooks> {
 fn auto_attach(repo: &Repo) -> Result<bool> {
     let path = repo.local("detached.json");
     crate::repo::ensure_not_symlink(&path)?;
-    let marker: serde_json::Value = serde_json::from_slice(&fs::read(path)?)?;
+    let marker: serde_json::Value = crate::repo::read_json(&path)?;
     let complete = marker["complete"] != false;
     ensure!(complete, "incomplete detach; run overgit doctor --fix");
     Ok(marker["auto_attach"] == true)

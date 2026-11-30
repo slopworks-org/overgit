@@ -1,18 +1,18 @@
 use crate::{
     git,
-    model::{Kind, MANIFEST, Manifest},
+    model::{MANIFEST, Manifest},
     ops,
     repo::{Repo, atomic_write, ensure_not_symlink},
 };
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, ensure};
 use std::{
-    ffi::OsString,
     fmt::Write as _,
     fs,
-    os::unix::{ffi::OsStringExt as _, fs::PermissionsExt as _},
+    os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
 };
 
+const OVERLAY_EXCLUDES: [&[u8]; 3] = [b"/.git", b"/.overgit/.git/", b"/.overgit/local/"];
 const HOOK_BEGIN: &str = "# BEGIN overgit managed hook";
 const HOOK_END: &str = "# END overgit managed hook";
 
@@ -23,24 +23,12 @@ pub fn init(cwd: &Path, remote: Option<&str>, branch: &str) -> Result<i32> {
     repo.base(["check-ref-format", "--branch", branch])?;
     let remote = remote.map(|remote| remote_url(cwd, remote)).transpose()?;
     ensure!(!repo.overlay_dir().exists(), "an overlay already exists");
-    let directory = repo.root.join(".overgit");
-    ensure_not_symlink(&directory)?;
-    if directory.exists() {
-        ensure!(
-            fs::read_dir(&directory)?.next().is_none(),
-            "nonempty .overgit directory; refusing to overwrite it"
-        );
-    } else {
-        fs::create_dir(&directory)?;
-    }
-    git::run(
-        &repo.root,
-        [
-            OsString::from("init"),
-            OsString::from("--initial-branch"),
-            OsString::from(branch),
-            directory.into_os_string(),
-        ],
+    let directory = empty_overlay_directory(&repo, true)?;
+    git::checked(
+        repo.base_cmd()
+            .args(["init", "--initial-branch", branch])
+            .arg(directory),
+        None,
     )?;
     configure(&repo)?;
     if let Some(remote) = remote {
@@ -83,20 +71,19 @@ pub fn configure(repo: &Repo) -> Result<()> {
         "cannot remove shared overlay core.worktree"
     );
     repo.overlay(["config", "status.showUntrackedFiles", "no"])?;
-    let common = PathBuf::from(git::text(repo.overlay([
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-common-dir",
-    ])?)?);
+    if let Some((path, content)) = overlay_excludes(repo)? {
+        atomic_write(&path, &content)?;
+    }
+    Ok(())
+}
+
+pub fn overlay_excludes(repo: &Repo) -> Result<Option<(PathBuf, Vec<u8>)>> {
+    let common = repo.overlay_common()?;
     let exclude = common.join("info/exclude");
     ensure_not_symlink(&exclude)?;
-    let original = match fs::read(&exclude) {
-        Ok(bytes) => bytes,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(error) => return Err(error.into()),
-    };
-    let mut content = original.clone();
-    for pattern in [b"/.git".as_slice(), b"/.overgit/.git/", b"/.overgit/local/"] {
+    let mut content = crate::repo::optional_bytes(&exclude)?.unwrap_or_default();
+    let original_len = content.len();
+    for pattern in OVERLAY_EXCLUDES {
         if !content
             .split(|byte| *byte == b'\n')
             .any(|line| line == pattern)
@@ -108,10 +95,21 @@ pub fn configure(repo: &Repo) -> Result<()> {
             content.push(b'\n');
         }
     }
-    if content != original {
-        atomic_write(&exclude, &content)?;
+    Ok((content.len() != original_len).then_some((exclude, content)))
+}
+
+fn empty_overlay_directory(repo: &Repo, create: bool) -> Result<PathBuf> {
+    let destination = repo.root.join(".overgit");
+    ensure_not_symlink(&destination)?;
+    if destination.exists() {
+        ensure!(
+            fs::read_dir(&destination)?.next().is_none(),
+            "nonempty .overgit directory; refusing to overwrite it"
+        );
+    } else if create {
+        fs::create_dir(&destination)?;
     }
-    Ok(())
+    Ok(destination)
 }
 
 fn remote_url(cwd: &Path, url: &str) -> Result<String> {
@@ -139,16 +137,7 @@ pub fn clone_overlay(
     branch: Option<&str>,
 ) -> Result<i32> {
     let url = remote_url(cwd, url)?;
-    let target = dir.map_or_else(
-        || cwd.to_path_buf(),
-        |dir| {
-            if dir.is_absolute() {
-                dir.to_path_buf()
-            } else {
-                cwd.join(dir)
-            }
-        },
-    );
+    let target = dir.map_or_else(|| cwd.to_owned(), |dir| cwd.join(dir));
     if let Some(base) = base {
         let base = remote_url(cwd, base)?;
         if target.join(".git").exists() {
@@ -156,14 +145,9 @@ pub fn clone_overlay(
             let origin = git::text(existing.base(["remote", "get-url", "origin"])?)?;
             ensure!(origin == base, "existing base has a different origin");
         } else {
-            git::run(
-                cwd,
-                [
-                    OsString::from("clone"),
-                    OsString::from("--"),
-                    OsString::from(&base),
-                    target.clone().into_os_string(),
-                ],
+            git::checked(
+                git::command(cwd).args(["clone", "--", &base]).arg(&target),
+                None,
             )?;
         }
     }
@@ -194,81 +178,39 @@ pub fn clone_overlay(
         crate::say!("overlay already present in {}", repo.root.display());
         return Ok(0);
     }
-    let destination = repo.root.join(".overgit");
-    ensure_not_symlink(&destination)?;
-    if destination.exists() {
-        ensure!(
-            fs::read_dir(&destination)?.next().is_none(),
-            "nonempty .overgit directory; refusing to overwrite it"
-        );
-    }
-    let mut args = vec![OsString::from("clone"), OsString::from("--no-checkout")];
+    let destination = empty_overlay_directory(&repo, false)?;
+    let mut cmd = repo.base_cmd();
+    cmd.args(["clone", "--no-checkout"]);
     if let Some(branch) = branch {
-        args.extend([OsString::from("--branch"), OsString::from(branch)]);
+        cmd.args(["--branch", branch]);
     }
-    args.extend([
-        OsString::from("--"),
-        OsString::from(&url),
-        destination.into_os_string(),
-    ]);
-    git::run(&repo.root, args)?;
-    configure(&repo)?;
-    repo.overlay(["reset", "--mixed", "HEAD"])?;
-    materialize_manifest(&repo)?;
-    ops::reconcile(&repo, false, false)?;
+    git::checked(cmd.args(["--", &url]).arg(destination), None)?;
+    install_checkout(&repo)?;
     crate::say!("cloned overlay into {}", repo.root.display());
     Ok(0)
+}
+
+fn install_checkout(repo: &Repo) -> Result<()> {
+    configure(repo)?;
+    repo.overlay(["reset", "--mixed", "HEAD"])?;
+    materialize_manifest(repo)?;
+    ops::reconcile(repo, false, false)?;
+    Ok(())
 }
 
 fn materialize_manifest(repo: &Repo) -> Result<()> {
     let snapshot = repo
         .indexed(MANIFEST, true)?
         .context("overlay has no manifest in its index")?;
-    ensure!(
-        snapshot.mode == "100644",
-        "overlay manifest must be a regular file"
-    );
-    let manifest: Manifest = serde_json::from_slice(&snapshot.data)?;
-    manifest.validate()?;
+    let manifest = snapshot.manifest("overlay manifest")?;
     let repo = &repo.with_layout(repo.managed_files(&manifest)?.keys());
-    let index = repo.index(true)?;
-    for path in index.keys() {
-        if path == MANIFEST {
-            continue;
-        }
-        let entry = manifest
-            .entries
-            .get(path)
-            .with_context(|| format!("overlay tracks undeclared path {path:?}"))?;
-        ensure!(
-            entry.kind != Kind::Delete,
-            "overlay tracks a whiteout at {path:?}"
-        );
-        repo.validate_leaf(path)?;
-    }
-    for (path, entry) in &manifest.entries {
-        repo.validate_leaf(path)?;
-        if entry.kind != Kind::Delete {
-            ensure!(
-                index.contains_key(path),
-                "overlay content is missing for {path:?}"
-            );
-            if let Some(value) = repo.indexed(path, true)? {
-                value.validate()?;
-            }
-        }
-    }
+    ops::verify_index(repo, &manifest, true)?;
     atomic_write(&repo.root.join(MANIFEST), &snapshot.data)?;
     Ok(())
 }
 
 pub fn hooks(repo: &Repo, install: bool) -> Result<i32> {
-    let hook_dir = PathBuf::from(git::text(repo.base([
-        "rev-parse",
-        "--path-format=absolute",
-        "--git-path",
-        "hooks",
-    ])?)?);
+    let hook_dir = repo.git_path(false, "hooks")?;
     ensure_not_symlink(&hook_dir)?;
     if install {
         fs::create_dir_all(&hook_dir)?;
@@ -280,11 +222,7 @@ pub fn hooks(repo: &Repo, install: bool) -> Result<i32> {
         ensure_not_symlink(&path)?;
         let mode =
             fs::metadata(&path).map_or(0o755, |metadata| metadata.permissions().mode() | 0o111);
-        let original = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => String::new(),
-            Err(error) => return Err(error.into()),
-        };
+        let original = crate::repo::optional(fs::read_to_string(&path))?.unwrap_or_default();
         if install && !shell_hook(&original) {
             eprintln!(
                 "skipped non-shell hook {}; run overgit apply from it manually",
@@ -334,28 +272,18 @@ pub fn hooks(repo: &Repo, install: bool) -> Result<i32> {
 }
 
 fn shell_hook(content: &str) -> bool {
-    let Some(first) = content.lines().next() else {
+    let Some(first) = content.lines().next().filter(|line| line.starts_with("#!")) else {
         return true;
     };
-    if !first.starts_with("#!") {
-        return true;
-    }
-    let interpreter = first.trim_start_matches("#!").trim();
-    let words: Vec<_> = interpreter.split_whitespace().collect();
-    let shell = if words.first().is_some_and(|word| {
-        Path::new(word)
-            .file_name()
-            .is_some_and(|name| name == "env")
-    }) {
-        words.get(1).copied()
-    } else {
-        words.first().copied()
+    let mut words = first
+        .trim_start_matches("#!")
+        .split_whitespace()
+        .map(|word| Path::new(word).file_name().and_then(|name| name.to_str()));
+    let shell = match words.next().flatten() {
+        Some("env") => words.next().flatten(),
+        interpreter => interpreter,
     };
-    shell.is_some_and(|shell| {
-        Path::new(shell).file_name().is_some_and(|name| {
-            name == "sh" || name == "bash" || name == "dash" || name == "zsh" || name == "ksh"
-        })
-    })
+    matches!(shell, Some("sh" | "bash" | "dash" | "zsh" | "ksh"))
 }
 
 fn strip_hook_block(content: &str) -> Result<String> {
@@ -407,46 +335,28 @@ pub fn worktree_add(
     branch: Option<&str>,
     overlay_branch: Option<&str>,
 ) -> Result<i32> {
-    repo.assert_attached()?;
-    repo.assert_no_sync()?;
+    repo.require_mounted()?;
     repo.overlay(["rev-parse", "--verify", "HEAD"])?;
-    let target = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        repo.cwd.join(path)
-    };
-    let mut args = vec![OsString::from("worktree"), OsString::from("add")];
+    let target = repo.cwd.join(path);
+    let mut base = repo.base_cmd();
+    base.args(["worktree", "add"]);
     if let Some(branch) = branch {
-        args.extend([OsString::from("-b"), OsString::from(branch)]);
+        base.args(["-b", branch]);
     }
-    args.extend([OsString::from("--"), target.clone().into_os_string()]);
-    if let Some(commit) = commit {
-        args.push(OsString::from(commit));
-    }
-    repo.base(args)?;
+    git::checked(base.arg("--").arg(&target).args(commit), None)?;
     let child = Repo::discover(&target)?;
     let selected_branch = if let Some(branch) = overlay_branch.or(branch) {
         branch.to_owned()
     } else {
-        let output = git::output(
-            child
-                .base_cmd()
-                .args(["symbolic-ref", "--quiet", "--short", "HEAD"]),
-            None,
-        )?;
-        if output.status.success() {
-            git::text(output.stdout)?
-        } else if output.status.code() == Some(1) {
-            child
+        match child.branch(false, true)? {
+            Some(name) => name,
+            None => child
                 .root
                 .file_name()
                 .context("worktree has no directory name")?
                 .to_str()
                 .context("non-UTF-8 worktree name")?
-                .to_owned()
-        } else {
-            git::check(&output)?;
-            bail!("cannot determine worktree branch");
+                .to_owned(),
         }
     };
     configure(repo)?;
@@ -463,28 +373,16 @@ pub fn worktree_add(
         exists.status.success() || exists.status.code() == Some(1),
         "cannot inspect overlay branch"
     );
-    let mut args = vec![
-        OsString::from("worktree"),
-        OsString::from("add"),
-        OsString::from("--no-checkout"),
-    ];
-    if !exists.status.success() {
-        args.extend([OsString::from("-b"), OsString::from(&selected_branch)]);
-    }
-    args.extend([
-        OsString::from("--"),
-        child.root.join(".overgit").into_os_string(),
-        OsString::from(if exists.status.success() {
-            &selected_branch
-        } else {
-            "HEAD"
-        }),
-    ]);
-    repo.overlay(args).with_context(|| format!("base worktree {} exists, but linking its overlay failed; remove that worktree or retry with a different --overlay-branch", child.root.display()))?;
-    configure(&child)?;
-    child.overlay(["reset", "--mixed", "HEAD"])?;
-    materialize_manifest(&child)?;
-    ops::reconcile(&child, false, false)?;
+    let mut overlay = repo.overlay_cmd();
+    overlay.args(["worktree", "add", "--no-checkout"]);
+    let from = if exists.status.success() {
+        &selected_branch
+    } else {
+        overlay.args(["-b", &selected_branch]);
+        "HEAD"
+    };
+    git::checked(overlay.arg("--").arg(child.root.join(".overgit")).arg(from), None).with_context(|| format!("base worktree {} exists, but linking its overlay failed; remove that worktree or retry with a different --overlay-branch", child.root.display()))?;
+    install_checkout(&child)?;
     crate::say!(
         "created worktree {} with overlay branch {selected_branch}",
         child.root.display()
@@ -492,19 +390,8 @@ pub fn worktree_add(
     Ok(0)
 }
 
-fn worktree_roots(repo: &Repo) -> Result<Vec<PathBuf>> {
-    let bytes = repo.base(["worktree", "list", "--porcelain", "-z"])?;
-    let mut roots = Vec::new();
-    for record in bytes.split(|byte| *byte == 0) {
-        if let Some(path) = record.strip_prefix(b"worktree ") {
-            roots.push(PathBuf::from(OsString::from_vec(path.to_vec())));
-        }
-    }
-    Ok(roots)
-}
-
 pub fn worktree_list(repo: &Repo) -> Result<i32> {
-    for root in worktree_roots(repo)? {
+    for root in ops::worktree_roots(repo)? {
         if !root.exists() {
             continue;
         }
@@ -541,34 +428,15 @@ pub fn worktree_list(repo: &Repo) -> Result<i32> {
 }
 
 fn symbolic_branch(repo: &Repo, overlay: bool) -> Result<String> {
-    let mut command = if overlay {
-        repo.overlay_cmd()
-    } else {
-        repo.base_cmd()
-    };
-    let output = git::output(
-        command.args(["symbolic-ref", "--quiet", "--short", "HEAD"]),
-        None,
-    )?;
-    if output.status.success() {
-        git::text(output.stdout)
-    } else if output.status.code() == Some(1) {
-        Ok("(detached HEAD)".into())
-    } else {
-        git::check(&output)?;
-        bail!("cannot inspect branch")
-    }
+    Ok(repo
+        .branch(overlay, true)?
+        .unwrap_or_else(|| "(detached HEAD)".into()))
 }
 
 pub fn worktree_remove(repo: &Repo, path: &Path, force: bool) -> Result<i32> {
-    let target = if path.is_absolute() {
-        path.to_path_buf()
-    } else {
-        repo.cwd.join(path)
-    }
-    .canonicalize()?;
+    let target = repo.cwd.join(path).canonicalize()?;
     ensure!(target != repo.root, "cannot remove the current worktree");
-    let roots = worktree_roots(repo)?;
+    let roots = ops::worktree_roots(repo)?;
     ensure!(
         roots
             .iter()
@@ -593,16 +461,8 @@ pub fn worktree_remove(repo: &Repo, path: &Path, force: bool) -> Result<i32> {
         );
     }
     if child.overlay_dir().exists() {
-        let common = PathBuf::from(git::text(child.overlay([
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-common-dir",
-        ])?)?);
-        let caller_common = PathBuf::from(git::text(repo.overlay([
-            "rev-parse",
-            "--path-format=absolute",
-            "--git-common-dir",
-        ])?)?);
+        let common = child.overlay_common()?;
+        let caller_common = repo.overlay_common()?;
         ensure!(
             common == caller_common,
             "target has an independent overlay; refusing to delete its repository"
@@ -620,12 +480,10 @@ pub fn worktree_remove(repo: &Repo, path: &Path, force: bool) -> Result<i32> {
             );
         }
     }
-    let mut args = vec![OsString::from("worktree"), OsString::from("remove")];
-    if force {
-        args.push(OsString::from("--force"));
-    }
-    args.extend([OsString::from("--"), target.clone().into_os_string()]);
-    repo.base(args)?;
+    let mut cmd = repo.base_cmd();
+    cmd.args(["worktree", "remove"])
+        .args(force.then_some("--force"));
+    git::checked(cmd.arg("--").arg(&target), None)?;
     repo.overlay(["worktree", "prune"])?;
     ops::excludes(repo)?;
     crate::say!(

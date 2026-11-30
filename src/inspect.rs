@@ -1,4 +1,5 @@
 use crate::{
+    doctor::{Problem, Severity},
     git,
     model::{Kind, Manifest},
     ops,
@@ -6,6 +7,7 @@ use crate::{
 };
 use anyhow::{Context as _, Result, ensure};
 use base64::{Engine as _, engine::general_purpose::STANDARD};
+use serde::Serialize;
 use serde_json::{Value, json};
 use std::{
     collections::BTreeSet,
@@ -69,11 +71,7 @@ pub fn which(repo: &Repo, paths: &[PathBuf], porcelain: bool) -> Result<i32> {
     Ok(i32::from(outside))
 }
 fn reference(repo: &Repo, overlay: bool, args: &[&str]) -> Result<Option<String>> {
-    let mut cmd = if overlay {
-        repo.overlay_cmd()
-    } else {
-        repo.base_cmd()
-    };
+    let mut cmd = repo.command(overlay);
     let output = git::output(cmd.args(args), None)?;
     if output.status.success() {
         return Ok(Some(git::text(output.stdout)?));
@@ -85,7 +83,38 @@ fn reference(repo: &Repo, overlay: bool, args: &[&str]) -> Result<Option<String>
     );
     Ok(None)
 }
-fn repository_status(repo: &Repo, overlay: bool) -> Result<Value> {
+#[derive(Serialize)]
+struct Revision {
+    branch: Option<String>,
+    head: Option<String>,
+    upstream: Option<String>,
+    ahead: u64,
+    behind: u64,
+}
+#[derive(Serialize)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent index and worktree facts in the status porcelain format"
+)]
+struct Owned {
+    path: String,
+    kind: Kind,
+    staged: bool,
+    dirty: bool,
+    missing: bool,
+    blocked: bool,
+    saved: bool,
+    upstream: &'static str,
+}
+#[derive(Serialize)]
+struct Change {
+    status: String,
+    path: String,
+    original: Option<String>,
+    path_utf8: bool,
+    path_bytes: String,
+}
+fn repository_status(repo: &Repo, overlay: bool) -> Result<Revision> {
     let branch = reference(repo, overlay, &["symbolic-ref", "--short", "-q", "HEAD"])?;
     let head = reference(repo, overlay, &["rev-parse", "--verify", "HEAD"])?;
     let upstream = reference(
@@ -99,12 +128,8 @@ fn repository_status(repo: &Repo, overlay: bool) -> Result<Value> {
         ],
     )?;
     let (ahead, behind) = if upstream.is_some() && head.is_some() {
-        let bytes = if overlay {
-            repo.overlay(["rev-list", "--left-right", "--count", "HEAD...@{upstream}"])?
-        } else {
-            repo.base(["rev-list", "--left-right", "--count", "HEAD...@{upstream}"])?
-        };
-        let text = git::text(bytes)?;
+        let args = ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"];
+        let text = git::text(git::checked(repo.command(overlay).args(args), None)?)?;
         let mut counts = text.split_whitespace();
         (
             counts.next().unwrap_or("0").parse::<u64>()?,
@@ -113,9 +138,15 @@ fn repository_status(repo: &Repo, overlay: bool) -> Result<Value> {
     } else {
         (0, 0)
     };
-    Ok(json!({"branch":branch,"head":head,"upstream":upstream,"ahead":ahead,"behind":behind}))
+    Ok(Revision {
+        branch,
+        head,
+        upstream,
+        ahead,
+        behind,
+    })
 }
-fn owned_status(repo: &Repo, manifest: &Manifest) -> Result<Vec<Value>> {
+fn owned_status(repo: &Repo, manifest: &Manifest) -> Result<Vec<Owned>> {
     let repo = &repo.with_layout(repo.managed_files(manifest)?.keys());
     let overlay_index = repo.index(true)?;
     let staged_bytes = repo.overlay(["diff", "--cached", "--name-only", "-z"])?;
@@ -125,12 +156,8 @@ fn owned_status(repo: &Repo, manifest: &Manifest) -> Result<Vec<Value>> {
         .collect();
     let mut files = Vec::new();
     for (path, entry) in &manifest.entries {
-        let base = crate::sync::upstream(repo, path)?;
-        let indexed = if entry.kind == Kind::Delete {
-            None
-        } else {
-            repo.indexed(path, true)?
-        };
+        let base = repo.tree_snapshot(path, false)?;
+        let indexed = repo.mounted_file(path, entry.kind)?;
         let work = repo.work(path);
         let blocked = work.is_err();
         let work = work.ok().flatten();
@@ -143,7 +170,16 @@ fn owned_status(repo: &Repo, manifest: &Manifest) -> Result<Vec<Value>> {
         } else {
             "changed"
         };
-        files.push(json!({"path":path,"kind":entry.kind.name(),"staged":staged.contains(path.as_str()),"dirty":work!=indexed,"missing":work.is_none() && entry.kind != Kind::Delete,"blocked":blocked,"upstream":upstream,"saved":overlay_index.contains_key(path)}));
+        files.push(Owned {
+            path: path.clone(),
+            kind: entry.kind,
+            upstream,
+            blocked,
+            staged: staged.contains(path.as_str()),
+            dirty: work != indexed,
+            missing: work.is_none() && entry.kind != Kind::Delete,
+            saved: overlay_index.contains_key(path),
+        });
     }
     Ok(files)
 }
@@ -152,10 +188,10 @@ fn base_changes(
     repo: &Repo,
     manifest: &Manifest,
     warnings: &mut Vec<String>,
-) -> Result<Vec<Value>> {
+) -> Result<Vec<Change>> {
     let bytes = repo.base(["status", "--porcelain=v1", "-z", "--untracked-files=all"])?;
     let mut changes = Vec::new();
-    let mut records = bytes.split(|byte| *byte == 0).filter(|row| !row.is_empty());
+    let mut records = git::records(&bytes);
     while let Some(record) = records.next() {
         ensure!(record.len() >= 3, "invalid Git status record");
         let xy = std::str::from_utf8(&record[..2])?;
@@ -179,150 +215,107 @@ fn base_changes(
         if path.starts_with(".overgit/") {
             continue;
         }
-        changes.push(json!({"status":xy,"path":path,"original":original,"path_utf8":std::str::from_utf8(raw_path).is_ok(),"path_bytes":STANDARD.encode(raw_path)}));
+        changes.push(Change {
+            status: xy.into(),
+            path: path.into_owned(),
+            original,
+            path_utf8: std::str::from_utf8(raw_path).is_ok(),
+            path_bytes: STANDARD.encode(raw_path),
+        });
     }
     Ok(changes)
 }
 
-fn pull_blocked(repo: &Repo, manifest: &Manifest, base: &Value) -> Result<Vec<String>> {
-    let mut paths = Vec::new();
-    if base["behind"].as_u64().unwrap_or(0) > 0 {
-        let bytes = repo.base(["diff", "--name-only", "-z", "HEAD..@{upstream}"])?;
-        for path in bytes
-            .split(|byte| *byte == 0)
-            .filter(|path| !path.is_empty())
-        {
-            let Ok(path) = std::str::from_utf8(path) else {
-                continue;
-            };
-            if manifest.manages_tracked(path) {
-                paths.push(path.to_owned());
-            }
-        }
+fn pull_blocked(repo: &Repo, manifest: &Manifest, base: &Revision) -> Result<Vec<String>> {
+    if base.behind == 0 {
+        return Ok(Vec::new());
     }
-    Ok(paths)
+    repo.upstream_changes(manifest, "@{upstream}")
 }
 
-fn render_status(repo: &Repo, report: &Value, short: bool, all: bool) -> Result<()> {
-    let base = &report["base"];
-    let overlay = &report["overlay"];
-    let files = report["files"]
-        .as_array()
-        .context("status files are missing")?;
-    if !short {
+fn render_header(
+    repo: &Repo,
+    base: &Revision,
+    overlay: &Revision,
+    detached: bool,
+    detach: Option<&Value>,
+    pull: bool,
+    syncing: bool,
+) {
+    let base_branch = base.branch.as_deref().unwrap_or("(detached)");
+    let overlay_branch = overlay.branch.as_deref().unwrap_or("(detached)");
+    crate::say!("base {base_branch}  overlay {overlay_branch}");
+    crate::say!("overlay ahead {} behind {}", overlay.ahead, overlay.behind);
+    if detached {
+        crate::say!("overlay detached; run attach when base operations are done");
+    }
+    if let Some(marker) = detach
+        && !marker.is_null()
+    {
         crate::say!(
-            "base {}  overlay {}",
-            base["branch"].as_str().unwrap_or("(detached)"),
-            overlay["branch"].as_str().unwrap_or("(detached)")
+            "detach complete {}  started {}  restored {} paths",
+            marker["complete"],
+            marker["started_unix_secs"],
+            marker["restored"].as_array().map_or(0, Vec::len)
         );
-        crate::say!(
-            "overlay ahead {} behind {}",
-            overlay["ahead"],
-            overlay["behind"]
-        );
-        if report["detached"] == true {
-            crate::say!("overlay detached; run attach when base operations are done");
-        }
-        if !report["detach"].is_null() {
-            crate::say!(
-                "detach complete {}  started {}  restored {} paths",
-                report["detach"]["complete"],
-                report["detach"]["started_unix_secs"],
-                report["detach"]["restored"].as_array().map_or(0, Vec::len)
-            );
-        }
-        if !report["pull"].is_null() {
-            crate::say!("isolated pull pending; use pull --status, --continue or --abort");
-        }
-        if report["sync_in_progress"] == true {
-            crate::say!(
-                "{}",
-                if crate::sync::is_interrupted(repo) {
-                    "sync was interrupted; run `overgit sync --abort` before retrying"
-                } else {
-                    "sync in progress; resolve, then sync --continue or --abort"
-                }
-            );
+    }
+    if pull {
+        crate::say!("isolated pull pending; use pull --status, --continue or --abort");
+    }
+    if syncing {
+        if crate::sync::is_interrupted(repo) {
+            crate::say!("sync was interrupted; run `overgit sync --abort` before retrying");
+        } else {
+            crate::say!("sync in progress; resolve, then sync --continue or --abort");
         }
     }
-    let mask_count = render_masks(report)?;
-    for file in files {
-        if !all
-            && file["staged"] == false
-            && file["dirty"] == false
-            && file["missing"] == false
-            && file["blocked"] == false
-            && file["upstream"] == "same"
-        {
-            continue;
+}
+fn render_files(manifest: &Manifest, files: &[Owned], changes: &[Change], all: bool) {
+    for (label, entries) in [
+        ("opaque", &manifest.opaque),
+        ("pattern", &manifest.patterns),
+    ] {
+        for path in entries {
+            crate::say!("{label:<8} {path:?}");
         }
-        crate::say!(
-            "{:<8} {} {} {:<7} {:?}",
-            file["kind"].as_str().unwrap_or("?"),
-            if file["staged"] == true { "S" } else { "." },
-            if file["missing"] == true {
+    }
+    for file in files {
+        if all
+            || file.staged
+            || file.dirty
+            || file.missing
+            || file.blocked
+            || file.upstream != "same"
+        {
+            let index = if file.staged { "S" } else { "." };
+            let work = if file.missing {
                 "!"
-            } else if file["dirty"] == true {
+            } else if file.dirty {
                 "M"
             } else {
                 "."
-            },
-            file["upstream"].as_str().unwrap_or("?"),
-            file["path"].as_str().unwrap_or("?")
-        );
-    }
-    for change in report["base_changes"]
-        .as_array()
-        .context("base changes are missing")?
-    {
-        crate::say!(
-            "base {} {:?}",
-            change["status"].as_str().unwrap_or("?"),
-            change["path"].as_str().unwrap_or("?")
-        );
-    }
-    render_pull_blocked(report)?;
-    for path in report["sync_pending"]
-        .as_array()
-        .context("sync paths are missing")?
-    {
-        crate::say!("sync pending {:?}", path.as_str().unwrap_or("?"));
-    }
-    render_diagnostics(report)?;
-    if !short {
-        crate::say!(
-            "{} owned paths; {} base worktrees",
-            files.len() + mask_count,
-            ops::worktree_roots(repo)?.len()
-        );
-    }
-    Ok(())
-}
-
-fn render_masks(report: &Value) -> Result<usize> {
-    let mut count = 0;
-    for (label, key) in [("opaque", "opaque"), ("pattern", "patterns")] {
-        let items = report[key]
-            .as_array()
-            .with_context(|| format!("{key} are missing"))?;
-        count += items.len();
-        for item in items {
-            crate::say!("{label:<8} {:?}", item.as_str().unwrap_or("?"));
+            };
+            crate::say!(
+                "{:<8} {index} {work} {:<7} {:?}",
+                file.kind.name(),
+                file.upstream,
+                file.path
+            );
         }
     }
-    Ok(count)
+    for change in changes {
+        crate::say!("base {} {:?}", change.status, change.path);
+    }
 }
-
-fn render_pull_blocked(report: &Value) -> Result<()> {
+fn render_attention(
+    blocked: &[String],
+    pending: &[String],
+    warnings: &[String],
+    problems: &[Problem],
+) {
     const MAX_LINES: usize = 10;
-    let blocked = report["pull_blocked"]
-        .as_array()
-        .context("pull warnings are missing")?;
     for path in blocked.iter().take(MAX_LINES) {
-        crate::say!(
-            "base upstream touches owned path {:?}; detach before pulling",
-            path.as_str().unwrap_or("?")
-        );
+        crate::say!("base upstream touches owned path {path:?}; detach before pulling");
     }
     if blocked.len() > MAX_LINES {
         crate::say!(
@@ -330,41 +323,29 @@ fn render_pull_blocked(report: &Value) -> Result<()> {
             blocked.len() - MAX_LINES
         );
     }
-    Ok(())
-}
-
-fn render_diagnostics(report: &Value) -> Result<()> {
-    for warning in report["warnings"]
-        .as_array()
-        .context("status warnings are missing")?
-    {
-        crate::say!("warning {}", warning.as_str().unwrap_or("?"));
+    for path in pending {
+        crate::say!("sync pending {path:?}");
     }
-    for finding in report["problems"]
-        .as_array()
-        .context("status diagnostics are missing")?
-        .iter()
-        .filter(|finding| {
-            finding["severity"] == "info"
-                && !matches!(
-                    finding["code"].as_str(),
-                    Some("opaque-directory" | "delete-pattern")
-                )
-        })
-    {
-        crate::say!(
-            "info {} {}{}\n  {}",
-            finding["code"].as_str().unwrap_or("?"),
-            finding["message"].as_str().unwrap_or("?"),
-            finding["path"]
-                .as_str()
-                .map_or_else(String::new, |path| format!(" at {path:?}")),
-            finding["hint"].as_str().unwrap_or("?")
-        );
+    for warning in warnings {
+        crate::say!("warning {warning}");
     }
-    Ok(())
+    for problem in problems {
+        if problem.severity == Severity::Info
+            && !matches!(problem.code, "opaque-directory" | "delete-pattern")
+        {
+            let location = problem
+                .path
+                .as_ref()
+                .map_or_else(String::new, |p| format!(" at {p:?}"));
+            crate::say!(
+                "info {} {}{location}\n  {}",
+                problem.code,
+                problem.message,
+                problem.hint
+            );
+        }
+    }
 }
-
 pub fn status(repo: &Repo, short: bool, all: bool, porcelain: bool) -> Result<i32> {
     let inspection = repo.for_inspection();
     let repo = &inspection;
@@ -387,10 +368,7 @@ pub fn status(repo: &Repo, short: bool, all: bool, porcelain: bool) -> Result<i3
                 problem.severity == crate::doctor::Severity::Warning
                     && problem.code != "base-pull-owned"
             })
-            .map(|problem| match &problem.path {
-                Some(path) => format!("{} {path:?} {}", problem.code, problem.message),
-                None => format!("{} {}", problem.code, problem.message),
-            }),
+            .map(|p| format!("{}{} {}", p.code, p.location(), p.message)),
     );
     let changes = base_changes(repo, &manifest, &mut warnings)?;
     let blocked = pull_blocked(repo, &manifest, &base)?;
@@ -407,21 +385,41 @@ pub fn status(repo: &Repo, short: bool, all: bool, porcelain: bool) -> Result<i3
     };
     let detach = if repo.detached() {
         Some(
-            std::fs::read(repo.local("detached.json"))
-                .map_err(anyhow::Error::from)
-                .and_then(|bytes| Ok(serde_json::from_slice::<Value>(&bytes)?))
+            crate::repo::read_json(&repo.local("detached.json"))
                 .unwrap_or_else(|error| json!({"error":error.to_string()})),
         )
     } else {
         None
     };
-    let report = json!({"version":2,"base":base,"overlay":overlay,"detached":repo.detached(),"detach":detach,"pull":pull,"sync_in_progress":repo.local("sync.json").exists(),"sync_pending":pending,"files":files,"opaque":manifest.opaque,"patterns":manifest.patterns,"base_changes":changes,"pull_blocked":blocked,"warnings":warnings,"problems":problems});
+    let detached = repo.detached();
+    let syncing = repo.local("sync.json").exists();
     if porcelain {
-        let mut out = io::stdout().lock();
-        serde_json::to_writer_pretty(&mut out, &report)?;
-        writeln!(out)?;
+        let report = json!({"version":2, "base":base, "overlay":overlay, "detached":detached,
+            "detach":detach, "pull":pull, "sync_in_progress":syncing, "sync_pending":pending,
+            "files":files, "opaque":manifest.opaque, "patterns":manifest.patterns, "base_changes":changes,
+            "pull_blocked":blocked, "warnings":warnings, "problems":problems});
+        crate::print_json(&report)?;
     } else {
-        render_status(repo, &report, short, all)?;
+        if !short {
+            render_header(
+                repo,
+                &base,
+                &overlay,
+                detached,
+                detach.as_ref(),
+                pull.is_some(),
+                syncing,
+            );
+        }
+        render_files(&manifest, &files, &changes, all);
+        render_attention(&blocked, &pending, &warnings, &problems);
+        if !short {
+            let owned = files.len() + manifest.opaque.len() + manifest.patterns.len();
+            crate::say!(
+                "{owned} owned paths; {} base worktrees",
+                ops::worktree_roots(repo)?.len()
+            );
+        }
     }
     Ok(0)
 }

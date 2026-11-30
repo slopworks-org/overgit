@@ -1,4 +1,5 @@
 use crate::{
+    inspection::OverlayReader,
     model::{Entry, Kind, MANIFEST, Manifest},
     repo::Repo,
 };
@@ -498,6 +499,10 @@ pub fn validate_overlay(repo: &Repo, manifest: &Manifest) -> Result<()> {
 }
 /// Cloning validates the incoming payloads before publishing their manifest.
 pub(crate) fn verify_index(repo: &Repo, manifest: &Manifest, installing: bool) -> Result<()> {
+    verify_files(repo, manifest, installing, false).map(|_| ())
+}
+
+fn verify_files(repo: &Repo, manifest: &Manifest, installing: bool, bulk: bool) -> Result<bool> {
     let (unowned, whiteout, hint) = if installing {
         (
             "overlay tracks undeclared path",
@@ -510,6 +515,13 @@ pub(crate) fn verify_index(repo: &Repo, manifest: &Manifest, installing: bool) -
             "whiteout unexpectedly tracked by overlay at",
             "; run doctor",
         )
+    };
+    let available = |path: &str| -> Result<()> {
+        ensure!(
+            repo.indexed(path, true)?.is_some(),
+            "missing overlay content at {path:?}; recover the index from Git history"
+        );
+        Ok(())
     };
     let index = repo.index(true)?;
     for (path, (mode, _)) in &index {
@@ -532,6 +544,12 @@ pub(crate) fn verify_index(repo: &Repo, manifest: &Manifest, installing: bool) -
             repo.validate_leaf(path)?;
         }
     }
+    let mut batched = Vec::new();
+    let mut batch = if bulk {
+        OverlayReader::new(repo, manifest, &index).ok()
+    } else {
+        None
+    };
     for (path, entry) in &manifest.entries {
         repo.validate_leaf(path)?;
         if entry.kind != Kind::Delete {
@@ -543,15 +561,26 @@ pub(crate) fn verify_index(repo: &Repo, manifest: &Manifest, installing: bool) -
                 if let Some(value) = repo.indexed(path, true)? {
                     value.validate()?;
                 }
+            } else if batch
+                .as_mut()
+                .is_some_and(|reader| reader.next_blob().is_ok())
+            {
+                batched.push(path);
             } else {
-                ensure!(
-                    repo.indexed(path, true)?.is_some(),
-                    "missing overlay content at {path:?}; recover the index from Git history"
-                );
+                batch = None;
+                available(path)?;
             }
         }
     }
-    Ok(())
+    if batch.is_some_and(|reader| reader.finish().is_ok())
+        && repo.index(true).is_ok_and(|current| current == index)
+    {
+        return Ok(true);
+    }
+    for path in batched {
+        available(path)?;
+    }
+    Ok(false)
 }
 
 pub fn reconcile(repo: &Repo, dry_run: bool, force: bool) -> Result<bool> {
@@ -573,6 +602,43 @@ pub fn reconcile_pull(
     repo.assert_idle()?;
     mount(repo, manifest, managed, None)
 }
+/// No filters run while proving the clean prefix. Every file from the first
+/// discrepancy onward gets the ordinary live planning and backup decisions.
+fn clean_prefix(
+    repo: &Repo,
+    manifest: &Manifest,
+    managed: &std::collections::BTreeMap<String, Kind>,
+) -> Result<usize> {
+    let open = || OverlayReader::new(repo, manifest, &repo.index(true)?);
+    let Ok(mut reader) = open() else { return Ok(0) };
+    let mut matched = 0;
+    for (path, kind) in managed {
+        repo.validate_leaf(path)?;
+        let wanted = match kind {
+            Kind::Delete => None,
+            _ => match reader.next_blob() {
+                Ok(value) => Some(value),
+                Err(_) => return Ok(0),
+            },
+        };
+        if !repo.work(path).is_ok_and(|work| work == wanted) {
+            break;
+        }
+        matched += 1;
+    }
+    // A native writer can change refs, split indexes or packs independently
+    // of the main index. Confirm Git's bytes before leaving file planning.
+    if matched > 0
+        && let Ok(observed) = reader.fingerprint()
+        && open()
+            .and_then(OverlayReader::fingerprint)
+            .is_ok_and(|fresh| fresh == observed)
+    {
+        return Ok(matched);
+    }
+    Ok(0)
+}
+
 fn mount(
     repo: &Repo,
     manifest: &Manifest,
@@ -581,13 +647,27 @@ fn mount(
 ) -> Result<bool> {
     let (dry_run, force) = options.unwrap_or_default();
     let repo = &repo.with_layout(managed.keys());
-    validate_overlay(repo, manifest)?;
+    let no_monitor = |overlay| {
+        repo.probe(overlay, &["config", "--get", "core.fsmonitor"])
+            .is_ok_and(|v| v.is_none())
+    };
+    let bulk = options.is_some()
+        && manifest.entries.len() >= 16
+        && !repo.detached()
+        && no_monitor(false)
+        && no_monitor(true);
+    let verified = verify_files(repo, manifest, false, bulk)?;
     let hidden = repo.skipped()?;
     let staged = repo.staged_masked_files(manifest)?;
     let index = repo.index(false)?;
     let mut plans = Vec::new();
     let needs_journal = options.is_some() && (repo.detached() || manifest.has_masks());
-    for (path, kind) in managed {
+    let prefix = if verified && staged.is_empty() && no_monitor(false) && no_monitor(true) {
+        clean_prefix(repo, manifest, managed)?
+    } else {
+        0
+    };
+    for (path, kind) in managed.iter().skip(prefix) {
         repo.validate_leaf(path)?;
         let wanted = repo.mounted_file(path, *kind)?;
         let (work, blocked) = match repo.work(path) {

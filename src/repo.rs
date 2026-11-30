@@ -28,6 +28,7 @@ pub struct Repo {
     pub git_dir: PathBuf,
     pub common: PathBuf,
     gitlink_paths: OnceCell<BTreeSet<String>>,
+    folded_gitlinks: OnceCell<BTreeSet<PathBuf>>,
     base_spellings: OnceCell<BTreeMap<String, BTreeSet<String>>>,
     // File slots that are directories in the other layout of this operation.
     file_directories: BTreeSet<String>,
@@ -43,17 +44,41 @@ impl Repo {
             .find(|p| p.file_name().is_some_and(|n| n == ".overgit"))
             .and_then(Path::parent)
             .unwrap_or(&cwd);
+        let discovery = git::output(
+            git::command(probe).args(["rev-parse", "--is-inside-work-tree", "--show-toplevel"]),
+            None,
+        )?;
         ensure!(
-            git::text(git::run(probe, ["rev-parse", "--is-inside-work-tree"])?)? == "true",
+            !discovery.stdout.starts_with(b"false\n"),
             "not in a Git worktree"
         );
-        let rev_path = |cwd: &Path, args: &[&str]| -> Result<PathBuf> {
-            let args = ["rev-parse"].into_iter().chain(args.iter().copied());
-            Ok(git::text(git::run(cwd, args)?)?.into())
+        git::check(&discovery)?;
+        let top = discovery
+            .stdout
+            .strip_prefix(b"true\n")
+            .context("not in a Git worktree")?;
+        let root = PathBuf::from(git::text(top.to_vec())?).canonicalize()?;
+        let args = [
+            "rev-parse",
+            "--absolute-git-dir",
+            "--path-format=absolute",
+            "--git-common-dir",
+        ];
+        let dirs = git::run(&root, args)?;
+        let paths = dirs.strip_suffix(b"\n").unwrap_or(&dirs);
+        let fields: Vec<_> = paths.split(|&b| b == b'\n').collect();
+        let (git_dir, common) = if let [git_dir, common] = fields[..] {
+            (
+                String::from_utf8(git_dir.to_vec())?.into(),
+                String::from_utf8(common.to_vec())?.into(),
+            )
+        } else {
+            // rev-parse cannot NUL-delimit paths. Preserve embedded newlines.
+            (
+                git::text(git::run(&root, &args[..2])?)?.into(),
+                git::text(git::run(&root, [args[0], args[2], args[3]])?)?.into(),
+            )
         };
-        let root = rev_path(probe, &["--show-toplevel"])?.canonicalize()?;
-        let git_dir = rev_path(&root, &["--absolute-git-dir"])?;
-        let common = rev_path(&root, &["--path-format=absolute", "--git-common-dir"])?;
         ensure!(
             !cwd.starts_with(&git_dir),
             "refusing to run inside Git metadata"
@@ -67,6 +92,7 @@ impl Repo {
             git_dir,
             common,
             gitlink_paths: OnceCell::new(),
+            folded_gitlinks: OnceCell::new(),
             base_spellings: OnceCell::new(),
             file_directories: BTreeSet::new(),
             inspection: None,
@@ -392,9 +418,17 @@ impl Repo {
         }
         // Unpopulated gitlinks still need checking. Decode only gitlink names, not
         // unrelated filenames in the base's raw index, and read this once per command.
-        for tracked in self.gitlinks()? {
+        let links = self.gitlinks()?;
+        if !links.is_empty() {
+            let folded = self.folded_gitlinks.get_or_init(|| {
+                links
+                    .iter()
+                    .map(|p| PathBuf::from(path_identity(p)))
+                    .collect()
+            });
+            let identity = path_identity(path);
             ensure!(
-                !Path::new(&path_identity(path)).starts_with(path_identity(tracked)),
+                !Path::new(&identity).ancestors().any(|p| folded.contains(p)),
                 "submodules cannot be overlaid at {path:?}"
             );
         }
@@ -457,7 +491,7 @@ impl Repo {
     }
     pub fn index_file(&self, path: &str, overlay: bool) -> Result<Option<(String, String)>> {
         let bytes = self.read_index(overlay, Some(path))?;
-        for record in git::records(&bytes) {
+        for record in git::records(self.index_rows(&bytes, overlay, path)) {
             let (header, raw) = git::fields(record, "invalid Git index record")?;
             if raw == path.as_bytes() {
                 let (mode, oid, stage) = index_header(header)?;

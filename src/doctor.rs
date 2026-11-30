@@ -349,7 +349,7 @@ impl Audit<'_> {
         if self.case_mismatch(path)? {
             return Ok(());
         }
-        if let Some(work) = self.repo.work(path)? {
+        if self.repo.work(path)?.is_some() {
             let issue = if manifest.opaque_directory(path).is_some() {
                 findings::OPAQUE_FILE_VISIBLE
             } else {
@@ -357,9 +357,9 @@ impl Audit<'_> {
             };
             self.report(issue.at(path));
             if self.fix {
-                let backup = Some(work) != self.repo.indexed(path, false)?;
+                let base = self.repo.indexed(path, false)?;
                 self.repo
-                    .replace_managed(manifest, path, None, backup, false)?;
+                    .replace_managed(manifest, path, None, base.as_ref(), false)?;
             }
         }
         Ok(())
@@ -426,12 +426,7 @@ impl Audit<'_> {
         if drift {
             self.report(findings::WORKTREE_DRIFT.at(path));
             if self.fix {
-                self.repo.replace(
-                    path,
-                    indexed.as_ref(),
-                    work.is_some() && work.as_ref() != base,
-                    false,
-                )?;
+                self.repo.replace(path, indexed.as_ref(), base, false)?;
             }
         }
         Ok(())

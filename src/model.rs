@@ -69,11 +69,38 @@ impl Entry {
 #[serde(deny_unknown_fields)]
 pub struct Manifest {
     pub version: u32,
+    #[serde(deserialize_with = "unique_entries")]
     pub entries: BTreeMap<String, Entry>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub opaque: BTreeSet<String>,
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub patterns: BTreeSet<String>,
+}
+fn unique_entries<'de, D: Deserializer<'de>>(de: D) -> Result<BTreeMap<String, Entry>, D::Error> {
+    struct Owners;
+    impl<'de> serde::de::Visitor<'de> for Owners {
+        type Value = BTreeMap<String, Entry>;
+
+        fn expecting(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            out.write_str("one ownership entry per path")
+        }
+        fn visit_map<A: serde::de::MapAccess<'de>>(
+            self,
+            mut map: A,
+        ) -> Result<Self::Value, A::Error> {
+            let mut owners = BTreeMap::new();
+            while let Some(path) = map.next_key::<String>()? {
+                if owners.contains_key(&path) {
+                    return Err(serde::de::Error::custom(format!(
+                        "duplicate manifest path {path:?}"
+                    )));
+                }
+                owners.insert(path, map.next_value()?);
+            }
+            Ok(owners)
+        }
+    }
+    de.deserialize_map(Owners)
 }
 impl Default for Manifest {
     fn default() -> Self {
@@ -415,3 +442,7 @@ pub fn validate_pattern(pattern: &str) -> Result<()> {
     }
     Ok(())
 }
+
+#[cfg(test)]
+#[path = "../tests/models/wildcard.rs"]
+mod wildcard_tests;

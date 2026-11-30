@@ -1,5 +1,6 @@
 mod base;
 mod bootstrap;
+mod commit;
 mod doctor;
 mod git;
 mod inspect;
@@ -137,7 +138,7 @@ commands! {
         message: Option<String> [short, long] "Commit message; omit to open the Git editor",
         amend: bool [long] "Replace the last overlay commit",
         no_all: bool [long] "Commit the existing index without staging working files",
-    } Write(repo) => commit(repo, message.as_deref(), amend, no_all);
+    } Write(repo) => commit::run(repo, message.as_deref(), amend, no_all);
     Diff("Show an overlay diff using Git options\n\nArguments are forwarded to git diff against the overlay. Use -- before Git\narguments to forward help, for example overgit diff -- --help. Git exit status\nis preserved.") {
         args: Vec<String> [trailing_var_arg = true, allow_hyphen_values = true],
     } Read(repo) => repo.forward("diff", &args);
@@ -293,15 +294,14 @@ fn print_json(value: &impl serde::Serialize) -> Result<()> {
     Ok(())
 }
 
-fn main() {
+fn run() -> Result<i32> {
     let cli = Cli::parse();
     QUIET.store(cli.quiet, Ordering::Relaxed);
-    match cli
-        .working_directory
-        .canonicalize()
-        .map_err(anyhow::Error::from)
-        .and_then(|cwd| cli.command.run(&cwd))
-    {
+    cli.command.run(&cli.working_directory.canonicalize()?)
+}
+
+fn main() {
+    match commit::hook_invocation().unwrap_or_else(run) {
         Ok(code) => std::process::exit(code),
         Err(error) => {
             eprintln!("overgit: {error:#}");
@@ -332,24 +332,6 @@ impl Access {
         }
         Ok(Some(lock))
     }
-}
-
-fn commit(repo: &Repo, message: Option<&str>, amend: bool, no_all: bool) -> Result<i32> {
-    repo.require_mounted()?;
-    if !no_all {
-        ops::stage_owned(repo)?;
-    }
-    let mut args = vec!["commit"];
-    if let Some(message) = message {
-        args.extend(["-m", message]);
-    }
-    if amend {
-        args.push("--amend");
-    }
-    if QUIET.load(Ordering::Relaxed) {
-        args.push("--quiet");
-    }
-    repo.passthrough(args)
 }
 
 #[cfg(test)]

@@ -93,15 +93,29 @@ fn release_base_url() -> Result<String> {
     if url.is_empty() {
         return Ok(DEFAULT_BASE_URL.to_owned());
     }
-    let prefixes = [
-        "https://",
-        "http://127.0.0.1:",
-        "http://localhost:",
-        "http://[::1]:",
-    ];
-    let msg = "OVERGIT_UPDATE_BASE_URL must use https:// (or loopback http:// for local testing)";
-    ensure!(prefixes.iter().any(|p| url.starts_with(p)), "{msg}");
+    ensure!(
+        release_url_allowed(url),
+        "OVERGIT_UPDATE_BASE_URL must use https:// (or loopback http:// for local testing)"
+    );
     Ok(url.to_owned())
+}
+
+fn release_url_allowed(url: &str) -> bool {
+    if url.starts_with("https://") {
+        return true;
+    }
+    let Some(authority) = url
+        .strip_prefix("http://")
+        .and_then(|s| s.split(['/', '?', '#']).next())
+    else {
+        return false;
+    };
+    let Some((host, port)) = authority.rsplit_once(':') else {
+        return false;
+    };
+    matches!(host, "127.0.0.1" | "localhost" | "[::1]")
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<u16>().is_ok()
 }
 fn run_tool(name: &str, cmd: &mut Command) -> Result<Output> {
     cmd.stdin(Stdio::null()).output().map_err(|e| {
@@ -112,32 +126,69 @@ fn run_tool(name: &str, cmd: &mut Command) -> Result<Output> {
         }
     })
 }
-fn fetch_file(url: &str, dest: &Path, timeout: &str, max_bytes: u64) -> Result<()> {
-    let proto = ["=http,https", "=https"][usize::from(url.starts_with("https://"))];
-    let max_arg = max_bytes.to_string();
-    let mut cmd = Command::new("curl");
-    cmd.args(["-q", "-fsSL", "--proto", proto, "--proto-redir", proto]);
-    cmd.args(["--max-redirs", "5", "--max-time", timeout]);
-    cmd.args(["--max-filesize", &max_arg, "-o"]);
-    let output = run_tool("curl", cmd.arg(dest).args(["--", url]))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        let detail = stderr.trim();
-        ensure!(!detail.is_empty(), "download failed for {url}");
-        bail!("download failed for {url}: {detail}");
+fn fetch_file(url: &str, dest: &Path, timeout: u64, max_bytes: u64) -> Result<()> {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout);
+    let mut current = url.to_owned();
+    for hop in 0..=5 {
+        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+        ensure!(!remaining.is_zero(), "download timed out for {url}");
+        let mut cmd = Command::new("curl");
+        cmd.args(["-q", "-gfsS"]);
+        if current.starts_with("https://") {
+            cmd.args([
+                "-L",
+                "--proto",
+                "=https",
+                "--proto-redir",
+                "=https",
+                "--max-redirs",
+                &(5 - hop).to_string(),
+            ]);
+        } else {
+            // Let curl resolve a relative Location, then check its authority
+            // before starting the next transfer.
+            cmd.args([
+                "--proto",
+                "=http",
+                "--noproxy",
+                "*",
+                "--write-out",
+                "%{redirect_url}",
+            ]);
+        }
+        cmd.args([
+            "--max-time",
+            &remaining.as_secs_f64().to_string(),
+            "--max-filesize",
+            &max_bytes.to_string(),
+            "-o",
+        ]);
+        let output = run_tool("curl", cmd.arg(dest).args(["--", &current]))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            bail!("download failed for {current}: {}", stderr.trim());
+        }
+        if output.stdout.is_empty() {
+            ensure!(
+                fs::metadata(dest)?.len() <= max_bytes,
+                "download exceeds {max_bytes} bytes"
+            );
+            return Ok(());
+        }
+        current = String::from_utf8(output.stdout)?;
+        ensure!(
+            release_url_allowed(&current),
+            "unsupported release redirect URL"
+        );
     }
-    ensure!(
-        fs::metadata(dest)?.len() <= max_bytes,
-        "download exceeds {max_bytes} bytes"
-    );
-    Ok(())
+    bail!("too many release redirects for {url}")
 }
 fn fetch_latest(base_url: &str, channel: Channel) -> Result<(String, String)> {
     let Channel::Main = channel;
     let work = tempdir()?;
     let path = work.path().join("channel.kv");
     let url = format!("{base_url}/channel-main/channel.kv");
-    fetch_file(&url, &path, "15", 4096)?;
+    fetch_file(&url, &path, 15, 4096)?;
     let body = fs::read_to_string(&path)?;
     parse_main_manifest(&body).with_context(|| format!("invalid main channel manifest from {url}"))
 }
@@ -148,13 +199,13 @@ fn install_release(base_url: &str, version: &str, tag: &str) -> Result<()> {
     let work = tempdir()?;
     let sums_path = work.path().join("SHA256SUMS");
     let sums_url = format!("{base_url}/{tag}/SHA256SUMS");
-    fetch_file(&sums_url, &sums_path, "15", 65_536)?;
+    fetch_file(&sums_url, &sums_path, 15, 65_536)?;
     let sums = fs::read_to_string(&sums_path)?;
     let missing = format!("release {tag} does not include a build for {target}");
     let expected = find_checksum(&sums, &archive_name).context(missing)?;
     let archive = work.path().join(&archive_name);
     let url = format!("{base_url}/{tag}/{archive_name}");
-    fetch_file(&url, &archive, "120", ARCHIVE_MAX_BYTES)?;
+    fetch_file(&url, &archive, 120, ARCHIVE_MAX_BYTES)?;
     let mut hasher = Sha256::new();
     io::copy(&mut File::open(&archive)?, &mut hasher)?;
     let ok = format!("{:x}", hasher.finalize()).eq_ignore_ascii_case(expected);

@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
+    path::{Path, PathBuf},
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -39,7 +40,11 @@ struct SharedIndex {
 #[serde(deny_unknown_fields)]
 struct State {
     version: u32,
+    #[serde(default)]
+    checkout: Option<Checkout>,
     completed: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    unapplied: bool,
     manifest: Snapshot,
     index: Snapshot,
     indexed: BTreeMap<String, Snapshot>,
@@ -49,6 +54,24 @@ struct State {
     directories: BTreeMap<String, bool>,
     base_flags: BTreeMap<String, git::IndexFlags>,
     pending: BTreeMap<String, Pending>,
+}
+
+#[derive(Serialize, Deserialize)]
+struct Checkout {
+    head: Option<String>,
+    reference: String,
+}
+
+impl State {
+    fn check_checkout(&self, repo: &Repo) -> Result<()> {
+        if let Some(checkout) = &self.checkout {
+            ensure!(
+                repo.head(true)? == checkout.head && repo.overlay_head_ref()? == checkout.reference,
+                "overlay HEAD changed during sync; return to the original checkout before recovery"
+            );
+        }
+        Ok(())
+    }
 }
 
 enum Action {
@@ -111,6 +134,10 @@ fn save_state(repo: &Repo, state: &State) -> Result<()> {
 }
 
 fn original_state(repo: &Repo, work: WorkingFiles) -> Result<State> {
+    let checkout = Checkout {
+        head: repo.head(true)?,
+        reference: repo.overlay_head_ref()?,
+    };
     let manifest = Snapshot::regular(fs::read(repo.root.join(MANIFEST))?);
     Manifest::parse(&manifest.data)?;
     let index_path = repo.index_path(true)?;
@@ -124,7 +151,9 @@ fn original_state(repo: &Repo, work: WorkingFiles) -> Result<State> {
     let indexed = entries.collect::<Result<_>>()?;
     Ok(State {
         version: 2,
+        checkout: Some(checkout),
         completed: false,
+        unapplied: false,
         manifest,
         index,
         indexed,
@@ -392,11 +421,75 @@ fn finish(repo: &Repo) -> Result<()> {
     Ok(())
 }
 
+// A checkout with different files can rewrite the index and worktree before Git
+// tries to move HEAD. Hold both locks while planning and applying a sync.
+struct IndexEdit {
+    original: PathBuf,
+    scratch: tempfile::NamedTempFile,
+    _guard: crate::mutation::GitIndexLock,
+}
+impl IndexEdit {
+    fn new(index: &Path) -> Result<Self> {
+        let guard = crate::mutation::GitIndexLock::acquire(index)?;
+        let (scratch, original) = guard.copy_index()?;
+        Ok(Self {
+            original,
+            scratch,
+            _guard: guard,
+        })
+    }
+    fn publish(&self) -> Result<()> {
+        let stage = tempfile::NamedTempFile::new_in(
+            self.original.parent().context("index has no parent")?,
+        )?;
+        fs::copy(self.scratch.path(), stage.path())?;
+        stage.persist(&self.original)?;
+        Ok(())
+    }
+}
+
 pub fn run(repo: &Repo, only: &[String], style: &str, dry_run: bool) -> Result<i32> {
     if dry_run && let Some(state) = read_state(repo)? {
         return preview_pending(&state, only);
     }
     repo.assert_no_sync()?;
+    if dry_run {
+        return execute(repo, only, style, None);
+    }
+    let index = repo.index_path(true)?;
+    let edit = match IndexEdit::new(&index) {
+        Ok(edit) => edit,
+        Err(error) if index.with_file_name("index.lock").exists() => {
+            let mut state = original_state(repo, WorkingFiles::new())?;
+            state.unapplied = true;
+            save_state(repo, &state)?;
+            return Err(error
+                .context("sync could not acquire the overlay index; run sync --abort and retry"));
+        }
+        Err(error) => return Err(error),
+    };
+    let refs = repo.hold_overlay_head()?;
+    let result = execute(
+        &repo.with_overlay_index(edit.scratch.path()),
+        only,
+        style,
+        Some(&edit),
+    );
+    drop(refs);
+    drop(edit);
+    match result {
+        Err(error) if repo.local("sync.json").exists() => match abort(repo) {
+            Ok(_) => Err(error.context("sync failed and was rolled back")),
+            Err(rollback) => Err(error.context(format!(
+                "sync failed and rollback was incomplete ({rollback:#}); run `overgit sync --abort` after removing the obstruction"
+            ))),
+        },
+        other => other,
+    }
+}
+
+fn execute(repo: &Repo, only: &[String], style: &str, index: Option<&IndexEdit>) -> Result<i32> {
+    let dry_run = index.is_none();
     let plans = plans(repo, only, style)?;
     let mut changed = false;
     let mut missing = false;
@@ -419,9 +512,9 @@ pub fn run(repo: &Repo, only: &[String], style: &str, dry_run: bool) -> Result<i
             crate::say!("{label}\t{path:?}");
         }
     }
-    if dry_run {
+    let Some(index) = index else {
         return Ok(if changed || missing { 4 } else { 0 });
-    }
+    };
     if !changed {
         if missing {
             return Ok(4);
@@ -429,7 +522,7 @@ pub fn run(repo: &Repo, only: &[String], style: &str, dry_run: bool) -> Result<i
         crate::say!("already up to date");
         return Ok(0);
     }
-    let code = apply_plans(repo, plans)?;
+    let code = apply_plans(repo, plans, index)?;
     Ok(if code == 0 && missing { 4 } else { code })
 }
 
@@ -468,7 +561,7 @@ pub(crate) fn is_interrupted(repo: &Repo) -> bool {
         .is_some_and(|state| state["completed"] == false)
 }
 
-fn apply_plans(repo: &Repo, plan: Plan) -> Result<i32> {
+fn apply_plans(repo: &Repo, plan: Plan, index: &IndexEdit) -> Result<i32> {
     let manifest = repo.manifest()?;
     let repo = &repo.with_layout(plan.work.keys().chain(manifest.entries.keys()));
     let mut state = original_state(repo, plan.work)?;
@@ -478,21 +571,14 @@ fn apply_plans(repo: &Repo, plan: Plan) -> Result<i32> {
         }
     }
     save_state(repo, &state)?;
-    match apply_plans_inner(repo, plan.actions, &mut state) {
-        Ok(code) => Ok(code),
-        Err(error) => match abort(repo) {
-            Ok(_) => Err(error.context("sync failed and was rolled back")),
-            Err(rollback) => Err(error.context(format!(
-                "sync failed and rollback was incomplete ({rollback:#}); run `overgit sync --abort` after removing the obstruction"
-            ))),
-        },
-    }
+    apply_plans_inner(repo, plan.actions, &mut state, index)
 }
 
 fn apply_plans_inner(
     repo: &Repo,
     actions: Vec<(String, Action)>,
     state: &mut State,
+    index: &IndexEdit,
 ) -> Result<i32> {
     let mut manifest = repo.manifest()?;
     let update_manifest = actions.iter().any(|(_, action)| {
@@ -513,8 +599,8 @@ fn apply_plans_inner(
             Action::None | Action::Missing => {}
             Action::Hide => {
                 if before.is_some() {
-                    let backup = *before != repo.indexed(&path, false)?;
-                    repo.replace_managed(&manifest, &path, None, backup, false)?;
+                    let base = repo.indexed(&path, false)?;
+                    repo.replace_managed(&manifest, &path, None, base.as_ref(), false)?;
                 }
                 crate::say!("hid {path:?}");
             }
@@ -523,7 +609,7 @@ fn apply_plans_inner(
                 manifest.entries.remove(&path);
                 repo.unstage_path(&path)?;
                 repo.skip(&path, false)?;
-                repo.replace(&path, None, before.is_some(), false)?;
+                repo.replace(&path, None, None, false)?;
             }
             Action::Update(entry, value) => {
                 repo.rescue_staged(&path, value.as_ref())?;
@@ -533,19 +619,14 @@ fn apply_plans_inner(
                 } else {
                     repo.unstage_path(&path)?;
                 }
-                repo.replace(
-                    &path,
-                    value.as_ref(),
-                    before.as_ref() != value.as_ref(),
-                    false,
-                )?;
+                repo.replace(&path, value.as_ref(), None, false)?;
                 manifest.entries.insert(path.clone(), entry);
                 crate::say!("synced {path:?}");
             }
             Action::Pending(_, markers) => {
                 repo.skip(&path, true)?;
                 if let Some(markers) = markers {
-                    repo.replace(&path, Some(&markers), true, false)?;
+                    repo.replace(&path, Some(&markers), None, false)?;
                 }
                 eprintln!(
                     "decision pending {path:?}; edit and resolve, or use --keep / --take-upstream"
@@ -555,6 +636,7 @@ fn apply_plans_inner(
     }
     if update_manifest {
         repo.save_manifest(&manifest)?;
+        index.publish()?;
     }
     if state.pending.is_empty() {
         finish(repo)?;
@@ -572,6 +654,8 @@ pub fn continue_sync(repo: &Repo) -> Result<i32> {
         crate::say!("sync is already finished");
         return Ok(0);
     };
+    let _refs = repo.hold_overlay_head()?;
+    state.check_checkout(repo)?;
     ensure!(
         state.completed,
         "sync was interrupted before applying every path; use `overgit sync --abort` and retry"
@@ -588,10 +672,23 @@ pub fn continue_sync(repo: &Repo) -> Result<i32> {
 
 pub fn abort(repo: &Repo) -> Result<i32> {
     let state = read_state(repo)?.context("no sync is in progress")?;
+    if state.unapplied {
+        fs::remove_file(repo.local("sync.json"))?;
+        return Ok(0);
+    }
     let manifest: Manifest = serde_json::from_slice(&state.manifest.data)?;
     let repo = &repo.with_layout(state.work.keys().chain(manifest.entries.keys()));
     let index = repo.index_path(true)?;
     let _index_guard = crate::mutation::GitIndexLock::acquire(&index)?;
+    let _refs = repo.hold_overlay_head()?;
+    state.check_checkout(repo)?;
+    let base_guard = crate::mutation::GitIndexLock::acquire(&repo.index_path(false)?)?;
+    for path in base_flags(repo, &state.work)?.keys() {
+        ensure!(
+            state.base_flags.contains_key(path),
+            "base started tracking {path:?} while sync was pending; resolve it before aborting"
+        );
+    }
     restore_shared_index(repo, state.shared_index.as_ref())?;
     let current: BTreeMap<_, _> = repo.overlay_snapshots(true)?.collect::<Result<_>>()?;
     repo.restore_objects(&state.indexed, current.into_iter().map(Ok))?;
@@ -608,6 +705,7 @@ pub fn abort(repo: &Repo) -> Result<i32> {
             .base_flags
             .iter()
             .map(|(path, flags)| (path.as_str(), *flags)),
+        Some(&base_guard),
     )?;
     finish(repo)?;
     crate::say!("sync aborted");
@@ -678,12 +776,8 @@ fn rescue_resolution(
     path: &str,
     pending: &Pending,
     value: Option<&Snapshot>,
-    decision: Option<&str>,
 ) -> Result<()> {
     let current = repo.work(path)?;
-    if decision.is_some() && current.as_ref() != value {
-        repo.backup(path)?;
-    }
     if Some(&pending.ours) != value
         && current.as_ref() != Some(&pending.ours)
         && repo.tree_snapshot(path, true)?.as_ref() != Some(&pending.ours)
@@ -696,6 +790,7 @@ fn rescue_resolution(
 fn resolution_state(repo: &Repo, paths: &[String], decision: Option<&str>) -> Result<State> {
     let existing = read_state(repo)?;
     let state = if let Some(state) = existing {
+        state.check_checkout(repo)?;
         state
     } else {
         ensure!(decision.is_some(), "no sync is in progress");
@@ -731,6 +826,9 @@ fn resolution_state(repo: &Repo, paths: &[String], decision: Option<&str>) -> Re
 
 pub fn resolve(repo: &Repo, paths: &[String], decision: Option<&str>, force: bool) -> Result<i32> {
     ensure!(!paths.is_empty(), "resolve needs at least one path");
+    let index = IndexEdit::new(&repo.index_path(true)?)?;
+    let repo = &repo.with_overlay_index(index.scratch.path());
+    let _refs = repo.hold_overlay_head()?;
     let mut state = resolution_state(repo, paths, decision)?;
     state.completed = true;
     let mut values = BTreeMap::new();
@@ -743,6 +841,11 @@ pub fn resolve(repo: &Repo, paths: &[String], decision: Option<&str>, force: boo
             valid_decision(pending, decision),
             "invalid decision for {path:?}; use the choices reported by sync"
         );
+        ensure!(
+            repo.tree_snapshot(path, false)? == pending.upstream,
+            "base HEAD changed at {path:?} since sync; abort and retry the sync"
+        );
+        repo.assert_base_unstaged(path)?;
         values.insert(
             path.clone(),
             resolved(repo, path, pending, decision, force)?,
@@ -755,9 +858,7 @@ pub fn resolve(repo: &Repo, paths: &[String], decision: Option<&str>, force: boo
             .pending
             .remove(&path)
             .context("resolution disappeared")?;
-        let drop = matches!(decision, Some("drop"))
-            || (matches!(pending.situation, Situation::Deleted | Situation::Collision)
-                && matches!(decision, Some("take-upstream")));
+        let drop = matches!(decision, Some("drop" | "take-upstream"));
         let hidden = drop && manifest.is_masked(&path);
         if hidden {
             value = None;
@@ -778,8 +879,8 @@ pub fn resolve(repo: &Repo, paths: &[String], decision: Option<&str>, force: boo
             }
             repo.skip(&path, true)?;
         }
-        rescue_resolution(repo, &path, &pending, value.as_ref(), decision)?;
-        repo.replace(&path, value.as_ref(), false, false)?;
+        rescue_resolution(repo, &path, &pending, value.as_ref())?;
+        repo.replace(&path, value.as_ref(), None, false)?;
         if hidden {
             repo.prune_masked(&manifest, &path)?;
         }
@@ -788,6 +889,7 @@ pub fn resolve(repo: &Repo, paths: &[String], decision: Option<&str>, force: boo
             state.pending.insert(path, pending);
         }
         repo.save_manifest(&manifest)?;
+        index.publish()?;
         save_state(repo, &state)?;
     }
     crate::ops::excludes(repo)?;

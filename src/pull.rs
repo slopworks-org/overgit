@@ -53,6 +53,11 @@ pull_session! {
     base_index: Option<Vec<u8>> = optional_bytes(&repo.index_path(false)?)?;
 }
 impl Session {
+    fn same_refs(&self, repo: &Repo) -> Result<bool> {
+        Ok(self.head == repo.overlay_head()?
+            && self.branch == repo.branch(true, false)?
+            && self.refs == refs(repo)?)
+    }
     fn ensure_unchanged(&self, repo: &Repo) -> Result<()> {
         let repo = &repo.with_layout(self.work.keys());
         ensure!(self.version == 1, "unsupported pending pull version");
@@ -116,24 +121,24 @@ pub fn run(repo: &Repo, args: &[String]) -> Result<i32> {
         dirty.is_empty(),
         "overlay has uncommitted changes; commit them before pull"
     );
+    check_reference_targets(repo)?;
     let state = Session::capture(repo, &previous)?;
-    fs::create_dir_all(&directory)?;
-    let setup = temporary_checkout(repo, &directory);
-    let checkout = match setup {
-        Ok(checkout) => checkout,
-        Err(error) => {
-            fs::remove_dir_all(&directory)?;
-            return Err(error);
-        }
-    };
-    crate::repo::write_json(&directory.join("session.json"), &state)?;
     let arguments = normalize_arguments(repo, args)?;
+    let local = repo.local("");
+    fs::create_dir_all(&local)?;
+    let setup = tempfile::Builder::new()
+        .prefix("pull-setup-")
+        .tempdir_in(local)?;
+    temporary_checkout(repo, setup.path())?;
+    crate::repo::write_json(&setup.path().join("session.json"), &state)?;
+    fs::rename(setup.path(), &directory)?;
+    let checkout = open_checkout(repo)?;
     let code = user_git(&checkout, "pull", &arguments)?;
     if code != 0 {
         if operation(&checkout)?.is_some() {
             return Ok(report_pending(repo, &checkout));
         }
-        fs::remove_dir_all(&directory)?;
+        retire_session(repo)?;
         return Ok(code);
     }
     complete(repo, &checkout, &state)
@@ -143,6 +148,13 @@ fn session_dir(repo: &Repo) -> Result<std::path::PathBuf> {
     let directory = repo.local("pull");
     crate::repo::ensure_not_symlink(&directory)?;
     Ok(directory)
+}
+fn retire_session(repo: &Repo) -> Result<()> {
+    let retired = tempfile::Builder::new()
+        .prefix("pull-finished-")
+        .tempdir_in(repo.local(""))?;
+    fs::rename(session_dir(repo)?, retired.path())?;
+    Ok(retired.close()?)
 }
 fn read_session(repo: &Repo) -> Result<Session> {
     let path = session_dir(repo)?.join("session.json");
@@ -207,7 +219,7 @@ fn continue_pull(repo: &Repo) -> Result<i32> {
     let state = read_session(repo)?;
     let checkout = open_checkout(repo)?;
     if recover_install(repo)? {
-        fs::remove_dir_all(session_dir(repo)?)?;
+        retire_session(repo)?;
         return Ok(0);
     }
     state.ensure_unchanged(repo)?;
@@ -256,12 +268,12 @@ fn complete(repo: &Repo, checkout: &Repo, state: &Session) -> Result<i32> {
     let manifest = value.manifest("pulled manifest")?;
     ops::validate_overlay(checkout, &manifest)?;
     let previous = repo.manifest()?;
-    install(repo, checkout, &previous, &value.data, &manifest)?;
-    fs::remove_dir_all(session_dir(repo)?)?;
+    install(repo, checkout, state, &previous, &value.data, &manifest)?;
+    retire_session(repo)?;
     Ok(0)
 }
 fn abort_pull(repo: &Repo) -> Result<i32> {
-    read_session(repo)?;
+    ensure!(session_dir(repo)?.is_dir(), "no pull is pending");
     if recover_install(repo)? {
         crate::say!(
             "pull was already installed before interruption; preserving the installed result"
@@ -338,7 +350,14 @@ fn temporary_checkout(repo: &Repo, directory: &Path) -> Result<Repo> {
     git::run(&root, ["init", "--quiet"])?;
     git::checked(
         git::command(&root)
-            .args(["clone", "--shared", "--no-checkout", "--"])
+            .args([
+                "clone",
+                "--shared",
+                "--no-checkout",
+                "--origin",
+                "origin",
+                "--",
+            ])
             .arg(repo.overlay_dir())
             .arg(root.join(".overgit")),
         None,
@@ -458,15 +477,33 @@ fn refs(repo: &Repo) -> Result<BTreeMap<String, Reference>> {
         .map(|line| {
             let fields: Vec<_> = line.split('\t').collect();
             ensure!(fields.len() == 3, "invalid Git ref record");
+            let symbolic = if fields[2].is_empty() {
+                String::new()
+            } else {
+                git::text(repo.overlay(["symbolic-ref", "--no-recurse", fields[0]])?)?
+            };
             Ok((
                 fields[0].to_owned(),
                 Reference {
                     oid: fields[1].to_owned(),
-                    symbolic: fields[2].to_owned(),
+                    symbolic,
                 },
             ))
         })
         .collect()
+}
+fn check_reference_targets(repo: &Repo) -> Result<()> {
+    // for-each-ref omits dangling symbolic refs on files and reftable. Git's
+    // connectivity check includes these names even when they have no object ID.
+    repo.overlay([
+        "fsck",
+        "--connectivity-only",
+        "--no-reflogs",
+        "--no-progress",
+        "--no-dangling",
+    ])
+    .context("pull requires resolvable symbolic references and connected objects")?;
+    Ok(())
 }
 fn overlay_git_dir(repo: &Repo) -> Result<std::path::PathBuf> {
     Ok(git::text(repo.overlay(["rev-parse", "--absolute-git-dir"])?)?.into())
@@ -510,10 +547,10 @@ struct Publication {
     commands: String,
 }
 impl Publication {
-    fn import(repo: &Repo, checkout: &Repo) -> Result<Self> {
-        let old_refs = refs(repo)?;
+    fn import(repo: &Repo, checkout: &Repo, state: &Session) -> Result<Self> {
+        let old_refs = &state.refs;
+        check_reference_targets(checkout)?;
         let new_refs = refs(checkout)?;
-        let old_head = repo.overlay_head()?;
         let new_head = checkout.overlay_head()?;
         // Side refs may reference commits and tags unreachable from the new HEAD.
         let source = checkout.overlay_dir();
@@ -534,67 +571,89 @@ impl Publication {
             )
         };
         fetch(&new_head)?;
-        let mut commands = String::from("start\n");
+        let mut commands = format!("update HEAD {new_head} {}\n", state.head);
         for (name, reference) in &new_refs {
-            if !reference.symbolic.is_empty() {
-                continue;
+            if Some(name) == state.branch.as_ref() {
+                continue; // Updating HEAD also updates the checked-out branch.
             }
             let old = old_refs.get(name);
+            if !reference.symbolic.is_empty() {
+                let target = &reference.symbolic;
+                match old {
+                    None => writeln!(commands, "symref-create {name} {target}")?,
+                    Some(r) if r.symbolic.is_empty() => {
+                        writeln!(commands, "symref-update {name} {target} oid {}", r.oid)?;
+                    }
+                    Some(r) if &r.symbolic != target => {
+                        writeln!(commands, "symref-update {name} {target} ref {}", r.symbolic)?;
+                    }
+                    Some(_) => {}
+                }
+                continue;
+            }
             if old.is_none_or(|old| old.oid != reference.oid) {
                 fetch(&reference.oid)?;
             }
-            let old = old.filter(|old| old.symbolic.is_empty());
-            if old.is_none_or(|old| old.oid != reference.oid) {
+            if old != Some(reference) {
                 let previous =
                     old.map_or_else(|| "0".repeat(reference.oid.len()), |old| old.oid.clone());
-                writeln!(commands, "update {name} {} {previous}", reference.oid)?;
+                writeln!(
+                    commands,
+                    "option no-deref\nupdate {name} {} {previous}",
+                    reference.oid
+                )?;
             }
         }
-        for (name, reference) in &old_refs {
-            if reference.symbolic.is_empty() && !new_refs.contains_key(name) {
-                writeln!(commands, "delete {name} {}", reference.oid)?;
+        for (name, reference) in old_refs {
+            if !new_refs.contains_key(name) {
+                if reference.symbolic.is_empty() {
+                    writeln!(commands, "option no-deref\ndelete {name} {}", reference.oid)?;
+                } else {
+                    writeln!(commands, "symref-delete {name} {}", reference.symbolic)?;
+                }
             }
         }
         Ok(Self {
-            original: old_head,
+            original: state.head.clone(),
             head: new_head,
             commands,
         })
-    }
-    fn commit(&mut self, repo: &Repo) -> Result<()> {
-        if repo.branch(true, false)?.is_none() && self.head != self.original {
-            writeln!(self.commands, "update HEAD {} {}", self.head, self.original)?;
-        }
-        self.commands.push_str("prepare\ncommit\n");
-        git::checked(
-            repo.overlay_cmd().args(["update-ref", "--stdin"]),
-            Some(self.commands.as_bytes()),
-        )?;
-        Ok(())
     }
 }
 
 fn install(
     repo: &Repo,
     checkout: &Repo,
+    state: &Session,
     previous: &Manifest,
     bytes: &[u8],
     manifest: &Manifest,
 ) -> Result<()> {
     preflight(repo, previous, manifest)?;
-    let mut publication = Publication::import(repo, checkout)?;
+    let publication = Publication::import(repo, checkout, state)?;
     // Native Git may commit or stage paths during fetch. Journal the same
     // post-fetch mask membership that will be installed or released.
     let (old_files, incoming) = preflight(repo, previous, manifest)?;
     let paths: BTreeSet<_> = old_files.keys().chain(incoming.keys()).cloned().collect();
     let repo = &repo.with_layout(&paths);
     let mut recovery = BeforeInstall::capture(repo, paths, publication.original.clone())?;
+    ensure!(
+        recovery.overlay_index == state.index
+            && recovery.manifest == state.manifest
+            && state.same_refs(repo)?,
+        "original overlay changed during import; preserve its edits and abort this pull"
+    );
     let recovery_path = session_dir(repo)?.join("install.json");
     crate::repo::write_json(&recovery_path, &recovery)?;
-    let mut publish = || -> Result<()> {
-        // The original checkout was clean. Its old content remains recoverable in old HEAD,
-        // and every unexpected base-side file is backed up by reconciliation before replacement.
-        repo.overlay(["read-tree", &publication.head])?;
+    let index = repo.index_path(true)?;
+    let mut prepare = || -> Result<_> {
+        let target =
+            tempfile::NamedTempFile::new_in(index.parent().context("index has no parent")?)?;
+        repo.overlay([
+            "read-tree",
+            &format!("--index-output={}", target.path().display()),
+            &publication.head,
+        ])?;
         // read-tree changes only the overlay index. A concurrent base commit can
         // still change which working leaves we must journal before touching them.
         let current = Repo::discover(&repo.root)?;
@@ -604,14 +663,35 @@ fn install(
             .chain(incoming_now.keys())
             .cloned()
             .collect();
-        let repo = &current.with_layout(&paths);
         if previous_now != old_files
             || incoming_now != incoming
-            || repo.base(["ls-files", "--stage", "-z"])? != recovery.base_entries
+            || current.base(["ls-files", "--stage", "-z"])? != recovery.base_entries
         {
-            recovery.snapshot_base(repo, paths)?;
+            recovery.snapshot_base(&current.with_layout(&paths), paths.clone())?;
             crate::repo::write_json(&recovery_path, &recovery)?;
         }
+        let guard = crate::mutation::GitIndexLock::acquire(&index)?;
+        let refs = git::RefTransaction::prepare(repo.overlay_cmd(), &publication.commands)
+            .context("cannot prepare overlay references (symbolic changes require Git symref transaction support)")?;
+        ensure!(
+            fs::read(&index)? == state.index
+                && state.same_refs(repo)?
+                && fs::read(repo.root.join(MANIFEST))? == state.manifest,
+            "original overlay changed before index installation; preserve its edits and abort this pull"
+        );
+        Ok((target, guard, refs, current, previous_now, incoming_now))
+    };
+    let (target, _guard, refs, current, previous_now, incoming_now) = match prepare() {
+        Ok(pair) => pair,
+        Err(error) => {
+            fs::remove_file(&recovery_path)?;
+            return Err(error);
+        }
+    };
+    let publish = || -> Result<()> {
+        target.persist(&index)?;
+        let paths = previous_now.keys().chain(incoming_now.keys());
+        let repo = &current.with_layout(paths);
         let mut released = Vec::new();
         for path in previous_now
             .keys()
@@ -621,14 +701,19 @@ fn install(
         }
         released.sort_by_key(|(_, base)| base.is_some());
         for (path, base) in released {
-            repo.replace_managed(previous, path, base.as_ref(), true, false)?;
+            repo.replace_managed(previous, path, base.as_ref(), None, false)?;
             repo.skip(path, false)?;
         }
         atomic_write(&repo.root.join(MANIFEST), bytes)?;
         ops::reconcile_pull(repo, manifest, &incoming_now)?;
-        publication.commit(repo)
+        refs.commit()
     };
     if let Err(error) = publish() {
+        let _refs = repo.hold_overlay_head()?;
+        ensure!(
+            repo.overlay_head()? == state.head && repo.branch(true, false)? == state.branch,
+            "{error:#}; overlay HEAD changed, preserve the installation journal for recovery"
+        );
         return match recovery.restore(repo) {
             Ok(()) => {
                 fs::remove_file(&recovery_path)?;
@@ -637,7 +722,6 @@ fn install(
             Err(rollback) => Err(error.context(format!("pull could not be installed; rollback also failed ({rollback:#}); previous content remains in overlay commit {} and rescued files are under .overgit/local/backups", publication.original))),
         };
     }
-    fs::remove_file(&recovery_path)?;
     Ok(())
 }
 
@@ -650,16 +734,21 @@ fn recover_install(repo: &Repo) -> Result<bool> {
     let recovery: BeforeInstall = crate::repo::read_json(&path)?;
     let state = read_session(repo)?;
     let checkout = open_checkout(repo)?;
+    let _guard = crate::mutation::GitIndexLock::acquire(&repo.index_path(true)?)?;
+    let _refs = repo.hold_overlay_head()?;
     let current_head = repo.overlay_head()?;
     let target_head = checkout.overlay_head()?;
     let current_refs = refs(repo)?;
+    ensure!(
+        repo.branch(true, false)? == state.branch,
+        "original overlay branch changed after interrupted pull installation"
+    );
     if current_head == target_head
         && current_refs == refs(&checkout)?
         && (current_head != state.head || current_refs != state.refs)
     {
         // Ref installation is the final transaction. Its completed target proves that
         // files were installed before interruption; preserve any later user edits.
-        fs::remove_file(path)?;
         return Ok(true);
     }
     ensure!(
@@ -712,17 +801,13 @@ impl BeforeInstall {
     }
     fn restore(self, repo: &Repo) -> Result<()> {
         let repo = &repo.with_layout(self.work.keys());
-        let base_lock = repo.index_path(false)?.with_file_name("index.lock");
-        crate::repo::ensure_not_symlink(&base_lock)?;
-        ensure!(!base_lock.exists(), "base Git index is locked");
+        let base_guard = crate::mutation::GitIndexLock::acquire(&repo.index_path(false)?)?;
         ensure!(
             repo.base(["ls-files", "--stage", "-z"])? == self.base_entries,
             "base index entries changed after pull installation began; preserve the pull recovery session before retrying"
         );
         let manifest = Manifest::parse(&self.manifest)?;
-        let protection = ops::exclude_bytes(repo, Some(&manifest), !repo.detached())?;
         let index = repo.index_path(true)?;
-        let _guard = crate::mutation::GitIndexLock::acquire(&index)?;
         restore_shared_indexes(&index, &self.overlay_shared_indexes)?;
         restore_shared_indexes(&repo.index_path(false)?, &self.base_shared_indexes)?;
         let original_flags = saved_base_flags(repo, self.base_index.as_deref(), &self.work)?;
@@ -741,15 +826,18 @@ impl BeforeInstall {
         )?;
         // Restore only owned paths on the current index, preserving unrelated flags
         // even if a Git index lock or another interruption makes recovery retry.
-        for (path, flag) in original_flags {
-            // If an external writer removed an owned entry, Git must reject
-            // this rollback so that the recovery journal remains available.
-            for option in git::IndexFlags::from(flag).options() {
-                repo.base(["update-index", option, "--", &path])?;
-            }
-        }
+        repo.set_base_flags(
+            original_flags
+                .iter()
+                .map(|(path, flag)| (path.as_str(), (*flag).into())),
+            Some(&base_guard),
+        )?;
         // Other worktrees and manual ignore rules can change while recovery waits.
-        repo.protect(&protection)?;
+        repo.protect(&ops::exclude_bytes(
+            repo,
+            Some(&manifest),
+            !repo.detached(),
+        )?)?;
         Ok(())
     }
 }

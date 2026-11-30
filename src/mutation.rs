@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs,
+    os::unix::fs::MetadataExt as _,
     path::{Path, PathBuf},
 };
 
@@ -15,6 +16,8 @@ use std::{
 struct Before {
     version: u32,
     head: Option<String>,
+    #[serde(default)]
+    head_ref: Option<String>,
     index: Option<Snapshot>,
     shared_indexes: BTreeMap<String, Snapshot>,
     indexed: BTreeMap<String, Snapshot>,
@@ -41,9 +44,8 @@ fn raw(path: &Path) -> Result<Option<Snapshot>> {
     ensure_not_symlink(path)?;
     Ok(crate::repo::optional_bytes(path)?.map(Snapshot::regular))
 }
-fn capture(repo: &Repo, paths: &[String]) -> Result<Before> {
+fn capture(repo: &Repo, paths: &[String], index: &Path) -> Result<Before> {
     let repo = &repo.with_layout(paths);
-    let index = repo.index_path(true)?;
     ensure!(
         !index.with_extension("lock").exists(),
         "overlay Git index is locked"
@@ -51,8 +53,8 @@ fn capture(repo: &Repo, paths: &[String]) -> Result<Before> {
     // A native Git process can stage unrelated work while we read blobs. Keep the
     // raw index and its payloads from one generation, including during rollback.
     for _ in 0..2 {
-        let before = capture_generation(repo, paths, &index)?;
-        if raw(&index)? == before.index {
+        let before = capture_generation(repo, paths, index)?;
+        if raw(index)? == before.index {
             return Ok(before);
         }
     }
@@ -75,6 +77,7 @@ fn capture_generation(repo: &Repo, paths: &[String], index: &Path) -> Result<Bef
     Ok(Before {
         version: 1,
         head: repo.head(true)?,
+        head_ref: Some(repo.overlay_head_ref()?),
         index: raw_index,
         shared_indexes,
         indexed,
@@ -88,9 +91,15 @@ fn capture_generation(repo: &Repo, paths: &[String], index: &Path) -> Result<Bef
 }
 pub fn run<T>(repo: &Repo, paths: &[String], change: impl FnOnce() -> Result<T>) -> Result<T> {
     assert_clear(repo)?;
-    let before = capture(repo, paths)?;
-    crate::repo::write_json(&repo.local("mutation.json"), &before)?;
-    match change() {
+    let index = repo.index_path(true)?;
+    GitIndexLock::clear_stale(&index)?;
+    let result = {
+        let _refs = repo.hold_overlay_head()?;
+        let before = capture(repo, paths, &index)?;
+        crate::repo::write_json(&repo.local("mutation.json"), &before)?;
+        change()
+    };
+    match result {
         Ok(value) => { fs::remove_file(repo.local("mutation.json"))?; Ok(value) }
         Err(error) => match recover(repo) {
             Ok(()) => Err(error.context("local mutation failed and was rolled back")),
@@ -100,7 +109,7 @@ pub fn run<T>(repo: &Repo, paths: &[String], change: impl FnOnce() -> Result<T>)
 }
 pub fn preflight(repo: &Repo, paths: &[String]) -> Result<()> {
     assert_clear(repo)?;
-    capture(repo, paths)?;
+    capture(repo, paths, &repo.index_path(true)?)?;
     Ok(())
 }
 fn restore_raw(repo: &Repo, path: &Path, label: &str, wanted: Option<&Snapshot>) -> Result<()> {
@@ -120,6 +129,9 @@ fn restore_raw(repo: &Repo, path: &Path, label: &str, wanted: Option<&Snapshot>)
 }
 pub fn recover(repo: &Repo) -> Result<()> {
     let state: Before = crate::repo::read_json(&repo.local("mutation.json"))?;
+    let index = repo.index_path(true)?;
+    let _index_guard = GitIndexLock::acquire(&index)?;
+    let _refs = repo.hold_overlay_head()?;
     let original_files = state
         .manifest
         .as_ref()
@@ -131,12 +143,39 @@ pub fn recover(repo: &Repo) -> Result<()> {
     let repo = &repo.with_layout(state.work.keys().chain(original_files.keys()));
     ensure!(state.version == 1, "unsupported mutation recovery version");
     ensure!(
-        repo.head(true)? == state.head,
+        repo.head(true)? == state.head
+            && (state.head_ref.is_none() || Some(repo.overlay_head_ref()?) == state.head_ref),
         "overlay HEAD changed after the interrupted operation; preserve mutation.json and restore it manually"
     );
     repo.validate_work(&state.work)?;
-    let index = repo.index_path(true)?;
-    let _index_guard = GitIndexLock::acquire(&index)?;
+    ensure!(
+        state.flags.keys().eq(state.work.keys()),
+        "base flags do not match the journaled paths"
+    );
+    // Files previously absent from the base index must remain untracked from
+    // the membership check through restoration of their working bytes.
+    let base_guard = state
+        .flags
+        .values()
+        .any(Option::is_none)
+        .then(|| GitIndexLock::acquire(&repo.index_path(false)?))
+        .transpose()?;
+    let flag_bytes = repo.flag_bytes(None)?;
+    let current_paths: std::collections::BTreeSet<_> = crate::git::flag_records(&flag_bytes)
+        .map(|(path, _)| path)
+        .collect();
+    let mut flag_updates = Vec::new();
+    for (path, flag) in &state.flags {
+        if !current_paths.contains(path.as_str()) {
+            continue;
+        }
+        let Some(flag) = flag else {
+            bail!(
+                "base started tracking {path:?} while recovery was pending; resolve it explicitly"
+            );
+        };
+        flag_updates.push((path.as_str(), (*flag).into()));
+    }
     restore_shared_indexes(
         &index,
         state
@@ -169,23 +208,7 @@ pub fn recover(repo: &Repo) -> Result<()> {
     let protection = recovery_protection(repo, &state)?;
     let exclude = crate::ops::exclude_bytes(repo, Some(&protection), !repo.detached())?;
     repo.protect(&exclude)?;
-    let flag_bytes = repo.flag_bytes(None)?;
-    let current_paths: std::collections::BTreeSet<_> = crate::git::flag_records(&flag_bytes)
-        .map(|(path, _)| path)
-        .collect();
-    let mut flag_updates = Vec::new();
-    for (path, flag) in &state.flags {
-        if !current_paths.contains(path.as_str()) {
-            continue;
-        }
-        let Some(flag) = flag else {
-            bail!(
-                "base started tracking {path:?} while recovery was pending; resolve it explicitly"
-            );
-        };
-        flag_updates.push((path.as_str(), (*flag).into()));
-    }
-    repo.set_base_flags(flag_updates)?;
+    repo.set_base_flags(flag_updates, base_guard.as_ref())?;
     fs::remove_file(repo.local("mutation.json"))?;
     Ok(())
 }
@@ -223,7 +246,7 @@ pub(crate) fn recover_work(
         );
     }
     let mut leaves: Vec<_> = work.iter().collect();
-    leaves.sort_by_key(|(_, value)| value.is_some());
+    leaves.sort_by_key(|(path, value)| (value.is_some(), !Path::new(path).ends_with(".gitignore")));
     for (path, value) in leaves {
         let current = match repo.work(path) {
             // Older recovery restores could journal an absent path whose invalid
@@ -241,7 +264,7 @@ pub(crate) fn recover_work(
             other => other?,
         };
         if current != *value {
-            repo.replace(path, value.as_ref(), current.is_some(), false)?;
+            repo.replace(path, value.as_ref(), None, false)?;
         }
     }
     // Recreate empty directories that a mask pruned. Remove newly created parents
@@ -285,27 +308,64 @@ pub(crate) fn restore_checkout(
 }
 
 pub(crate) struct GitIndexLock {
-    path: PathBuf,
+    index: PathBuf,
     _file: fs::File,
 }
 impl GitIndexLock {
+    pub(crate) fn copy_index(&self) -> Result<(tempfile::NamedTempFile, PathBuf)> {
+        let scratch =
+            tempfile::NamedTempFile::new_in(self.index.parent().context("index has no parent")?)?;
+        fs::copy(&self.index, scratch.path())?;
+        Ok((scratch, self.index.clone()))
+    }
+    fn clear_stale(index: &Path) -> Result<()> {
+        let witness = index.with_file_name("overgit-index-guard");
+        let lock = index.with_file_name("index.lock");
+        if let (Ok(ours), Ok(held)) = (fs::symlink_metadata(witness), fs::symlink_metadata(lock))
+            && (ours.dev(), ours.ino()) == (held.dev(), held.ino())
+        {
+            drop(Self::acquire(index)?);
+        }
+        Ok(())
+    }
     pub(crate) fn acquire(index: &Path) -> Result<Self> {
         let path = index.with_file_name("index.lock");
         ensure_not_symlink(&path)?;
+        // A killed process leaves Git's lock name behind. A private hard link
+        // identifies our inode, and its advisory lock distinguishes a live owner.
+        let witness = index.with_file_name("overgit-index-guard");
+        ensure_not_symlink(&witness)?;
         let file = fs::File::options()
+            .read(true)
             .write(true)
-            .create_new(true)
-            .open(&path)
-            .context("cannot lock overlay index for recovery")?;
-        Ok(Self { path, _file: file })
+            .create(true)
+            .truncate(false)
+            .open(&witness)?;
+        file.try_lock()
+            .context("another overgit index guard is active")?;
+        if let Err(error) = fs::hard_link(&witness, &path) {
+            let ours = file.metadata()?;
+            if error.kind() != std::io::ErrorKind::AlreadyExists
+                || !fs::symlink_metadata(&path)
+                    .is_ok_and(|m| (m.dev(), m.ino()) == (ours.dev(), ours.ino()))
+            {
+                return Err(error)
+                    .with_context(|| format!("cannot acquire Git index lock {}", path.display()));
+            }
+        }
+        Ok(Self {
+            index: index.to_owned(),
+            _file: file,
+        })
     }
 }
 impl Drop for GitIndexLock {
     fn drop(&mut self) {
-        if let Err(error) = fs::remove_file(&self.path) {
+        let path = self.index.with_file_name("index.lock");
+        if let Err(error) = fs::remove_file(&path) {
             eprintln!(
                 "cannot remove recovery index lock {} ({error})",
-                self.path.display()
+                path.display()
             );
         }
     }

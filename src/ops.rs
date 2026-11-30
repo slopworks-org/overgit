@@ -1,11 +1,11 @@
 use crate::{
     inspection::OverlayReader,
-    model::{Entry, Kind, MANIFEST, Manifest},
+    model::{Entry, Kind, MANIFEST, Manifest, Snapshot},
     repo::Repo,
 };
 use anyhow::{Context as _, Result, ensure};
 use std::{
-    collections::BTreeSet,
+    collections::{BTreeMap, BTreeSet},
     fs,
     os::unix::{ffi::OsStringExt as _, fs::MetadataExt as _},
     path::{Path, PathBuf},
@@ -88,7 +88,113 @@ fn assert_reserved_alias_safe(root: &Path, path: &str, alias: &str) -> Result<()
     Ok(())
 }
 
+// An anchored positive entry in info/exclude wins unless a directory ignore
+// file re-includes the path. Evaluate such rules in the proposed layout with
+// Git itself, before exposing a working file or altering shared exclusions.
+fn check_directory_excludes(
+    root: &Path,
+    protected: &BTreeSet<String>,
+    ignore_changes: &BTreeMap<&str, Option<&Snapshot>>,
+    excludes: &[u8],
+) -> Result<()> {
+    let mut names = BTreeSet::from([".gitignore".to_owned()]);
+    for path in protected {
+        names.extend(crate::model::parents(path).map(|p| format!("{p}/.gitignore")));
+    }
+    let mut rules = BTreeMap::new();
+    for name in names {
+        let data = match ignore_changes.get(name.as_str()) {
+            Some(Some(value)) if value.mode != "120000" => value.data.clone(),
+            None if crate::repo::leaf_metadata(root, &name)?.is_some_and(|m| m.is_file()) => {
+                fs::read(root.join(&name))?
+            }
+            _ => continue,
+        };
+        rules.insert(name, data);
+    }
+    if !rules.values().any(|data| {
+        data.strip_prefix(b"\xef\xbb\xbf")
+            .unwrap_or(data)
+            .split(|c| *c == b'\n')
+            .any(|line| line.starts_with(b"!"))
+    }) {
+        return Ok(());
+    }
+    let shadow = tempfile::tempdir()?;
+    let tree = shadow.path();
+    crate::git::run(tree, ["init", "-q", "--template="])?;
+    fs::create_dir_all(tree.join(".git/info"))?;
+    fs::write(tree.join(".git/info/exclude"), excludes)?;
+    fs::create_dir(tree.join(".overgit"))?;
+    for (name, data) in rules {
+        let path = tree.join(name);
+        fs::create_dir_all(path.parent().context("ignore file has no parent")?)?;
+        fs::write(path, data)?;
+    }
+    let ignore_case = crate::git::text(crate::git::run(
+        root,
+        [
+            "config",
+            "--type=bool",
+            "--default=false",
+            "--get",
+            "core.ignoreCase",
+        ],
+    )?)?;
+    let mut input = Vec::new();
+    for path in protected {
+        input.extend_from_slice(b"./");
+        input.extend_from_slice(path.as_bytes());
+        input.push(0);
+    }
+    let mut check = crate::git::command(tree);
+    check
+        .env_remove("GIT_LITERAL_PATHSPECS")
+        .args(["-c", &format!("core.ignoreCase={ignore_case}")]);
+    let global = crate::git::output(
+        crate::git::command(root).args([
+            "config",
+            "--null",
+            "--path",
+            "--get",
+            "core.excludesFile",
+        ]),
+        None,
+    )?;
+    if global.status.code() != Some(1) {
+        crate::git::check(&global)?;
+        let value = global
+            .stdout
+            .strip_suffix(&[0])
+            .context("invalid excludes file setting")?;
+        let mut setting = std::ffi::OsString::from("core.excludesFile=");
+        if !value.is_empty() {
+            setting.push(root.join(std::ffi::OsString::from_vec(value.to_owned())));
+        }
+        check.arg("-c").arg(setting);
+    }
+    let out = crate::git::output(
+        check.args(["check-ignore", "--no-index", "-z", "--stdin"]),
+        Some(&input),
+    )?;
+    if out.status.code() != Some(1) {
+        crate::git::check(&out)?;
+    }
+    let ignored: BTreeSet<_> = crate::git::records(&out.stdout).collect();
+    for path in crate::git::records(&input) {
+        ensure!(
+            ignored.contains(path),
+            ".gitignore re-includes protected path {:?}; edit the ignore rule first",
+            String::from_utf8_lossy(path)
+        );
+    }
+    Ok(())
+}
+
 pub fn exclude_bytes(repo: &Repo, desired: Option<&Manifest>, mounted: bool) -> Result<Vec<u8>> {
+    projected_excludes(repo, desired, mounted, &BTreeMap::new())
+}
+fn unmanaged_excludes(repo: &Repo) -> Result<Vec<u8>> {
     let path = repo.common.join("info/exclude");
     crate::repo::ensure_not_symlink(&path)?;
     let old = crate::repo::optional_bytes(&path)?.unwrap_or_default();
@@ -98,8 +204,16 @@ pub fn exclude_bytes(repo: &Repo, desired: Option<&Manifest>, mounted: bool) -> 
         let marker = line.strip_suffix(b"\n").unwrap_or(line);
         let marker = marker.strip_suffix(b"\r").unwrap_or(marker);
         if marker == BEGIN.as_bytes() {
+            ensure!(
+                !managed,
+                "nested overgit exclude block; repair info/exclude manually"
+            );
             managed = true;
         } else if marker == END.as_bytes() {
+            ensure!(
+                managed,
+                "orphan overgit exclude end; repair info/exclude manually"
+            );
             managed = false;
         } else if !managed {
             unmanaged.extend_from_slice(line);
@@ -109,10 +223,22 @@ pub fn exclude_bytes(repo: &Repo, desired: Option<&Manifest>, mounted: bool) -> 
         !managed,
         "unterminated overgit exclude block; repair info/exclude manually"
     );
+    Ok(unmanaged)
+}
+fn projected_excludes(
+    repo: &Repo,
+    desired: Option<&Manifest>,
+    mounted: bool,
+    ignore_changes: &BTreeMap<&str, Option<&Snapshot>>,
+) -> Result<Vec<u8>> {
+    let mut unmanaged = unmanaged_excludes(repo)?;
     let mut additions = BTreeSet::new();
+    let mut worktrees = Vec::new();
     for root in worktree_roots(repo)? {
+        let mut protected = BTreeSet::from([".overgit".to_owned()]);
         let manifest = if root == repo.root {
             if !mounted {
+                worktrees.push((root, protected));
                 continue;
             }
             match desired {
@@ -122,6 +248,7 @@ pub fn exclude_bytes(repo: &Repo, desired: Option<&Manifest>, mounted: bool) -> 
         } else {
             let local = root.join(".overgit/local/detached.json");
             if local.exists() {
+                worktrees.push((root, protected));
                 continue;
             }
             let path = root.join(MANIFEST);
@@ -138,6 +265,12 @@ pub fn exclude_bytes(repo: &Repo, desired: Option<&Manifest>, mounted: bool) -> 
         } else {
             Repo::discover(&root)?.index(false)?
         };
+        ensure!(
+            !base_index
+                .keys()
+                .any(|p| Path::new(p).starts_with(".overgit")),
+            "base index tracks reserved overlay metadata"
+        );
         for (path, entry) in &manifest.entries {
             let untracked = entry.kind == Kind::Add
                 || (entry.kind != Kind::Delete && !base_index.contains_key(path));
@@ -145,9 +278,11 @@ pub fn exclude_bytes(repo: &Repo, desired: Option<&Manifest>, mounted: bool) -> 
                 if untracked || &alias != path {
                     assert_reserved_alias_safe(&root, path, &alias)?;
                     additions.insert(ignore_pattern(&alias)?);
+                    protected.insert(alias);
                 }
             }
         }
+        worktrees.push((root, protected));
     }
     if !unmanaged.is_empty() && !unmanaged.ends_with(b"\n") {
         unmanaged.push(b'\n');
@@ -160,6 +295,15 @@ pub fn exclude_bytes(repo: &Repo, desired: Option<&Manifest>, mounted: bool) -> 
     }
     unmanaged.extend_from_slice(END.as_bytes());
     unmanaged.push(b'\n');
+    let unchanged = BTreeMap::new();
+    for (root, protected) in worktrees {
+        let rules = if root == repo.root {
+            ignore_changes
+        } else {
+            &unchanged
+        };
+        check_directory_excludes(&root, &protected, rules, &unmanaged)?;
+    }
     Ok(unmanaged)
 }
 pub fn excludes(repo: &Repo) -> Result<bool> {
@@ -243,7 +387,7 @@ pub fn add(repo: &Repo, inputs: &[PathBuf], force: bool) -> Result<i32> {
             ignore_pattern(&path)?;
         }
         let previous = manifest.entries.get(&path);
-        let fork = previous.and_then(|entry| entry.base.clone()).or(base);
+        let fork = previous.map_or(base, |entry| entry.base.clone());
         manifest.entries.insert(path.clone(), Entry::owned(fork));
         content.push((path, value));
     }
@@ -432,11 +576,9 @@ pub fn remove(
         } else {
             manifest.entries.remove(&path);
         }
-        let backup = !clean || (work.is_some() && work != value);
-        plans.push((path, value, backup, keep));
+        plans.push((path, value, keep));
     }
     manifest.validate()?;
-    let protection = exclude_bytes(repo, Some(&manifest), true)?;
     let managed = repo.managed_files(&manifest)?;
     let indexed = repo.index(true)?;
     plans.sort_by_key(|(_, value, ..)| value.is_some());
@@ -447,18 +589,18 @@ pub fn remove(
             .map(|(path, ..)| path.as_str())
             .partition(|path| managed.contains_key(*path));
         repo.skip_many(hide, true)?;
-        for (path, value, backup, keep) in &plans {
+        for (path, value, keep) in &plans {
             if indexed.contains_key(path) {
                 repo.restage(path, None)?;
             }
             if !keep {
                 let mask = if restore { &previous } else { &manifest };
-                repo.replace_managed(mask, path, value.as_ref(), *backup, force)?;
+                repo.replace_managed(mask, path, value.as_ref(), None, force)?;
             }
         }
         repo.skip_many(unhide, false)?;
         repo.save_manifest(&manifest)?;
-        repo.protect(&protection)
+        repo.protect(&exclude_bytes(repo, Some(&manifest), true)?)
     })?;
     for (path, ..) in plans {
         crate::say!("{} {path:?}", if restore { "restored" } else { "removed" });
@@ -639,6 +781,13 @@ fn clean_prefix(
     Ok(0)
 }
 
+fn monitors_disabled(repo: &Repo) -> bool {
+    [false, true].into_iter().all(|overlay| {
+        repo.probe(overlay, &["config", "--get", "core.fsmonitor"])
+            .is_ok_and(|v| v.is_none())
+    })
+}
+
 fn mount(
     repo: &Repo,
     manifest: &Manifest,
@@ -647,22 +796,17 @@ fn mount(
 ) -> Result<bool> {
     let (dry_run, force) = options.unwrap_or_default();
     let repo = &repo.with_layout(managed.keys());
-    let no_monitor = |overlay| {
-        repo.probe(overlay, &["config", "--get", "core.fsmonitor"])
-            .is_ok_and(|v| v.is_none())
-    };
     let bulk = options.is_some()
         && manifest.entries.len() >= 16
         && !repo.detached()
-        && no_monitor(false)
-        && no_monitor(true);
+        && monitors_disabled(repo);
     let verified = verify_files(repo, manifest, false, bulk)?;
     let hidden = repo.skipped()?;
     let staged = repo.staged_masked_files(manifest)?;
     let index = repo.index(false)?;
     let mut plans = Vec::new();
     let needs_journal = options.is_some() && (repo.detached() || manifest.has_masks());
-    let prefix = if verified && staged.is_empty() && no_monitor(false) && no_monitor(true) {
+    let prefix = if verified && staged.is_empty() && monitors_disabled(repo) {
         clean_prefix(repo, manifest, managed)?
     } else {
         0
@@ -692,17 +836,29 @@ fn mount(
             );
         }
         if blocked || work != wanted {
-            let unexpected = work.is_some() && work != repo.indexed(path, false)?;
-            plans.push((path, wanted, unexpected));
+            let base = if work.is_some() {
+                repo.indexed(path, false)?
+            } else {
+                None
+            };
+            plans.push((path, wanted, base));
         }
     }
-    let text = exclude_bytes(repo, Some(manifest), true)?;
+    let ignores: BTreeMap<_, _> = plans
+        .iter()
+        .filter(|(path, ..)| Path::new(path).ends_with(".gitignore"))
+        .map(|(path, value, _)| (path.as_str(), value.as_ref()))
+        .collect();
+    let changes_ignores = !ignores.is_empty();
+    let text = projected_excludes(repo, Some(manifest), true, &ignores)?;
     let exclude_changed = !repo.excludes_match(&text);
     let flags_changed = managed
         .keys()
         .any(|path| index.contains_key(path) && !hidden.contains(path));
     let changed = !plans.is_empty() || exclude_changed || flags_changed || repo.detached();
-    plans.sort_by_key(|(_, value, _)| value.is_some());
+    plans.sort_by_key(|(path, value, _)| {
+        (value.is_some(), !Path::new(path).ends_with(".gitignore"))
+    });
     if dry_run || !changed {
         for (path, _, _) in plans {
             crate::say!("would apply {path:?}");
@@ -712,22 +868,25 @@ fn mount(
     let install = || -> Result<()> {
         repo.protect(&text)?;
         repo.skip_many(managed.keys().map(String::as_str), true)?;
-        for (path, value, backup) in &plans {
+        for (path, value, base) in &plans {
             repo.replace_managed(
                 manifest,
                 path,
                 value.as_ref(),
-                *backup,
+                base.as_ref(),
                 force && !needs_journal,
             )?;
             crate::say!("applied {path:?}");
+        }
+        if changes_ignores || manifest.has_masks() {
+            repo.protect(&exclude_bytes(repo, Some(manifest), true)?)?;
         }
         if repo.detached() {
             fs::remove_file(repo.local("detached.json"))?;
         }
         Ok(())
     };
-    if needs_journal {
+    if needs_journal || (options.is_some() && changes_ignores) {
         let paths: Vec<_> = managed.keys().cloned().collect();
         crate::mutation::run(repo, &paths, install)?;
     } else {
@@ -751,6 +910,46 @@ pub fn stage_owned(repo: &Repo) -> Result<()> {
         }
     }
     repo.save_manifest(&manifest)
+}
+/// Validate the tree Git will commit. Intent-to-add entries, for example, can
+/// appear in ls-files without contributing a blob to the proposed tree.
+pub fn validate_commit_tree(repo: &Repo, tree: &str) -> Result<()> {
+    let manifest =
+        Manifest::parse(&repo.overlay(["cat-file", "blob", &format!("{tree}:{MANIFEST}")])?)?;
+    let mut expected: BTreeSet<_> = manifest
+        .entries
+        .iter()
+        .filter_map(|(path, entry)| (entry.kind != Kind::Delete).then_some(path.as_str()))
+        .collect();
+    let listing = repo.overlay(["ls-tree", "-r", "-z", tree])?;
+    for row in crate::git::records(&listing) {
+        let (header, name) = crate::git::fields(row, "invalid staged tree record")?;
+        if name == MANIFEST.as_bytes() {
+            ensure!(
+                header.starts_with(b"100644 blob "),
+                "staged manifest must be a regular file"
+            );
+            continue;
+        }
+        let path = str::from_utf8(name)?;
+        ensure!(
+            expected.remove(path),
+            "unexpected staged overlay path {path:?}"
+        );
+        let (mode, oid) = str::from_utf8(header)?
+            .split_once(" blob ")
+            .context("expected a staged blob")?;
+        crate::model::Snapshot {
+            mode: mode.into(),
+            data: repo.read_object(path, true, mode, oid)?,
+        }
+        .validate()?;
+    }
+    ensure!(
+        expected.is_empty(),
+        "missing staged overlay payloads: {expected:?}"
+    );
+    Ok(())
 }
 pub fn detach(repo: &Repo, force: bool, auto_attach: bool) -> Result<i32> {
     repo.assert_no_sync()?;
@@ -788,7 +987,6 @@ pub fn detach(repo: &Repo, force: bool, auto_attach: bool) -> Result<i32> {
     let paths: Vec<_> = plans.iter().map(|(path, ..)| path.clone()).collect();
     let head = repo.overlay_head()?;
     let mut marker = serde_json::json!({"version":1,"complete":false,"started_unix_secs":crate::repo::unix_seconds()?,"overlay_head":head,"paths":paths,"restored":[]});
-    let protection = exclude_bytes(repo, Some(&manifest), false)?;
     crate::mutation::run(repo, &paths, || {
         crate::repo::write_json(&repo.local("detached.json"), &marker)?;
         for (path, base, work, kind, stage) in &plans {
@@ -796,12 +994,12 @@ pub fn detach(repo: &Repo, force: bool, auto_attach: bool) -> Result<i32> {
                 repo.restage(path, Some(value))?;
             }
             if work != base {
-                let backup = *kind == Kind::Delete && work.is_some();
-                repo.replace_managed(&manifest, path, base.as_ref(), backup, force)?;
+                let saved = work.as_ref().filter(|_| *kind != Kind::Delete);
+                repo.replace_managed(&manifest, path, base.as_ref(), saved, force)?;
             }
         }
         repo.skip_many(paths.iter().map(String::as_str), false)?;
-        repo.protect(&protection)?;
+        repo.protect(&exclude_bytes(repo, Some(&manifest), false)?)?;
         marker["restored"] = serde_json::to_value(&paths)?;
         marker["complete"] = true.into();
         marker["auto_attach"] = auto_attach.into();

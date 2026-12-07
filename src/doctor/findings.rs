@@ -149,7 +149,7 @@ diagnostics! {
         "preserve .overgit/local/pull before attempting recovery";
     RECOVERY_ENTRIES: INFO, "recovery-entries",
         "",
-        "use recovery list and recovery inspect ID; recovery restore ID --dry-run previews a working-file restore; metadata snapshots require --to PATH";
+        "use recovery list and recovery inspect ID; recovery restore ID --dry-run previews a working-file restore; metadata snapshots require --to PATH; recovery prune deletes unneeded entries";
     RECOVERY_STORAGE_UNAVAILABLE: WARNING, "recovery-storage-unavailable",
         "",
         "inspect local recovery storage manually without following symlinks; preserve its entries before repairing the obstruction";

@@ -33,6 +33,7 @@ fn every_command_help_works_without_git_or_a_repository() -> anyhow::Result<()> 
         "recovery list",
         "recovery inspect",
         "recovery restore",
+        "recovery prune",
         "hooks",
         "hooks install",
         "hooks uninstall",

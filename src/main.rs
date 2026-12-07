@@ -222,7 +222,7 @@ commands! {
         let _lock = fix.then(|| repo.lock()).transpose()?;
         doctor::run(repo, fix, rebuild, porcelain)
     };
-    Recovery("Browse saved recovery data and restore selected working files\n\nSaved data is local to this worktree in .overgit/local/backups.\n\n  overgit recovery list\n  overgit recovery inspect <id>\n  overgit recovery restore <id> --dry-run\n  overgit recovery restore <id>\n\nUse the exact ID from list. Directory rescues and aborted pulls require --path\nto select a leaf. Inspection remains available during pending operations or a\ndamaged overlay index. Whole-directory restoration, archived-session resumption\nand backup deletion are not provided.") {
+    Recovery("Browse saved recovery data and restore selected working files\n\nSaved data is local to this worktree in .overgit/local/backups.\n\n  overgit recovery list\n  overgit recovery inspect <id>\n  overgit recovery restore <id> --dry-run\n  overgit recovery restore <id>\n  overgit recovery prune --older-than 30d --dry-run\n\nUse the exact ID from list. Directory rescues and aborted pulls require --path\nto select a leaf. Inspection remains available during pending operations or a\ndamaged overlay index. Whole-directory restoration and archived-session\nresumption are not provided.") {
         #[command(subcommand)]
         action: RecoveryCommand [],
     } Discover(repo) => recovery::run(repo, action);
@@ -259,13 +259,27 @@ commands! {
         path: Option<String> [long] "Leaf relative to the rescued directory or archived project tree",
         porcelain: bool [long] "Emit versioned JSON",
     } direct(repo) => recovery::inspect(repo, &id, path.as_deref(), porcelain);
-    Restore("Restore a saved leaf to the worktree, preserving indexes and ownership\n\nChanges only the working file, backing up differing current content first. Both\nindexes, ownership and the source backup stay unchanged. Identical content is a\nno-op.\n\nUse --dry-run first. It exits 4 for a change and 0 for a no-op; restoration\nexits 0 on success. --to is relative to the invocation directory; a recorded\noriginal path is relative to the project root. Metadata snapshots require --to\nfor extraction into an ordinary project file.\n\nRestoration refuses directory obstructions, whiteout destinations, unsafe\nparent links, submodules and active sync/pull/mutation recovery. After\ninterruption, use doctor --fix. A restored unowned path is visible to base Git.\nTo save a restored owned file, use add --force followed by commit.") {
+    Restore("Restore a saved leaf to the worktree, preserving indexes and ownership\n\nChanges only the working file, backing up differing uncommitted content first.\nBoth indexes, ownership and the source backup stay unchanged. Identical content\nis a no-op.\n\nUse --dry-run first. It exits 4 for a change and 0 for a no-op; restoration\nexits 0 on success. --to is relative to the invocation directory; a recorded\noriginal path is relative to the project root. Metadata snapshots require --to\nfor extraction into an ordinary project file.\n\nRestoration refuses directory obstructions, whiteout destinations, unsafe\nparent links, submodules and active sync/pull/mutation recovery. After\ninterruption, use doctor --fix. A restored unowned path is visible to base Git.\nTo save a restored owned file, use add --force followed by commit.") {
         id: String [] "Exact entry ID from recovery list",
         path: Option<String> [long] "Leaf relative to the rescued directory or archived project tree",
         to: Option<PathBuf> [long] "Extract to this project path instead of the recorded original path",
         dry_run: bool [short = 'n', long] "Validate and preview only; exit 4 if a file would change",
         porcelain: bool [long] "Emit versioned JSON",
     } direct(repo) => recovery::restore(repo, &id, path.as_deref(), to.as_deref(), dry_run, porcelain);
+    #[command(group(clap::ArgGroup::new("selector").required(true).multiple(true).args(["ids", "older_than", "keep_last", "all"])))]
+    Prune("Delete selected local recovery entries\n\nRequires at least one selector: --id, --older-than, --keep-last, or --all.\nCombining --older-than with --keep-last deletes only entries that are both\nolder than DURATION and outside the newest COUNT recognized entries.\n\nBulk selectors skip and report unsupported, symlink, non-UTF-8, or corrupt\nentries without deleting them. --id validates every requested ID up front and\nfails without deleting anything if any ID is missing or unsupported.\n\nUse --dry-run first. It exits 4 if at least one entry would be deleted, and 0\notherwise. Refuses to run during pending sync, pull, or mutation recovery.") {
+        ids: Vec<String> [long = "id", value_name = "ID", conflicts_with_all = ["all", "older_than", "keep_last"]]
+            "Delete exact recovery entry IDs (repeatable)",
+        older_than: Option<String> [long, value_name = "DURATION"]
+            "Delete entries older than DURATION (<count><unit> with s, m, h, d, or w)",
+        keep_last: Option<usize> [long, value_name = "COUNT"]
+            "Keep the newest COUNT recognized entries and delete older ones",
+        all: bool [long, conflicts_with_all = ["ids", "older_than", "keep_last"]]
+            "Delete all recognized recovery entries",
+        dry_run: bool [short = 'n', long]
+            "Preview deletions without modifying backups; exit 4 if any entry would be deleted",
+        porcelain: bool [long] "Emit versioned JSON",
+    } direct(repo) => recovery::prune(repo, &ids, older_than.as_deref(), keep_last, all, dry_run, porcelain);
 }
 
 commands! {

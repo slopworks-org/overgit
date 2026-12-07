@@ -403,12 +403,16 @@ impl Audit<'_> {
                 return Ok(());
             }
         }
+        let mut rescued_whiteout = None;
         if kind == Kind::Delete
             && let Some(saved) = indexed.take()
         {
             self.report(findings::WHITEOUT_TRACKED.at(path));
             if self.fix {
-                self.repo.rescue(path, &saved)?;
+                if !self.repo.is_committed(path, &saved)? {
+                    self.repo.rescue(path, &saved)?;
+                    rescued_whiteout = Some(saved);
+                }
                 self.repo.unstage_path(path)?;
             }
         }
@@ -426,7 +430,12 @@ impl Audit<'_> {
         if drift {
             self.report(findings::WORKTREE_DRIFT.at(path));
             if self.fix {
-                self.repo.replace(path, indexed.as_ref(), base, false)?;
+                let saved = if work.is_some() && work == rescued_whiteout {
+                    rescued_whiteout.as_ref()
+                } else {
+                    base
+                };
+                self.repo.replace(path, indexed.as_ref(), saved, false)?;
             }
         }
         Ok(())

@@ -510,13 +510,21 @@ fn select_removals(
     Ok((manifest, paths))
 }
 
-pub fn remove(
+struct RemovalPlan {
+    path: String,
+    value: Option<Snapshot>,
+    keep: bool,
+}
+
+fn build_removal_plans(
     repo: &Repo,
-    inputs: &[PathBuf],
-    patterns: &[String],
+    previous: &Manifest,
+    manifest: &mut Manifest,
+    paths: BTreeSet<String>,
+    indexed: &BTreeMap<String, (String, String)>,
     force: bool,
     action: Removal,
-) -> Result<i32> {
+) -> Result<Vec<RemovalPlan>> {
     let restore = matches!(action, Removal::Restore { .. });
     let keep_file = matches!(
         action,
@@ -525,24 +533,19 @@ pub fn remove(
             ..
         }
     );
-    repo.require_mounted()?;
-    let previous = repo.manifest()?;
-    let (mut manifest, paths) = select_removals(repo, &previous, inputs, patterns, action)?;
-    if !restore {
-        repo.assert_patterns_unstaged(&manifest, patterns.iter().map(String::as_str))?;
-    }
-    if paths.is_empty() && manifest == previous {
-        return Ok(0);
-    }
-    let repo = &repo.with_layout(repo.managed_files(&previous)?.keys().chain(&paths));
     let mut plans = Vec::new();
     for path in paths {
         repo.validate_leaf(&path)?;
         let prior = previous.entries.get(&path);
         let base = repo.indexed(&path, false)?;
+        let overlay_staged = if indexed.contains_key(&path) {
+            repo.indexed(&path, true)?
+        } else {
+            None
+        };
         let work = repo.work(&path)?;
         let clean = if let Some(entry) = prior {
-            work.is_none() || (entry.kind != Kind::Delete && work == repo.indexed(&path, true)?)
+            work.is_none() || (entry.kind != Kind::Delete && work == overlay_staged)
         } else {
             work == base || (previous.is_masked(&path) && work.is_none())
         };
@@ -566,7 +569,9 @@ pub fn remove(
         let entry = if !restore && !masked && base.is_some() {
             Some(Entry {
                 kind: Kind::Delete,
-                base: prior.and_then(|entry| entry.base.clone()).or(base),
+                base: prior
+                    .and_then(|entry| entry.base.clone())
+                    .or_else(|| base.clone()),
             })
         } else {
             None
@@ -576,34 +581,77 @@ pub fn remove(
         } else {
             manifest.entries.remove(&path);
         }
-        plans.push((path, value, keep));
+        plans.push(RemovalPlan { path, value, keep });
     }
+    Ok(plans)
+}
+
+pub fn remove(
+    repo: &Repo,
+    inputs: &[PathBuf],
+    patterns: &[String],
+    force: bool,
+    action: Removal,
+) -> Result<i32> {
+    let restore = matches!(action, Removal::Restore { .. });
+    repo.require_mounted()?;
+    let previous = repo.manifest()?;
+    let (mut manifest, paths) = select_removals(repo, &previous, inputs, patterns, action)?;
+    if !restore {
+        repo.assert_patterns_unstaged(&manifest, patterns.iter().map(String::as_str))?;
+    }
+    if paths.is_empty() && manifest == previous {
+        return Ok(0);
+    }
+    let repo = &repo.with_layout(repo.managed_files(&previous)?.keys().chain(&paths));
+    let indexed = repo.index(true)?;
+    let mut plans = build_removal_plans(
+        repo,
+        &previous,
+        &mut manifest,
+        paths,
+        &indexed,
+        force,
+        action,
+    )?;
     manifest.validate()?;
     let managed = repo.managed_files(&manifest)?;
-    let indexed = repo.index(true)?;
-    plans.sort_by_key(|(_, value, ..)| value.is_some());
-    let paths: Vec<_> = plans.iter().map(|(path, ..)| path.clone()).collect();
+    plans.sort_by_key(|plan| plan.value.is_some());
+    let paths: Vec<_> = plans.iter().map(|plan| plan.path.clone()).collect();
     crate::mutation::run(repo, &paths, || {
         let (hide, unhide): (Vec<_>, Vec<_>) = plans
             .iter()
-            .map(|(path, ..)| path.as_str())
+            .map(|plan| plan.path.as_str())
             .partition(|path| managed.contains_key(*path));
         repo.skip_many(hide, true)?;
-        for (path, value, keep) in &plans {
-            if indexed.contains_key(path) {
-                repo.restage(path, None)?;
-            }
-            if !keep {
+        let live_indexed = repo.index(true)?;
+        for plan in &plans {
+            let unstaged = if live_indexed.contains_key(&plan.path) {
+                repo.restage(&plan.path, None)?
+            } else {
+                None
+            };
+            if !plan.keep {
                 let mask = if restore { &previous } else { &manifest };
-                repo.replace_managed(mask, path, value.as_ref(), None, force)?;
+                repo.replace_managed(
+                    mask,
+                    &plan.path,
+                    plan.value.as_ref(),
+                    unstaged.as_ref(),
+                    force,
+                )?;
             }
         }
         repo.skip_many(unhide, false)?;
         repo.save_manifest(&manifest)?;
         repo.protect(&exclude_bytes(repo, Some(&manifest), true)?)
     })?;
-    for (path, ..) in plans {
-        crate::say!("{} {path:?}", if restore { "restored" } else { "removed" });
+    for plan in plans {
+        crate::say!(
+            "{} {:?}",
+            if restore { "restored" } else { "removed" },
+            plan.path
+        );
     }
     report_mask_changes(repo, &previous, &manifest, restore)?;
     Ok(0)
@@ -733,6 +781,7 @@ pub fn reconcile(repo: &Repo, dry_run: bool, force: bool) -> Result<bool> {
         &manifest,
         &repo.managed_files(&manifest)?,
         Some((dry_run, force)),
+        true,
     )
 }
 /// Pull supplies the exact layout already protected by its installation journal.
@@ -740,9 +789,10 @@ pub fn reconcile_pull(
     repo: &Repo,
     manifest: &Manifest,
     managed: &std::collections::BTreeMap<String, Kind>,
+    trust_overlay_head: bool,
 ) -> Result<bool> {
     repo.assert_idle()?;
-    mount(repo, manifest, managed, None)
+    mount(repo, manifest, managed, None, trust_overlay_head)
 }
 /// No filters run while proving the clean prefix. Every file from the first
 /// discrepancy onward gets the ordinary live planning and backup decisions.
@@ -793,6 +843,7 @@ fn mount(
     manifest: &Manifest,
     managed: &std::collections::BTreeMap<String, Kind>,
     options: Option<(bool, bool)>,
+    trust_overlay_head: bool,
 ) -> Result<bool> {
     let (dry_run, force) = options.unwrap_or_default();
     let repo = &repo.with_layout(managed.keys());
@@ -869,12 +920,13 @@ fn mount(
         repo.protect(&text)?;
         repo.skip_many(managed.keys().map(String::as_str), true)?;
         for (path, value, base) in &plans {
-            repo.replace_managed(
+            repo.replace_managed_with_head_policy(
                 manifest,
                 path,
                 value.as_ref(),
                 base.as_ref(),
                 force && !needs_journal,
+                trust_overlay_head,
             )?;
             crate::say!("applied {path:?}");
         }

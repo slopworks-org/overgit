@@ -75,6 +75,12 @@ impl Session {
     }
 }
 
+pub(crate) fn archived_session_timestamp(bytes: &[u8]) -> Result<u64> {
+    let session: Session = serde_json::from_slice(bytes)?;
+    ensure!(session.version == 1, "unsupported archived pull version");
+    Ok(session.started_at_unix)
+}
+
 pub fn state_summary(repo: &Repo) -> Result<Option<serde_json::Value>> {
     let directory = session_dir(repo)?;
     if !directory.exists() {
@@ -621,6 +627,20 @@ impl Publication {
     }
 }
 
+fn is_overlay_ancestor(repo: &Repo, ancestor: &str, descendant: &str) -> Result<bool> {
+    let out = git::output(
+        repo.overlay_cmd()
+            .args(["merge-base", "--is-ancestor", ancestor, descendant]),
+        None,
+    )?;
+    ensure!(
+        out.status.success() || out.status.code() == Some(1),
+        "cannot verify overlay pull ancestry:\n{}",
+        String::from_utf8_lossy(&out.stderr).trim_end()
+    );
+    Ok(out.status.success())
+}
+
 fn install(
     repo: &Repo,
     checkout: &Repo,
@@ -631,6 +651,7 @@ fn install(
 ) -> Result<()> {
     preflight(repo, previous, manifest)?;
     let publication = Publication::import(repo, checkout, state)?;
+    let original_reachable = is_overlay_ancestor(repo, &publication.original, &publication.head)?;
     // Native Git may commit or stage paths during fetch. Journal the same
     // post-fetch mask membership that will be installed or released.
     let (old_files, incoming) = preflight(repo, previous, manifest)?;
@@ -701,11 +722,18 @@ fn install(
         }
         released.sort_by_key(|(_, base)| base.is_some());
         for (path, base) in released {
-            repo.replace_managed(previous, path, base.as_ref(), None, false)?;
+            repo.replace_managed_with_head_policy(
+                previous,
+                path,
+                base.as_ref(),
+                None,
+                false,
+                original_reachable,
+            )?;
             repo.skip(path, false)?;
         }
         atomic_write(&repo.root.join(MANIFEST), bytes)?;
-        ops::reconcile_pull(repo, manifest, &incoming_now)?;
+        ops::reconcile_pull(repo, manifest, &incoming_now, original_reachable)?;
         refs.commit()
     };
     if let Err(error) = publish() {

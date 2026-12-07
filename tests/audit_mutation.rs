@@ -105,9 +105,10 @@ esac"#,
             })
             .expect("staged manifest must remain recoverable after garbage collection");
         assert_eq!(fs::read(rescued.join("content")).unwrap(), staged);
-        let snapshot: serde_json::Value =
-            serde_json::from_slice(&fs::read(rescued.join("snapshot.json")).unwrap()).unwrap();
-        assert_eq!(snapshot["mode"], "100644");
+        let recovery: serde_json::Value =
+            serde_json::from_slice(&fs::read(rescued.join("recovery.json")).unwrap()).unwrap();
+        assert_eq!(recovery["original_mode"], "100644");
+        assert!(!rescued.join("snapshot.json").exists());
     }
 
     #[test]

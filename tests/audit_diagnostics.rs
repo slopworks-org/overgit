@@ -449,4 +449,28 @@ mod tests {
         );
         assert_eq!(sandbox.read(".git/index"), before);
     }
+
+    #[test]
+    fn doctor_fix_rescues_uncommitted_whiteout_content_only_once() {
+        let sandbox = Sandbox::new(&[("f", b"base\n")]).initialized();
+        sandbox.run("rm f");
+        sandbox.run("commit -m whiteout");
+        let content = b"uncommitted whiteout\n";
+        sandbox.write("f", content);
+        sandbox.overlay("add --force f");
+
+        let report = sandbox.doctor(4);
+        assert!(has_code(&report, "whiteout-tracked"));
+        assert!(has_code(&report, "worktree-drift"));
+
+        sandbox.run("doctor --fix");
+        assert!(!sandbox.root.join("f").exists());
+        assert!(sandbox.overlay("ls-files --stage -- f").is_empty());
+
+        let backups: Vec<_> = fs::read_dir(sandbox.root.join(".overgit/local/backups"))
+            .unwrap()
+            .map(|entry| fs::read(entry.unwrap().path().join("content")).unwrap())
+            .collect();
+        assert_eq!(backups, vec![content.to_vec()]);
+    }
 }

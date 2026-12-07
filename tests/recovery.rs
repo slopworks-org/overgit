@@ -1029,6 +1029,14 @@ mod tests {
             serde_json::to_vec_pretty(&serde_json::json!({
                 "version": 2,
                 "started_at_unix": 1_700_000_000u64,
+                "head": "0000000000000000000000000000000000000000",
+                "branch": null,
+                "refs": {},
+                "manifest": [],
+                "index": [],
+                "base_head": null,
+                "base_index": null,
+                "work": {},
             }))
             .unwrap(),
         )
@@ -1041,7 +1049,46 @@ mod tests {
         assert!(pruned["deleted"].as_array().unwrap().is_empty());
         assert_eq!(pruned["skipped"].as_array().unwrap().len(), 1);
         assert_eq!(pruned["skipped"][0]["id"], id);
+        assert!(
+            pruned["skipped"][0]["error"]
+                .as_str()
+                .unwrap()
+                .contains("unsupported archived pull version")
+        );
         assert!(dir.exists());
+    }
+
+    #[test]
+    fn recovery_prune_rejects_and_skips_incomplete_pull_archive_session() {
+        let sandbox = Sandbox::new(&[("f", b"base\n")]).initialized();
+        let id = "pull-aborted-incomplete";
+        let dir = sandbox.entry(id);
+        fs::create_dir_all(dir.join("tree")).unwrap();
+        let draft_bytes = b"draft payload\n";
+        fs::write(dir.join("tree/draft"), draft_bytes).unwrap();
+        fs::write(
+            dir.join("session.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "version": 1,
+                "started_at_unix": 1u64,
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        sandbox.cli(&["recovery", "prune", "--id", id], 1);
+        assert!(dir.exists());
+        assert_eq!(fs::read(dir.join("tree/draft")).unwrap(), draft_bytes);
+
+        let pruned = sandbox
+            .cli(&["recovery", "prune", "--all", "--porcelain"], 0)
+            .json();
+        assert_eq!(pruned["result"], "unchanged");
+        assert!(pruned["deleted"].as_array().unwrap().is_empty());
+        assert_eq!(pruned["skipped"].as_array().unwrap().len(), 1);
+        assert_eq!(pruned["skipped"][0]["id"], id);
+        assert!(dir.exists());
+        assert_eq!(fs::read(dir.join("tree/draft")).unwrap(), draft_bytes);
     }
 
     #[test]

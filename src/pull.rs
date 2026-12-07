@@ -75,6 +75,12 @@ impl Session {
     }
 }
 
+pub(crate) fn archived_session_timestamp(bytes: &[u8]) -> Result<u64> {
+    let session: Session = serde_json::from_slice(bytes)?;
+    ensure!(session.version == 1, "unsupported archived pull version");
+    Ok(session.started_at_unix)
+}
+
 pub fn state_summary(repo: &Repo) -> Result<Option<serde_json::Value>> {
     let directory = session_dir(repo)?;
     if !directory.exists() {

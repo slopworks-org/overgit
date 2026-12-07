@@ -788,17 +788,10 @@ fn entry_timestamp(backup: &Backup) -> Result<u64> {
     match backup.kind {
         Format::Snapshot => Ok(load_snapshot(&backup.path)?.0.timestamp_unix),
         Format::Directory => Ok(directory_metadata(&backup.path)?.timestamp_unix),
-        Format::PullArchive => {
-            #[derive(Deserialize)]
-            struct PullSession {
-                version: u32,
-                started_at_unix: u64,
-            }
-            let session: PullSession =
-                serde_json::from_slice(&plain(&backup.path.join("session.json"), None)?)?;
-            ensure!(session.version == 1, "unsupported archived pull version");
-            Ok(session.started_at_unix)
-        }
+        Format::PullArchive => crate::pull::archived_session_timestamp(&plain(
+            &backup.path.join("session.json"),
+            None,
+        )?),
     }
 }
 

@@ -510,27 +510,9 @@ fn select_removals(
     Ok((manifest, paths))
 }
 
-fn staged_base_paths(repo: &Repo, base_head_exists: bool) -> Result<BTreeSet<String>> {
-    if !base_head_exists {
-        return Ok(BTreeSet::new());
-    }
-    let bytes = repo.base([
-        "diff",
-        "--cached",
-        "--ita-visible-in-index",
-        "--no-renames",
-        "--name-only",
-        "-z",
-    ])?;
-    Ok(crate::git::records(&bytes)
-        .filter_map(|p| std::str::from_utf8(p).ok().map(str::to_owned))
-        .collect())
-}
-
 struct RemovalPlan {
     path: String,
     value: Option<Snapshot>,
-    base_head_saved: Option<Snapshot>,
     keep: bool,
 }
 
@@ -551,8 +533,6 @@ fn build_removal_plans(
             ..
         }
     );
-    let base_head_exists = repo.base_head_exists()?;
-    let staged_base = staged_base_paths(repo, base_head_exists)?;
     let mut plans = Vec::new();
     for path in paths {
         repo.validate_leaf(&path)?;
@@ -601,15 +581,7 @@ fn build_removal_plans(
         } else {
             manifest.entries.remove(&path);
         }
-        let base_head_saved = (base_head_exists && !staged_base.contains(&path))
-            .then_some(base)
-            .flatten();
-        plans.push(RemovalPlan {
-            path,
-            value,
-            base_head_saved,
-            keep,
-        });
+        plans.push(RemovalPlan { path, value, keep });
     }
     Ok(plans)
 }
@@ -632,7 +604,6 @@ pub fn remove(
         return Ok(0);
     }
     let repo = &repo.with_layout(repo.managed_files(&previous)?.keys().chain(&paths));
-    let planned_base_head = repo.head(false)?;
     let indexed = repo.index(true)?;
     let mut plans = build_removal_plans(
         repo,
@@ -654,7 +625,6 @@ pub fn remove(
             .partition(|path| managed.contains_key(*path));
         repo.skip_many(hide, true)?;
         let live_indexed = repo.index(true)?;
-        let base_head_unchanged = repo.head(false)? == planned_base_head;
         for plan in &plans {
             let unstaged = if live_indexed.contains_key(&plan.path) {
                 repo.restage(&plan.path, None)?
@@ -662,13 +632,14 @@ pub fn remove(
                 None
             };
             if !plan.keep {
-                let saved = unstaged.as_ref().or_else(|| {
-                    base_head_unchanged
-                        .then_some(plan.base_head_saved.as_ref())
-                        .flatten()
-                });
                 let mask = if restore { &previous } else { &manifest };
-                repo.replace_managed(mask, &plan.path, plan.value.as_ref(), saved, force)?;
+                repo.replace_managed(
+                    mask,
+                    &plan.path,
+                    plan.value.as_ref(),
+                    unstaged.as_ref(),
+                    force,
+                )?;
             }
         }
         repo.skip_many(unhide, false)?;

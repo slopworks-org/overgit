@@ -410,6 +410,7 @@ mod tests {
         sandbox.run("commit -m 'add custom spec'");
         sandbox.upstream(&[("new/SPEC.md", Some(b"upstream spec\n"))]);
         cli_code(root, "sync", 3);
+        sandbox.write("new/SPEC.md", b"my uncommitted addition\n");
         sandbox.run("resolve --drop new/SPEC.md");
         assert!(!root.join("new/SPEC.md").exists());
         sandbox.clean_base();

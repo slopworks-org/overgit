@@ -347,4 +347,27 @@ esac"#,
         assert_eq!(sandbox.overlay("show :outside"), b"prior staging");
         assert!(sandbox.overlay("ls-files --stage -- during").is_empty());
     }
+
+    #[test]
+    fn sync_conflict_markers_do_not_redundantly_rescue_staged_only_content() {
+        let sandbox = Sandbox::new(&[("f", b"fork\n")]).initialized();
+        sandbox.conflict();
+        assert!(!sandbox.root.join(".overgit/local/backups").exists());
+        sandbox.cli("sync", 3);
+        let markers = fs::read_to_string(sandbox.root.join("f")).unwrap();
+        assert!(markers.contains("<<<<<<<"));
+        assert!(!sandbox.root.join(".overgit/local/backups").exists());
+
+        let edited = Sandbox::new(&[("f", b"fork\n")]).initialized();
+        edited.conflict();
+        edited.write("f", b"unstaged edit\n");
+        edited.cli("sync", 3);
+        let markers = fs::read_to_string(edited.root.join("f")).unwrap();
+        assert!(markers.contains("<<<<<<<"));
+        let backups: Vec<_> = fs::read_dir(edited.root.join(".overgit/local/backups"))
+            .unwrap()
+            .map(|entry| fs::read(entry.unwrap().path().join("content")).unwrap())
+            .collect();
+        assert_eq!(backups, vec![b"unstaged edit\n".to_vec()]);
+    }
 }

@@ -510,13 +510,39 @@ fn select_removals(
     Ok((manifest, paths))
 }
 
-pub fn remove(
+fn staged_base_paths(repo: &Repo, base_head_exists: bool) -> Result<BTreeSet<String>> {
+    if !base_head_exists {
+        return Ok(BTreeSet::new());
+    }
+    let bytes = repo.base([
+        "diff",
+        "--cached",
+        "--ita-visible-in-index",
+        "--no-renames",
+        "--name-only",
+        "-z",
+    ])?;
+    Ok(crate::git::records(&bytes)
+        .filter_map(|p| std::str::from_utf8(p).ok().map(str::to_owned))
+        .collect())
+}
+
+struct RemovalPlan {
+    path: String,
+    value: Option<Snapshot>,
+    saved: Option<Snapshot>,
+    keep: bool,
+}
+
+fn build_removal_plans(
     repo: &Repo,
-    inputs: &[PathBuf],
-    patterns: &[String],
+    previous: &Manifest,
+    manifest: &mut Manifest,
+    paths: BTreeSet<String>,
+    indexed: &BTreeMap<String, (String, String)>,
     force: bool,
     action: Removal,
-) -> Result<i32> {
+) -> Result<Vec<RemovalPlan>> {
     let restore = matches!(action, Removal::Restore { .. });
     let keep_file = matches!(
         action,
@@ -525,24 +551,21 @@ pub fn remove(
             ..
         }
     );
-    repo.require_mounted()?;
-    let previous = repo.manifest()?;
-    let (mut manifest, paths) = select_removals(repo, &previous, inputs, patterns, action)?;
-    if !restore {
-        repo.assert_patterns_unstaged(&manifest, patterns.iter().map(String::as_str))?;
-    }
-    if paths.is_empty() && manifest == previous {
-        return Ok(0);
-    }
-    let repo = &repo.with_layout(repo.managed_files(&previous)?.keys().chain(&paths));
+    let base_head_exists = repo.base_head_exists()?;
+    let staged_base = staged_base_paths(repo, base_head_exists)?;
     let mut plans = Vec::new();
     for path in paths {
         repo.validate_leaf(&path)?;
         let prior = previous.entries.get(&path);
         let base = repo.indexed(&path, false)?;
+        let overlay_staged = if indexed.contains_key(&path) {
+            repo.indexed(&path, true)?
+        } else {
+            None
+        };
         let work = repo.work(&path)?;
         let clean = if let Some(entry) = prior {
-            work.is_none() || (entry.kind != Kind::Delete && work == repo.indexed(&path, true)?)
+            work.is_none() || (entry.kind != Kind::Delete && work == overlay_staged)
         } else {
             work == base || (previous.is_masked(&path) && work.is_none())
         };
@@ -566,7 +589,9 @@ pub fn remove(
         let entry = if !restore && !masked && base.is_some() {
             Some(Entry {
                 kind: Kind::Delete,
-                base: prior.and_then(|entry| entry.base.clone()).or(base),
+                base: prior
+                    .and_then(|entry| entry.base.clone())
+                    .or_else(|| base.clone()),
             })
         } else {
             None
@@ -576,34 +601,84 @@ pub fn remove(
         } else {
             manifest.entries.remove(&path);
         }
-        plans.push((path, value, keep));
+        let saved = overlay_staged.or_else(|| {
+            (base_head_exists && !staged_base.contains(&path))
+                .then_some(base)
+                .flatten()
+        });
+        plans.push(RemovalPlan {
+            path,
+            value,
+            saved,
+            keep,
+        });
     }
+    Ok(plans)
+}
+
+pub fn remove(
+    repo: &Repo,
+    inputs: &[PathBuf],
+    patterns: &[String],
+    force: bool,
+    action: Removal,
+) -> Result<i32> {
+    let restore = matches!(action, Removal::Restore { .. });
+    repo.require_mounted()?;
+    let previous = repo.manifest()?;
+    let (mut manifest, paths) = select_removals(repo, &previous, inputs, patterns, action)?;
+    if !restore {
+        repo.assert_patterns_unstaged(&manifest, patterns.iter().map(String::as_str))?;
+    }
+    if paths.is_empty() && manifest == previous {
+        return Ok(0);
+    }
+    let repo = &repo.with_layout(repo.managed_files(&previous)?.keys().chain(&paths));
+    let indexed = repo.index(true)?;
+    let mut plans = build_removal_plans(
+        repo,
+        &previous,
+        &mut manifest,
+        paths,
+        &indexed,
+        force,
+        action,
+    )?;
     manifest.validate()?;
     let managed = repo.managed_files(&manifest)?;
-    let indexed = repo.index(true)?;
-    plans.sort_by_key(|(_, value, ..)| value.is_some());
-    let paths: Vec<_> = plans.iter().map(|(path, ..)| path.clone()).collect();
+    plans.sort_by_key(|plan| plan.value.is_some());
+    let paths: Vec<_> = plans.iter().map(|plan| plan.path.clone()).collect();
     crate::mutation::run(repo, &paths, || {
         let (hide, unhide): (Vec<_>, Vec<_>) = plans
             .iter()
-            .map(|(path, ..)| path.as_str())
+            .map(|plan| plan.path.as_str())
             .partition(|path| managed.contains_key(*path));
         repo.skip_many(hide, true)?;
-        for (path, value, keep) in &plans {
-            if indexed.contains_key(path) {
-                repo.restage(path, None)?;
+        for plan in &plans {
+            if indexed.contains_key(&plan.path) {
+                repo.restage(&plan.path, None)?;
             }
-            if !keep {
+            if !plan.keep {
                 let mask = if restore { &previous } else { &manifest };
-                repo.replace_managed(mask, path, value.as_ref(), None, force)?;
+                repo.replace_managed(
+                    mask,
+                    &plan.path,
+                    plan.value.as_ref(),
+                    plan.saved.as_ref(),
+                    force,
+                )?;
             }
         }
         repo.skip_many(unhide, false)?;
         repo.save_manifest(&manifest)?;
         repo.protect(&exclude_bytes(repo, Some(&manifest), true)?)
     })?;
-    for (path, ..) in plans {
-        crate::say!("{} {path:?}", if restore { "restored" } else { "removed" });
+    for plan in plans {
+        crate::say!(
+            "{} {:?}",
+            if restore { "restored" } else { "removed" },
+            plan.path
+        );
     }
     report_mask_changes(repo, &previous, &manifest, restore)?;
     Ok(0)

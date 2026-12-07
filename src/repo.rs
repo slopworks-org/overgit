@@ -6,6 +6,7 @@ use crate::{
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use once_cell::unsync::OnceCell;
+use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
@@ -729,15 +730,39 @@ impl Repo {
         Ok(Snapshot { mode, data })
     }
     pub fn tree_snapshot(&self, path: &str, overlay: bool) -> Result<Option<Snapshot>> {
+        if !overlay && !self.base_head_exists()? {
+            return self.indexed(path, false);
+        }
+        self.head_tree_snapshot(path, overlay, false)
+    }
+    pub fn committed_snapshot(&self, path: &str, overlay: bool) -> Result<Option<Snapshot>> {
+        if overlay {
+            if self.head(true)?.is_none() {
+                return Ok(None);
+            }
+        } else if !self.base_head_exists()? {
+            return Ok(None);
+        }
+        self.head_tree_snapshot(path, overlay, true)
+    }
+    pub fn is_committed(&self, path: &str, value: &Snapshot) -> Result<bool> {
+        Ok(
+            self.committed_snapshot(path, false)?.as_ref() == Some(value)
+                || self.committed_snapshot(path, true)?.as_ref() == Some(value),
+        )
+    }
+    fn head_tree_snapshot(
+        &self,
+        path: &str,
+        overlay: bool,
+        allow_non_blob: bool,
+    ) -> Result<Option<Snapshot>> {
         let bytes = if overlay {
             if self.head(true)?.is_none() {
                 return Ok(None);
             }
             self.overlay(["ls-tree", "-z", "HEAD", "--", path])?
         } else {
-            if !self.base_head_exists()? {
-                return self.indexed(path, false);
-            }
             self.base_tree_entry(path)?
         };
         // Empty stdout is an absent base path. An empty record is malformed.
@@ -761,10 +786,13 @@ impl Repo {
         let mut fields = str::from_utf8(git::fields(record, invalid)?.0)?.split_whitespace();
         let mode = fields.next().context(missing_mode)?;
         let kind = fields.next();
-        if kind == Some("tree") && (overlay || self.file_or_directory(path)) {
+        if kind == Some("tree") && (overlay || allow_non_blob || self.file_or_directory(path)) {
             return Ok(None);
         }
         if kind != Some("blob") {
+            if allow_non_blob {
+                return Ok(None);
+            }
             if overlay {
                 bail!("not a blob at {path:?}");
             }
@@ -848,7 +876,7 @@ impl Repo {
     pub fn rescue_staged(&self, path: &str, replacement: Option<&Snapshot>) -> Result<()> {
         if let Some(saved) = self.indexed(path, true)?
             && replacement != Some(&saved)
-            && self.tree_snapshot(path, true)?.as_ref() != Some(&saved)
+            && !self.is_committed(path, &saved)?
         {
             self.rescue(path, &saved)?;
         }
@@ -1100,12 +1128,14 @@ impl Repo {
                         "special"
                     },
                     &format!("{:06o}", meta.permissions().mode()),
+                    None,
                 )?;
                 fs::rename(&absolute, &destination)?;
                 eprintln!("rescued {path:?} to {}", destination.display());
             } else if let Some(current) = read_snapshot(&absolute)?
                 && Some(&current) != value
                 && Some(&current) != saved
+                && !self.is_committed(path, &current)?
             {
                 self.rescue(path, &current)?;
             }
@@ -1137,7 +1167,6 @@ impl Repo {
         let directory = self.backup_dir()?;
         atomic_write(&directory.join("path"), path.as_bytes())?;
         // Store links as bytes, never as a live symlink into a user's tree.
-        write_json(&directory.join("snapshot.json"), value)?;
         atomic_write(&directory.join("content"), &value.data)?;
         recovery_metadata(
             &directory,
@@ -1145,12 +1174,16 @@ impl Repo {
             "replaced local content",
             value.file_type(),
             &value.mode,
+            Some(&value.data),
         )?;
         eprintln!("backed up {path:?} to {}", directory.display());
         Ok(())
     }
 }
 
+pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(bytes))
+}
 pub fn unix_seconds() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1163,9 +1196,10 @@ fn recovery_metadata(
     reason: &str,
     original_type: &str,
     original_mode: &str,
+    content: Option<&[u8]>,
 ) -> Result<()> {
     let timestamp = unix_seconds()?;
-    let recovery = serde_json::json!({
+    let mut recovery = serde_json::json!({
         "timestamp_unix": timestamp,
         "original_path": original_path,
         "reason": reason,
@@ -1173,6 +1207,12 @@ fn recovery_metadata(
         "original_mode": original_mode,
         "content_location": "content",
     });
+    if let Some(bytes) = content
+        && let Some(object) = recovery.as_object_mut()
+    {
+        object.insert("content_bytes".into(), (bytes.len() as u64).into());
+        object.insert("content_sha256".into(), sha256_hex(bytes).into());
+    }
     atomic_write(
         &directory.join("recovery.json"),
         &serde_json::to_vec_pretty(&recovery)?,

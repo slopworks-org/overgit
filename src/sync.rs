@@ -605,13 +605,15 @@ fn apply_plans_inner(
                 crate::say!("hid {path:?}");
             }
             Action::Drop => {
+                let staged = repo.indexed(&path, true)?;
                 repo.rescue_staged(&path, None)?;
                 manifest.entries.remove(&path);
                 repo.unstage_path(&path)?;
                 repo.skip(&path, false)?;
-                repo.replace(&path, None, None, false)?;
+                repo.replace(&path, None, staged.as_ref(), false)?;
             }
             Action::Update(entry, value) => {
+                let staged = repo.indexed(&path, true)?;
                 repo.rescue_staged(&path, value.as_ref())?;
                 repo.skip(&path, true)?;
                 if let Some(value) = &value {
@@ -619,14 +621,15 @@ fn apply_plans_inner(
                 } else {
                     repo.unstage_path(&path)?;
                 }
-                repo.replace(&path, value.as_ref(), None, false)?;
+                repo.replace(&path, value.as_ref(), staged.as_ref(), false)?;
                 manifest.entries.insert(path.clone(), entry);
                 crate::say!("synced {path:?}");
             }
             Action::Pending(_, markers) => {
                 repo.skip(&path, true)?;
                 if let Some(markers) = markers {
-                    repo.replace(&path, Some(&markers), None, false)?;
+                    let staged = repo.indexed(&path, true)?;
+                    repo.replace(&path, Some(&markers), staged.as_ref(), false)?;
                 }
                 eprintln!(
                     "decision pending {path:?}; edit and resolve, or use --keep / --take-upstream"
@@ -776,11 +779,13 @@ fn rescue_resolution(
     path: &str,
     pending: &Pending,
     value: Option<&Snapshot>,
+    staged: Option<&Snapshot>,
 ) -> Result<()> {
     let current = repo.work(path)?;
     if Some(&pending.ours) != value
+        && Some(&pending.ours) != staged
         && current.as_ref() != Some(&pending.ours)
-        && repo.tree_snapshot(path, true)?.as_ref() != Some(&pending.ours)
+        && !repo.is_committed(path, &pending.ours)?
     {
         repo.rescue(path, &pending.ours)?;
     }
@@ -863,6 +868,7 @@ pub fn resolve(repo: &Repo, paths: &[String], decision: Option<&str>, force: boo
         if hidden {
             value = None;
         }
+        let staged = repo.indexed(&path, true)?;
         repo.rescue_staged(&path, value.as_ref())?;
         if drop {
             manifest.entries.remove(&path);
@@ -879,8 +885,8 @@ pub fn resolve(repo: &Repo, paths: &[String], decision: Option<&str>, force: boo
             }
             repo.skip(&path, true)?;
         }
-        rescue_resolution(repo, &path, &pending, value.as_ref())?;
-        repo.replace(&path, value.as_ref(), None, false)?;
+        rescue_resolution(repo, &path, &pending, value.as_ref(), staged.as_ref())?;
+        repo.replace(&path, value.as_ref(), staged.as_ref(), false)?;
         if hidden {
             repo.prune_masked(&manifest, &path)?;
         }

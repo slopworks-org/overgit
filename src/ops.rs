@@ -530,7 +530,7 @@ fn staged_base_paths(repo: &Repo, base_head_exists: bool) -> Result<BTreeSet<Str
 struct RemovalPlan {
     path: String,
     value: Option<Snapshot>,
-    saved: Option<Snapshot>,
+    base_head_saved: Option<Snapshot>,
     keep: bool,
 }
 
@@ -601,15 +601,13 @@ fn build_removal_plans(
         } else {
             manifest.entries.remove(&path);
         }
-        let saved = overlay_staged.or_else(|| {
-            (base_head_exists && !staged_base.contains(&path))
-                .then_some(base)
-                .flatten()
-        });
+        let base_head_saved = (base_head_exists && !staged_base.contains(&path))
+            .then_some(base)
+            .flatten();
         plans.push(RemovalPlan {
             path,
             value,
-            saved,
+            base_head_saved,
             keep,
         });
     }
@@ -634,6 +632,7 @@ pub fn remove(
         return Ok(0);
     }
     let repo = &repo.with_layout(repo.managed_files(&previous)?.keys().chain(&paths));
+    let planned_base_head = repo.head(false)?;
     let indexed = repo.index(true)?;
     let mut plans = build_removal_plans(
         repo,
@@ -654,19 +653,22 @@ pub fn remove(
             .map(|plan| plan.path.as_str())
             .partition(|path| managed.contains_key(*path));
         repo.skip_many(hide, true)?;
+        let live_indexed = repo.index(true)?;
+        let base_head_unchanged = repo.head(false)? == planned_base_head;
         for plan in &plans {
-            if indexed.contains_key(&plan.path) {
-                repo.restage(&plan.path, None)?;
-            }
+            let unstaged = if live_indexed.contains_key(&plan.path) {
+                repo.restage(&plan.path, None)?
+            } else {
+                None
+            };
             if !plan.keep {
+                let saved = unstaged.as_ref().or_else(|| {
+                    base_head_unchanged
+                        .then_some(plan.base_head_saved.as_ref())
+                        .flatten()
+                });
                 let mask = if restore { &previous } else { &manifest };
-                repo.replace_managed(
-                    mask,
-                    &plan.path,
-                    plan.value.as_ref(),
-                    plan.saved.as_ref(),
-                    force,
-                )?;
+                repo.replace_managed(mask, &plan.path, plan.value.as_ref(), saved, force)?;
             }
         }
         repo.skip_many(unhide, false)?;
@@ -808,6 +810,7 @@ pub fn reconcile(repo: &Repo, dry_run: bool, force: bool) -> Result<bool> {
         &manifest,
         &repo.managed_files(&manifest)?,
         Some((dry_run, force)),
+        true,
     )
 }
 /// Pull supplies the exact layout already protected by its installation journal.
@@ -815,9 +818,10 @@ pub fn reconcile_pull(
     repo: &Repo,
     manifest: &Manifest,
     managed: &std::collections::BTreeMap<String, Kind>,
+    trust_overlay_head: bool,
 ) -> Result<bool> {
     repo.assert_idle()?;
-    mount(repo, manifest, managed, None)
+    mount(repo, manifest, managed, None, trust_overlay_head)
 }
 /// No filters run while proving the clean prefix. Every file from the first
 /// discrepancy onward gets the ordinary live planning and backup decisions.
@@ -868,6 +872,7 @@ fn mount(
     manifest: &Manifest,
     managed: &std::collections::BTreeMap<String, Kind>,
     options: Option<(bool, bool)>,
+    trust_overlay_head: bool,
 ) -> Result<bool> {
     let (dry_run, force) = options.unwrap_or_default();
     let repo = &repo.with_layout(managed.keys());
@@ -944,12 +949,13 @@ fn mount(
         repo.protect(&text)?;
         repo.skip_many(managed.keys().map(String::as_str), true)?;
         for (path, value, base) in &plans {
-            repo.replace_managed(
+            repo.replace_managed_with_head_policy(
                 manifest,
                 path,
                 value.as_ref(),
                 base.as_ref(),
                 force && !needs_journal,
+                trust_overlay_head,
             )?;
             crate::say!("applied {path:?}");
         }

@@ -271,6 +271,50 @@ fn metadata_label(path: &str) -> bool {
         )
         || path.starts_with("sharedindex.")
 }
+fn load_snapshot(path: &Path) -> Result<(Metadata, Snapshot)> {
+    let meta = metadata(path)?;
+    let has_snapshot_json = expected_entry(&path.join("snapshot.json"), false)?;
+    validate_snapshot_metadata(&meta, has_snapshot_json)?;
+    let content = plain(&path.join("content"), None)?;
+    if let Some(expected) = meta.content_bytes {
+        ensure!(
+            content.len() as u64 == expected,
+            "content byte length disagrees with recovery metadata"
+        );
+    }
+    if let Some(expected) = &meta.content_sha256 {
+        ensure!(
+            crate::repo::sha256_hex(&content) == *expected,
+            "content checksum disagrees with recovery metadata"
+        );
+    }
+    let snapshot = if has_snapshot_json {
+        let snapshot: Snapshot =
+            serde_json::from_slice(&plain(&path.join("snapshot.json"), None)?)?;
+        snapshot.validate()?;
+        ensure!(
+            snapshot.data == content,
+            "snapshot and content bytes disagree"
+        );
+        ensure!(
+            meta.original_type == snapshot.file_type() && meta.original_mode == snapshot.mode,
+            "snapshot type or mode disagrees with recovery metadata"
+        );
+        snapshot
+    } else {
+        let snapshot = Snapshot {
+            mode: meta.original_mode.clone(),
+            data: content,
+        };
+        snapshot.validate()?;
+        ensure!(
+            meta.original_type == snapshot.file_type(),
+            "snapshot type disagrees with recovery metadata"
+        );
+        snapshot
+    };
+    Ok((meta, snapshot))
+}
 impl Backup {
     fn archive(&self) -> Result<(PathBuf, Option<String>, Value)> {
         if matches!(self.kind, Format::Directory) {
@@ -284,48 +328,7 @@ impl Backup {
     fn select(&self, relative: Option<&str>) -> Result<Selected> {
         let (original, snapshot, details) = if matches!(self.kind, Format::Snapshot) {
             ensure!(relative.is_none(), "snapshot entries do not accept --path");
-            let meta = metadata(&self.path)?;
-            let has_snapshot_json = expected_entry(&self.path.join("snapshot.json"), false)?;
-            validate_snapshot_metadata(&meta, has_snapshot_json)?;
-            let content = plain(&self.path.join("content"), None)?;
-            if let Some(expected) = meta.content_bytes {
-                ensure!(
-                    content.len() as u64 == expected,
-                    "content byte length disagrees with recovery metadata"
-                );
-            }
-            if let Some(expected) = &meta.content_sha256 {
-                ensure!(
-                    crate::repo::sha256_hex(&content) == *expected,
-                    "content checksum disagrees with recovery metadata"
-                );
-            }
-            let snapshot = if has_snapshot_json {
-                let snapshot: Snapshot =
-                    serde_json::from_slice(&plain(&self.path.join("snapshot.json"), None)?)?;
-                snapshot.validate()?;
-                ensure!(
-                    snapshot.data == content,
-                    "snapshot and content bytes disagree"
-                );
-                ensure!(
-                    meta.original_type == snapshot.file_type()
-                        && meta.original_mode == snapshot.mode,
-                    "snapshot type or mode disagrees with recovery metadata"
-                );
-                snapshot
-            } else {
-                let snapshot = Snapshot {
-                    mode: meta.original_mode.clone(),
-                    data: content,
-                };
-                snapshot.validate()?;
-                ensure!(
-                    meta.original_type == snapshot.file_type(),
-                    "snapshot type disagrees with recovery metadata"
-                );
-                snapshot
-            };
+            let (meta, snapshot) = load_snapshot(&self.path)?;
             (
                 meta.original_path,
                 snapshot,
@@ -575,11 +578,13 @@ pub(crate) fn prune(
         }
     }
 
-    let (recognized, skipped) = inventory_backups(repo, &directory)?;
-    let (deleted, kept_count) = if requested.is_empty() {
-        select_bulk_prune(recognized, older_than_secs, keep_last, all)?
+    let (deleted, kept_count, skipped) = if requested.is_empty() {
+        let (recognized, skipped) = inventory_backups(repo, &directory)?;
+        let (deleted, kept_count) = select_bulk_prune(recognized, older_than_secs, keep_last, all)?;
+        (deleted, kept_count, skipped)
     } else {
-        select_by_id(&requested, recognized, &skipped)?
+        let (deleted, kept_count) = select_by_id(repo, &directory, &requested)?;
+        (deleted, kept_count, Vec::new())
     };
     let reclaimed_bytes = deleted
         .iter()
@@ -633,21 +638,30 @@ fn inventory_backups(
 }
 
 fn select_by_id(
+    repo: &Repo,
+    directory: &Path,
     requested: &[&str],
-    mut recognized: Vec<PruneCandidate>,
-    skipped: &[SkippedEntry],
 ) -> Result<(Vec<PruneCandidate>, usize)> {
+    let mut names = BTreeSet::new();
+    let mut total_entries = 0usize;
+    for item in crate::repo::optional(fs::read_dir(directory))?
+        .into_iter()
+        .flatten()
+    {
+        let item = item?;
+        total_entries += 1;
+        if let Ok(name) = item.file_name().into_string() {
+            names.insert(name);
+        }
+    }
     let mut deleted = Vec::with_capacity(requested.len());
     for &id in requested {
-        if let Some(entry) = skipped.iter().find(|entry| entry.id == id) {
-            bail!("{}", entry.error);
-        }
-        let Some(pos) = recognized.iter().position(|entry| entry.id == id) else {
-            bail!("recovery entry {id:?} was not found");
-        };
-        deleted.push(recognized.remove(pos));
+        ensure!(names.contains(id), "recovery entry {id:?} was not found");
+        deleted.push(inspect_prune_candidate(repo, id)?);
     }
-    Ok((deleted, recognized.len()))
+    deleted.sort_by(|a, b| a.id.cmp(&b.id));
+    let kept_count = total_entries.saturating_sub(deleted.len());
+    Ok((deleted, kept_count))
 }
 
 fn select_bulk_prune(
@@ -772,12 +786,7 @@ fn inspect_prune_candidate(repo: &Repo, id: &str) -> Result<PruneCandidate> {
 
 fn entry_timestamp(backup: &Backup) -> Result<u64> {
     match backup.kind {
-        Format::Snapshot => {
-            let meta = metadata(&backup.path)?;
-            let has_snapshot_json = expected_entry(&backup.path.join("snapshot.json"), false)?;
-            validate_snapshot_metadata(&meta, has_snapshot_json)?;
-            Ok(meta.timestamp_unix)
-        }
+        Format::Snapshot => Ok(load_snapshot(&backup.path)?.0.timestamp_unix),
         Format::Directory => Ok(directory_metadata(&backup.path)?.timestamp_unix),
         Format::PullArchive => {
             #[derive(Deserialize)]

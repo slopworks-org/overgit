@@ -605,16 +605,14 @@ fn apply_plans_inner(
                 crate::say!("hid {path:?}");
             }
             Action::Drop => {
-                let staged = repo.indexed(&path, true)?;
-                repo.rescue_staged(&path, None)?;
+                let staged = repo.rescue_staged(&path, None)?;
                 manifest.entries.remove(&path);
                 repo.unstage_path(&path)?;
                 repo.skip(&path, false)?;
                 repo.replace(&path, None, staged.as_ref(), false)?;
             }
             Action::Update(entry, value) => {
-                let staged = repo.indexed(&path, true)?;
-                repo.rescue_staged(&path, value.as_ref())?;
+                let staged = repo.rescue_staged(&path, value.as_ref())?;
                 repo.skip(&path, true)?;
                 if let Some(value) = &value {
                     repo.stage(&path, value)?;
@@ -868,8 +866,7 @@ pub fn resolve(repo: &Repo, paths: &[String], decision: Option<&str>, force: boo
         if hidden {
             value = None;
         }
-        let staged = repo.indexed(&path, true)?;
-        repo.rescue_staged(&path, value.as_ref())?;
+        let staged = repo.rescue_staged(&path, value.as_ref())?;
         if drop {
             manifest.entries.remove(&path);
             repo.unstage_path(&path)?;

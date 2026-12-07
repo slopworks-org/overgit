@@ -746,9 +746,18 @@ impl Repo {
         self.head_tree_snapshot(path, overlay, true)
     }
     pub fn is_committed(&self, path: &str, value: &Snapshot) -> Result<bool> {
+        self.is_committed_with_overlay(path, value, true)
+    }
+    fn is_committed_with_overlay(
+        &self,
+        path: &str,
+        value: &Snapshot,
+        trust_overlay_head: bool,
+    ) -> Result<bool> {
         Ok(
             self.committed_snapshot(path, false)?.as_ref() == Some(value)
-                || self.committed_snapshot(path, true)?.as_ref() == Some(value),
+                || (trust_overlay_head
+                    && self.committed_snapshot(path, true)?.as_ref() == Some(value)),
         )
     }
     fn head_tree_snapshot(
@@ -873,21 +882,27 @@ impl Repo {
             Some(data),
         )
     }
-    pub fn rescue_staged(&self, path: &str, replacement: Option<&Snapshot>) -> Result<()> {
-        if let Some(saved) = self.indexed(path, true)?
-            && replacement != Some(&saved)
-            && !self.is_committed(path, &saved)?
+    pub fn rescue_staged(
+        &self,
+        path: &str,
+        replacement: Option<&Snapshot>,
+    ) -> Result<Option<Snapshot>> {
+        let saved = self.indexed(path, true)?;
+        if let Some(saved) = &saved
+            && replacement != Some(saved)
+            && !self.is_committed(path, saved)?
         {
-            self.rescue(path, &saved)?;
+            self.rescue(path, saved)?;
         }
-        Ok(())
+        Ok(saved)
     }
-    pub fn restage(&self, path: &str, replacement: Option<&Snapshot>) -> Result<()> {
-        self.rescue_staged(path, replacement)?;
+    pub fn restage(&self, path: &str, replacement: Option<&Snapshot>) -> Result<Option<Snapshot>> {
+        let saved = self.rescue_staged(path, replacement)?;
         match replacement {
-            Some(value) => self.stage(path, value),
-            None => self.unstage_path(path),
+            Some(value) => self.stage(path, value)?,
+            None => self.unstage_path(path)?,
         }
+        Ok(saved)
     }
     pub fn stage(&self, path: &str, value: &Snapshot) -> Result<()> {
         value.validate()?;
@@ -1082,7 +1097,18 @@ impl Repo {
         saved: Option<&Snapshot>,
         force: bool,
     ) -> Result<()> {
-        self.replace(path, value, saved, force)?;
+        self.replace_managed_with_head_policy(manifest, path, value, saved, force, true)
+    }
+    pub fn replace_managed_with_head_policy(
+        &self,
+        manifest: &Manifest,
+        path: &str,
+        value: Option<&Snapshot>,
+        saved: Option<&Snapshot>,
+        force: bool,
+        trust_overlay_head: bool,
+    ) -> Result<()> {
+        self.replace_with_head_policy(path, value, saved, force, trust_overlay_head)?;
         if value.is_none() {
             self.prune_masked(manifest, path)?;
         }
@@ -1100,6 +1126,16 @@ impl Repo {
         value: Option<&Snapshot>,
         saved: Option<&Snapshot>,
         force: bool,
+    ) -> Result<()> {
+        self.replace_with_head_policy(path, value, saved, force, true)
+    }
+    fn replace_with_head_policy(
+        &self,
+        path: &str,
+        value: Option<&Snapshot>,
+        saved: Option<&Snapshot>,
+        force: bool,
+        trust_overlay_head: bool,
     ) -> Result<()> {
         if value.is_none() && self.masked_leaf(path)? {
             return Ok(());
@@ -1135,7 +1171,7 @@ impl Repo {
             } else if let Some(current) = read_snapshot(&absolute)?
                 && Some(&current) != value
                 && Some(&current) != saved
-                && !self.is_committed(path, &current)?
+                && !self.is_committed_with_overlay(path, &current, trust_overlay_head)?
             {
                 self.rescue(path, &current)?;
             }

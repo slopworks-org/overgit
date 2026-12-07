@@ -549,26 +549,11 @@ mod tests {
         crate::support::git_ok(root, "config user.email test@example.com");
         fs::write(root.join("staged_base"), b"unborn base bytes\n").unwrap();
         crate::support::git_ok(root, "add staged_base");
-        std::process::Command::new(env!("CARGO_BIN_EXE_overgit"))
-            .current_dir(root)
-            .arg("init")
-            .output()
-            .unwrap()
-            .assert_success();
+        crate::support::cli(root, "init").assert_success();
         fs::write(root.join("note"), b"v1\n").unwrap();
-        std::process::Command::new(env!("CARGO_BIN_EXE_overgit"))
-            .current_dir(root)
-            .args(["add", "note"])
-            .output()
-            .unwrap()
-            .assert_success();
+        crate::support::cli(root, "add note").assert_success();
         fs::write(root.join("note"), b"v2\n").unwrap();
-        std::process::Command::new(env!("CARGO_BIN_EXE_overgit"))
-            .current_dir(root)
-            .args(["add", "--force", "note"])
-            .output()
-            .unwrap()
-            .assert_success();
+        crate::support::cli(root, "add --force note").assert_success();
         let backups = root.join(".overgit/local/backups");
         let id = fs::read_dir(&backups)
             .unwrap()
@@ -580,11 +565,7 @@ mod tests {
             .unwrap()
             .to_owned();
         let before = fs::read_dir(&backups).unwrap().count();
-        std::process::Command::new(env!("CARGO_BIN_EXE_overgit"))
-            .current_dir(root)
-            .args(["recovery", "restore", &id, "--to", "staged_base"])
-            .output()
-            .unwrap()
+        crate::support::cli(root, &["recovery", "restore", &id, "--to", "staged_base"])
             .assert_success();
         assert_eq!(fs::read_dir(&backups).unwrap().count(), before + 1);
     }
@@ -1061,5 +1042,123 @@ mod tests {
         assert_eq!(pruned["skipped"].as_array().unwrap().len(), 1);
         assert_eq!(pruned["skipped"][0]["id"], id);
         assert!(dir.exists());
+    }
+
+    #[test]
+    fn recovery_prune_validates_snapshot_payloads_and_legacy_json() {
+        let sandbox = Sandbox::new(&[("f", b"base\n")]).initialized();
+
+        // 1. New-format snapshot with tampered content (SHA-256 / byte length mismatch) is skipped.
+        let tampered_id = sandbox.backup("f", b"original payload\n", b"current\n");
+        let tampered_content = sandbox.entry(&tampered_id).join("content");
+        let tampered_bytes = b"tampered!\n";
+        fs::write(&tampered_content, tampered_bytes).unwrap();
+
+        // 2. Legacy snapshot with malformed snapshot.json is skipped.
+        let legacy_id = "legacy-malformed-json";
+        let legacy_dir = sandbox.entry(legacy_id);
+        fs::create_dir_all(&legacy_dir).unwrap();
+        let legacy_bytes = b"legacy content bytes\n";
+        fs::write(legacy_dir.join("path"), b"f").unwrap();
+        fs::write(legacy_dir.join("content"), legacy_bytes).unwrap();
+        fs::write(legacy_dir.join("snapshot.json"), b"{not valid json").unwrap();
+        fs::write(
+            legacy_dir.join("recovery.json"),
+            serde_json::to_vec(&serde_json::json!({
+                "timestamp_unix": 1_700_000_000u64,
+                "original_path": "f",
+                "reason": "replaced local content",
+                "original_type": "file",
+                "original_mode": "100644",
+                "content_location": "content",
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        for bad in [&tampered_id, legacy_id] {
+            sandbox.cli(&["recovery", "prune", "--id", bad], 1);
+        }
+
+        let pruned = sandbox
+            .cli(&["recovery", "prune", "--all", "--porcelain"], 0)
+            .json();
+        assert_eq!(pruned["result"], "unchanged");
+        assert!(pruned["deleted"].as_array().unwrap().is_empty());
+        assert_eq!(pruned["skipped"].as_array().unwrap().len(), 2);
+        assert!(row(&pruned["skipped"], &serde_json::json!({"id": tampered_id})).is_some());
+        assert!(row(&pruned["skipped"], &serde_json::json!({"id": legacy_id})).is_some());
+        assert_eq!(fs::read(&tampered_content).unwrap(), tampered_bytes);
+        assert_eq!(fs::read(legacy_dir.join("content")).unwrap(), legacy_bytes);
+    }
+
+    #[test]
+    fn history_rewriting_pull_rescues_displaced_files_while_fast_forward_does_not() {
+        let sandbox = Sandbox::new(&[
+            ("base", b"base\n"),
+            ("ff_whiteout", b"ff base\n"),
+            ("whiteout_base", b"base whiteout\n"),
+        ]);
+        let remote = sandbox.init_remote();
+        sandbox.own_file("ff_dropped", b"ff bytes\n");
+        sandbox.own_file("ff_rewritten", b"ff v1\n");
+        sandbox.own_file("ff_whiteout", b"ff override\n");
+        sandbox.run("commit -m 'seed ff files'");
+        sandbox.run("push -u origin main");
+        let other = sandbox.clone_overlay(&remote);
+
+        // Normal fast-forward pull dropping, rewriting, and whiteout-deleting owned files creates zero backups.
+        sandbox.run("rm ff_dropped");
+        sandbox.own_file("ff_rewritten", b"ff v2\n");
+        sandbox.run("rm ff_whiteout");
+        sandbox.run("commit -m 'ff changes'");
+        sandbox.run("push");
+        crate::support::cli_code(&other, "pull --ff-only", 0);
+        assert!(!other.join("ff_dropped").exists());
+        crate::support::assert_file(&other, "ff_rewritten", b"ff v2\n");
+        assert!(!other.join("ff_whiteout").exists());
+        assert!(!other.join(".overgit/local/backups").exists());
+
+        // Upstream adds/overrides owned files, downstream pulls them, then upstream rewrites history
+        // releasing one, rewriting one in place, and turning one into a whiteout.
+        let before_rewrite = String::from_utf8(sandbox.overlay("rev-parse HEAD")).unwrap();
+        sandbox.own_file("displaced", b"displaced bytes\n");
+        sandbox.own_file("rewritten", b"rewritten v1\n");
+        sandbox.own_file("whiteout_base", b"override v1\n");
+        sandbox.run("commit -m 'add displaced files'");
+        sandbox.run("push");
+        crate::support::cli_code(&other, "pull --ff-only", 0);
+        crate::support::assert_file(&other, "displaced", b"displaced bytes\n");
+        crate::support::assert_file(&other, "rewritten", b"rewritten v1\n");
+        crate::support::assert_file(&other, "whiteout_base", b"override v1\n");
+        assert!(!other.join(".overgit/local/backups").exists());
+
+        sandbox.overlay(&["reset", "--hard", before_rewrite.trim()]);
+        sandbox.git(&["update-index", "--no-skip-worktree", "whiteout_base"]);
+        sandbox.run("apply --force");
+        sandbox.write("whiteout_base", b"base whiteout\n");
+        sandbox.own_file("rewritten", b"rewritten v2\n");
+        sandbox.run("rm whiteout_base");
+        sandbox.own_file("kept", b"kept bytes\n");
+        sandbox.run("commit -m 'rewrite history'");
+        sandbox.run("push --force");
+
+        crate::support::cli_code(&other, "pull --rebase", 0);
+        assert!(!other.join("displaced").exists());
+        crate::support::assert_file(&other, "rewritten", b"rewritten v2\n");
+        assert!(!other.join("whiteout_base").exists());
+        crate::support::assert_file(&other, "kept", b"kept bytes\n");
+        assert_eq!(
+            backups_for_path(&other, "displaced"),
+            vec![b"displaced bytes\n".to_vec()]
+        );
+        assert_eq!(
+            backups_for_path(&other, "rewritten"),
+            vec![b"rewritten v1\n".to_vec()]
+        );
+        assert_eq!(
+            backups_for_path(&other, "whiteout_base"),
+            vec![b"override v1\n".to_vec()]
+        );
     }
 }

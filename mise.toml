@@ -16,3 +16,22 @@ run = "cargo clippy --workspace --all-targets --locked -- -D warnings"
 [tasks.check]
 description = "Run the CI and pre-commit checks"
 run = [{ task = "fmt" }, { task = "test" }, { task = "clippy" }]
+
+[tasks.mutants]
+description = "Run full mutation tests locally (pass extra cargo-mutants flags after --)"
+tools = { "cargo:cargo-mutants" = "27.1.0", "github:nextest-rs/nextest" = "cargo-nextest-0.9.151" }
+run = "cargo mutants"
+
+[tasks.mutants-diff]
+description = "Run mutation tests on Rust changes relative to origin/main (override with MUTANTS_BASE)"
+tools = { "cargo:cargo-mutants" = "27.1.0", "github:nextest-rs/nextest" = "cargo-nextest-0.9.151" }
+run = '''
+#!/usr/bin/env bash
+set -euo pipefail
+base="${MUTANTS_BASE:-origin/main}"
+merge_base="$(git merge-base "$base" HEAD)"
+diff_file="$(mktemp "${TMPDIR:-/tmp}/overgit-mutants-diff.XXXXXX")"
+trap 'rm -f "$diff_file"' EXIT
+git diff --no-ext-diff --no-color --src-prefix=a/ --dst-prefix=b/ "$merge_base" -- src > "$diff_file"
+cargo mutants --in-diff "$diff_file" "$@"
+'''

@@ -1,0 +1,34 @@
+# cargo-mutants configuration for local runs (`mise run mutants`, `mise run mutants-diff`)
+# and PR diff checks in CI. Schema: `cargo mutants --emit-schema config`.
+
+# Run tests with cargo-nextest for parallel integration binaries, fail-fast,
+# per-test slow-timeout, leak detection, and Linux memory limits (.config/nextest.toml).
+test_tool = "nextest"
+
+# Write mutation reports inside target/ so the repository root stays clean.
+output = "target/mutants"
+
+# Avoid copying the full target/ directory for each mutant worker.
+copy_target = false
+
+# Disable rustc lints when building mutants so workspace lints (e.g. unused_must_use = "deny")
+# do not turn valid mutants into unviable builds.
+cap_lints = true
+
+# Timeout multipliers relative to the baseline build/test run, plus a floor.
+timeout_multiplier = 3.0
+build_timeout_multiplier = 3.0
+minimum_test_timeout = 30.0
+
+# Exclude low-signal formatting boilerplate.
+exclude_re = [
+    "<impl (?:(?:std|core)::)?fmt::(?:Debug|Display) for [^>]+>::fmt",
+    "<impl (?:(?:std|core)::)?fmt::(?:LowerHex|UpperHex|Binary|Octal) for [^>]+>::fmt",
+]
+
+# Skip capacity-only preallocation calls that do not change observable behavior.
+skip_calls = [
+    "with_capacity",
+    "reserve",
+    "reserve_exact",
+]

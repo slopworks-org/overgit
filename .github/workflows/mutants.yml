@@ -1,0 +1,105 @@
+name: Mutation tests
+
+on:
+  pull_request:
+    branches: [main]
+
+concurrency:
+  group: mutants-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  mutants-diff:
+    name: Mutation diff
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check for Rust source changes
+        id: diff
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          merge_base="$(git merge-base "$BASE_SHA" HEAD)"
+          changed="$(git diff --name-only "$merge_base" HEAD -- ':(glob)src/**/*.rs')"
+          if [ -n "$changed" ]; then
+            echo "has_rust_changes=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "has_rust_changes=false" >> "$GITHUB_OUTPUT"
+            echo "No Rust source files changed under \`src/\`; skipped mutation testing." >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+      - uses: jdx/mise-action@3277a0f272901982804abc53abd93520db809be4 # v5.4.0
+        if: steps.diff.outputs.has_rust_changes == 'true'
+        with:
+          version: 2026.9.15
+
+      - name: Run mutation tests on PR diff
+        if: steps.diff.outputs.has_rust_changes == 'true'
+        env:
+          CARGO_INCREMENTAL: "1"
+          GITHUB_TOKEN: ${{ github.token }}
+          MUTANTS_BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set +e
+          mise run mutants-diff -- --annotations=github --no-times
+          status=$?
+          set -e
+
+          out_dir="target/mutants/mutants.out"
+          if [ -d "$out_dir" ]; then
+            count_lines() {
+              [ -f "$1" ] && awk 'NF { n++ } END { print n + 0 }' "$1" || echo 0
+            }
+            caught="$(count_lines "$out_dir/caught.txt")"
+            missed="$(count_lines "$out_dir/missed.txt")"
+            timeout="$(count_lines "$out_dir/timeout.txt")"
+            unviable="$(count_lines "$out_dir/unviable.txt")"
+
+            {
+              echo "### Mutation test summary (PR diff)"
+              echo ""
+              echo "| Outcome | Count |"
+              echo "| --- | ---: |"
+              echo "| Caught | $caught |"
+              echo "| Missed | $missed |"
+              echo "| Timeout | $timeout |"
+              echo "| Unviable | $unviable |"
+              if [ "$missed" -gt 0 ]; then
+                echo ""
+                echo "#### Missed mutants"
+                echo '```text'
+                cat "$out_dir/missed.txt"
+                echo '```'
+              fi
+              if [ "$timeout" -gt 0 ]; then
+                echo ""
+                echo "#### Timed out mutants"
+                echo '```text'
+                cat "$out_dir/timeout.txt"
+                echo '```'
+              fi
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+
+          # Exit codes: 0 = all caught, 2 = missed mutants, 3 = timeouts.
+          # Report findings non-blockingly, but still fail on tool or baseline errors.
+          case "$status" in
+            0|2|3) exit 0 ;;
+            *) exit "$status" ;;
+          esac
+
+      - name: Upload mutation test results
+        if: always() && steps.diff.outputs.has_rust_changes == 'true'
+        uses: actions/upload-artifact@v7
+        with:
+          name: mutants-out
+          path: target/mutants/mutants.out
+          if-no-files-found: ignore
+          retention-days: 14

@@ -32,6 +32,6 @@ base="${MUTANTS_BASE:-origin/main}"
 merge_base="$(git merge-base "$base" HEAD)"
 diff_file="$(mktemp "${TMPDIR:-/tmp}/overgit-mutants-diff.XXXXXX")"
 trap 'rm -f "$diff_file"' EXIT
-git diff --no-ext-diff --no-color --src-prefix=a/ --dst-prefix=b/ "$merge_base" -- src > "$diff_file"
+git -c core.quotePath=false diff --no-ext-diff --no-color --src-prefix=a/ --dst-prefix=b/ "$merge_base" -- src > "$diff_file"
 cargo mutants --in-diff "$diff_file" "$@"
 '''

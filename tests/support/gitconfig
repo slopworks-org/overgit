@@ -1,0 +1,6 @@
+[maintenance]
+	auto = false
+	autoDetach = false
+[gc]
+	auto = 0
+	autoDetach = false

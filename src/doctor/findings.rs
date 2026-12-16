@@ -90,6 +90,12 @@ diagnostics! {
     DETACH_MARKER_STALE: WARNING, "detach-marker-stale",
         "detach marker remains although worktree, flags and excludes are mounted",
         "inspect the marker, then use attach to confirm and clear it";
+    EXTERNAL_OVERLAY_WORKTREE: WARNING, "external-overlay-worktree",
+        "external Git worktree checked out .overgit/ directly instead of mounting onto the base worktree",
+        "remove the misplaced .overgit/ checkout or recreate the worktree with `overgit worktree add` (or `overgit clone`)";
+    LEGACY_OVERLAY_GITDIR: REPAIR, "legacy-overlay-gitdir",
+        "overlay uses legacy .overgit/.git layout that external multi-repo tools may treat as a nested repository",
+        FIX;
     MANIFEST_INVALID: REPAIR, "manifest-invalid",
         "working manifest is missing or invalid",
         "run doctor --fix to try valid index and HEAD copies; --rebuild explicitly infers ownership if no copy survives";
@@ -117,12 +123,15 @@ diagnostics! {
     OVERLAY_EXCLUDE_DRIFT: REPAIR, "overlay-exclude-drift",
         "overlay metadata exclude patterns need repair",
         FIX;
+    OVERLAY_GITDIR_CONFLICT: WARNING, "overlay-gitdir-conflict",
+        "both .overgit/gitdir and legacy .overgit/.git exist",
+        "inspect both directories, preserve any needed commits or refs, and remove the unused one manually";
     OVERLAY_INDEX_INVALID: WARNING, "overlay-index-invalid",
         "",
         "finish the overlay Git operation or restore its index from a safe commit";
     OVERLAY_UNAVAILABLE: WARNING, "overlay-unavailable",
         "",
-        "restore .overgit/.git from a safe backup or clone; existing project bytes are retained";
+        "restore .overgit/gitdir from a safe backup or clone; existing project bytes are retained";
     OVERLAY_UNBORN: WARNING, "overlay-unborn",
         "overlay has no commit",
         "run overgit commit to make the saved content portable";
@@ -159,6 +168,9 @@ diagnostics! {
     STAGED_MASKED_FILE: WARNING, "base-index-divergence",
         "",
         "commit or unstage the base changes before repairing the mask";
+    STALE_MANAGED_HOOKS: REPAIR, "stale-managed-hooks",
+        "installed managed base hooks only check legacy .overgit/.git",
+        FIX;
     SYNC_IN_PROGRESS: INFO, "sync-in-progress",
         "",
         "inspect with sync --dry-run or sync --inspect PATH; resolve and continue, or sync --abort";

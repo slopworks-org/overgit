@@ -22,6 +22,9 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 
+pub const OVERLAY_GIT_DIR: &str = ".overgit/gitdir";
+pub const LEGACY_OVERLAY_GIT_DIR: &str = ".overgit/.git";
+
 #[derive(Clone, Debug)]
 pub struct Repo {
     pub root: PathBuf,
@@ -119,7 +122,8 @@ impl Repo {
         for relative in [
             ".git",
             ".overgit",
-            ".overgit/.git",
+            OVERLAY_GIT_DIR,
+            LEGACY_OVERLAY_GIT_DIR,
             ".overgit/local",
             MANIFEST,
         ] {
@@ -133,7 +137,12 @@ impl Repo {
         if base_gitfile.is_file() {
             ensure_gitfile_metadata(&base_gitfile)?;
         }
-        ensure_gitfile_metadata(&self.overlay_dir())?;
+        for relative in [OVERLAY_GIT_DIR, LEGACY_OVERLAY_GIT_DIR] {
+            let path = self.root.join(relative);
+            if path.exists() {
+                ensure_gitfile_metadata(&path)?;
+            }
+        }
         let args = ["config", "--path", "--get", "core.hooksPath"];
         if let Some(path) = self
             .probe(false, &args)
@@ -142,13 +151,88 @@ impl Repo {
             ensure_not_symlink(&self.root.join(path))?;
         }
         ensure!(
-            !self.cwd.starts_with(self.root.join(".overgit/.git")),
+            !self.cwd.starts_with(self.root.join(OVERLAY_GIT_DIR))
+                && !self.cwd.starts_with(self.root.join(LEGACY_OVERLAY_GIT_DIR)),
             "refusing to run inside overlay Git metadata"
         );
         Ok(())
     }
     pub fn overlay_dir(&self) -> PathBuf {
-        self.root.join(".overgit/.git")
+        let preferred = self.root.join(OVERLAY_GIT_DIR);
+        if preferred.exists() {
+            return preferred;
+        }
+        let legacy = self.root.join(LEGACY_OVERLAY_GIT_DIR);
+        if legacy.exists() {
+            return legacy;
+        }
+        preferred
+    }
+    pub fn has_overlay_at(root: &Path) -> Result<bool> {
+        Ok(root.join(OVERLAY_GIT_DIR).try_exists()?
+            || root.join(LEGACY_OVERLAY_GIT_DIR).try_exists()?)
+    }
+    pub fn uses_legacy_overlay_dir(&self) -> bool {
+        !self.root.join(OVERLAY_GIT_DIR).exists() && self.root.join(LEGACY_OVERLAY_GIT_DIR).exists()
+    }
+    pub fn has_conflicting_overlay_dirs(&self) -> bool {
+        self.root.join(OVERLAY_GIT_DIR).exists() && self.root.join(LEGACY_OVERLAY_GIT_DIR).exists()
+    }
+    pub fn is_broken_external_worktree(&self) -> Result<bool> {
+        let manifest = self.root.join(MANIFEST);
+        ensure_not_symlink(&manifest)?;
+        if manifest.try_exists()? {
+            return Ok(false);
+        }
+        let nested_dir = self.root.join(".overgit/.overgit");
+        let nested_manifest = nested_dir.join("manifest.json");
+        if matches!(
+            optional(fs::symlink_metadata(&nested_dir))?,
+            Some(meta) if meta.is_dir() && !meta.file_type().is_symlink()
+        ) && matches!(
+            optional(fs::symlink_metadata(&nested_manifest))?,
+            Some(meta) if !meta.file_type().is_symlink()
+        ) {
+            return Ok(true);
+        }
+        let overlay = self.overlay_dir();
+        if matches!(
+            optional(fs::symlink_metadata(&overlay))?,
+            Some(meta) if meta.is_file()
+        ) && let Ok(raw_git_dir) = self.overlay(["rev-parse", "--absolute-git-dir"])
+        {
+            let actual_git = PathBuf::from(git::text(raw_git_dir)?);
+            let worktree_points_to_overgit =
+                match self.probe(true, &["config", "--get", "core.worktree"]) {
+                    Ok(None) => true,
+                    Ok(Some(configured)) => {
+                        actual_git.join(configured).canonicalize().ok().as_ref()
+                            == Some(&self.root.join(".overgit"))
+                    }
+                    Err(_) => return Ok(false),
+                };
+            if worktree_points_to_overgit {
+                let in_index = self.index_file(MANIFEST, true).ok().flatten().is_some();
+                let in_head = git::output(
+                    self.overlay_cmd()
+                        .args(["cat-file", "-e", &format!("HEAD:{MANIFEST}")]),
+                    None,
+                )
+                .is_ok_and(|out| out.status.success());
+                if in_index || in_head {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+    pub fn assert_no_external_worktree(&self) -> Result<()> {
+        ensure!(
+            !self.is_broken_external_worktree()?,
+            "external Git worktree checked out .overgit/ directly instead of mounting onto {}; run `overgit doctor` for details",
+            self.root.display()
+        );
+        Ok(())
     }
     pub fn local(&self, name: &str) -> PathBuf {
         self.root.join(".overgit/local").join(name)
@@ -339,10 +423,21 @@ impl Repo {
     }
     pub fn manifest(&self) -> Result<Manifest> {
         let path = self.root.join(MANIFEST);
-        Manifest::parse(
-            &fs::read(&path)
-                .with_context(|| format!("cannot read {}; run doctor --fix", path.display()))?,
-        )
+        match fs::read(&path) {
+            Ok(bytes) => Manifest::parse(&bytes),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                if self.is_broken_external_worktree().unwrap_or(false) {
+                    bail!(
+                        "cannot read {}: an external Git worktree tool appears to have checked out .overgit/ directly instead of mounting onto the base worktree; run `overgit doctor`",
+                        path.display()
+                    );
+                }
+                Err(error)
+                    .with_context(|| format!("cannot read {}; run doctor --fix", path.display()))
+            }
+            Err(error) => Err(error)
+                .with_context(|| format!("cannot read {}; run doctor --fix", path.display())),
+        }
     }
     pub fn save_manifest(&self, manifest: &Manifest) -> Result<()> {
         manifest.validate()?;
@@ -1354,6 +1449,75 @@ fn ensure_metadata_tree(directory: &Path) -> Result<()> {
     }
     Ok(())
 }
+pub(crate) fn read_gitfile_target(gitfile: &Path) -> Result<PathBuf> {
+    ensure_not_symlink(gitfile)?;
+    let meta = optional(fs::symlink_metadata(gitfile))?
+        .with_context(|| format!("missing gitfile at {}", gitfile.display()))?;
+    ensure!(
+        meta.is_file(),
+        "expected regular gitfile at {}",
+        gitfile.display()
+    );
+    let bytes = fs::read(gitfile)?;
+    let line = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    let raw = line
+        .strip_prefix(b"gitdir: ")
+        .with_context(|| format!("invalid gitfile at {}", gitfile.display()))?;
+    ensure!(
+        !raw.is_empty(),
+        "empty gitfile target at {}",
+        gitfile.display()
+    );
+    let target = Path::new(OsStr::from_bytes(raw));
+    let resolved = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        gitfile
+            .parent()
+            .context("gitfile has no parent")?
+            .join(target)
+    };
+    ensure_not_symlink(&resolved)?;
+    Ok(resolved)
+}
+
+pub(crate) fn read_admin_gitdir(admin_gitdir: &Path) -> Result<PathBuf> {
+    ensure_not_symlink(admin_gitdir)?;
+    let meta = optional(fs::symlink_metadata(admin_gitdir))?
+        .with_context(|| format!("missing worktree gitdir at {}", admin_gitdir.display()))?;
+    ensure!(
+        meta.is_file(),
+        "expected regular worktree gitdir at {}",
+        admin_gitdir.display()
+    );
+    let bytes = fs::read(admin_gitdir)?;
+    let line = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+    ensure!(
+        !line.is_empty(),
+        "empty worktree gitdir at {}",
+        admin_gitdir.display()
+    );
+    let target = Path::new(OsStr::from_bytes(line));
+    let resolved = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        admin_gitdir
+            .parent()
+            .context("worktree gitdir has no parent")?
+            .join(target)
+    };
+    ensure_not_symlink(&resolved)?;
+    let canonical = resolved.canonicalize()?;
+    ensure_not_symlink(&canonical)?;
+    Ok(canonical)
+}
+
+pub(crate) fn same_existing_path(a: &Path, b: &Path) -> Result<bool> {
+    ensure_not_symlink(a)?;
+    ensure_not_symlink(b)?;
+    Ok(a.canonicalize()? == b.canonicalize()?)
+}
+
 pub fn optional<T>(result: std::io::Result<T>) -> Result<Option<T>> {
     match result {
         Ok(value) => Ok(Some(value)),

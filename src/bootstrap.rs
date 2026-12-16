@@ -2,19 +2,29 @@ use crate::{
     git,
     model::{MANIFEST, Manifest},
     ops,
-    repo::{Repo, atomic_write, ensure_not_symlink},
+    repo::{
+        LEGACY_OVERLAY_GIT_DIR, OVERLAY_GIT_DIR, Repo, atomic_write, ensure_not_symlink,
+        read_gitfile_target,
+    },
 };
 use anyhow::{Context as _, Result, ensure};
 use std::{
+    ffi::OsString,
     fmt::Write as _,
     fs,
-    os::unix::fs::PermissionsExt as _,
+    os::unix::{ffi::OsStrExt as _, fs::PermissionsExt as _},
     path::{Path, PathBuf},
 };
 
-const OVERLAY_EXCLUDES: [&[u8]; 3] = [b"/.git", b"/.overgit/.git/", b"/.overgit/local/"];
+const OVERLAY_EXCLUDES: [&[u8]; 4] = [
+    b"/.git",
+    b"/.overgit/gitdir",
+    b"/.overgit/.git",
+    b"/.overgit/local/",
+];
 const HOOK_BEGIN: &str = "# BEGIN overgit managed hook";
 const HOOK_END: &str = "# END overgit managed hook";
+const MANAGED_HOOKS: [&str; 3] = ["post-merge", "post-checkout", "post-rewrite"];
 
 pub fn init(cwd: &Path, remote: Option<&str>, branch: &str) -> Result<i32> {
     let repo = Repo::discover(cwd)?;
@@ -22,14 +32,14 @@ pub fn init(cwd: &Path, remote: Option<&str>, branch: &str) -> Result<i32> {
     repo.assert_idle()?;
     repo.base(["check-ref-format", "--branch", branch])?;
     let remote = remote.map(|remote| remote_url(cwd, remote)).transpose()?;
+    repo.assert_no_external_worktree()?;
     ensure!(!repo.overlay_dir().exists(), "an overlay already exists");
-    let directory = empty_overlay_directory(&repo)?;
+    empty_overlay_directory(&repo)?;
     let protection = ops::exclude_bytes(&repo, Some(&Manifest::default()), true)?;
     repo.protect(&protection)?;
     git::checked(
-        repo.base_cmd()
-            .args(["init", "--initial-branch", branch])
-            .arg(directory),
+        repo.overlay_cmd()
+            .args(["init", "--initial-branch", branch]),
         None,
     )?;
     configure(&repo)?;
@@ -184,6 +194,7 @@ pub fn clone_overlay(
         !repo.detached(),
         "overlay is detached; attach before cloning again"
     );
+    repo.assert_no_external_worktree()?;
     if repo.overlay_dir().exists() {
         let origin = clone_origin(&repo, true)?;
         ensure!(origin == url, "existing overlay has a different origin");
@@ -206,15 +217,23 @@ pub fn clone_overlay(
         crate::say!("overlay already present in {}", repo.root.display());
         return Ok(0);
     }
-    let destination = empty_overlay_directory(&repo)?;
+    empty_overlay_directory(&repo)?;
     let protection = ops::exclude_bytes(&repo, Some(&Manifest::default()), true)?;
     repo.protect(&protection)?;
+    let temp_checkout = tempfile::tempdir()?;
+    let mut separate_git_dir = OsString::from("--separate-git-dir=");
+    separate_git_dir.push(repo.root.join(OVERLAY_GIT_DIR));
     let mut cmd = repo.base_cmd();
-    cmd.args(["clone", "--no-checkout"]);
+    cmd.arg("clone").arg("--no-checkout").arg(separate_git_dir);
     if let Some(branch) = branch {
         cmd.args(["--branch", branch]);
     }
-    git::checked(cmd.args(["--", &url]).arg(destination), None)?;
+    git::checked(
+        cmd.args(["--", &url])
+            .arg(temp_checkout.path().join("checkout")),
+        None,
+    )?;
+    drop(temp_checkout);
     install_checkout(&repo)?;
     crate::say!("cloned overlay into {}", repo.root.display());
     Ok(0)
@@ -239,66 +258,161 @@ fn materialize_manifest(repo: &Repo) -> Result<()> {
     Ok(())
 }
 
+fn hook_executable() -> Result<String> {
+    let executable = std::env::current_exe()?;
+    Ok(shell_quote(
+        executable.to_str().context("non-UTF-8 executable path")?,
+    ))
+}
+
+fn managed_hook_block(content: &str) -> Option<&str> {
+    let mut offset = 0;
+    let mut start = None;
+    for line in content.split_inclusive('\n') {
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed == HOOK_BEGIN {
+            if start.is_some() {
+                return None;
+            }
+            start = Some(offset);
+        } else if trimmed == HOOK_END
+            && let Some(begin) = start
+        {
+            return Some(&content[begin..offset + line.len()]);
+        }
+        offset += line.len();
+    }
+    None
+}
+
+fn is_stale_managed_hook(content: &str) -> bool {
+    shell_hook(content)
+        && managed_hook_block(content).is_some_and(|block| !block.contains(OVERLAY_GIT_DIR))
+}
+
+fn read_regular_hook(path: &Path) -> Result<Option<String>> {
+    let Some(meta) = crate::repo::optional(fs::symlink_metadata(path))? else {
+        return Ok(None);
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return Ok(None);
+    }
+    Ok(String::from_utf8(fs::read(path)?).ok())
+}
+
+pub fn has_stale_managed_hooks(repo: &Repo) -> Result<bool> {
+    let hook_dir = repo.git_path(false, "hooks")?;
+    ensure_not_symlink(&hook_dir)?;
+    if !hook_dir.is_dir() {
+        return Ok(false);
+    }
+    for name in MANAGED_HOOKS {
+        if read_regular_hook(&hook_dir.join(name))?
+            .is_some_and(|content| is_stale_managed_hook(&content))
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+pub fn refresh_managed_hooks(repo: &Repo) -> Result<bool> {
+    let hook_dir = repo.git_path(false, "hooks")?;
+    ensure_not_symlink(&hook_dir)?;
+    if !hook_dir.is_dir() {
+        return Ok(false);
+    }
+    let executable = hook_executable()?;
+    let mut refreshed = false;
+    for name in MANAGED_HOOKS {
+        let path = hook_dir.join(name);
+        let Some(original) = read_regular_hook(&path)? else {
+            continue;
+        };
+        if is_stale_managed_hook(&original)
+            && update_managed_hook(&path, name, &original, &executable, true, false)?
+        {
+            refreshed = true;
+        }
+    }
+    Ok(refreshed)
+}
+
 pub fn hooks(repo: &Repo, install: bool) -> Result<i32> {
     let hook_dir = repo.git_path(false, "hooks")?;
     ensure_not_symlink(&hook_dir)?;
     if install {
         fs::create_dir_all(&hook_dir)?;
     }
-    let executable = std::env::current_exe()?;
-    let executable = shell_quote(executable.to_str().context("non-UTF-8 executable path")?);
-    for name in ["post-merge", "post-checkout", "post-rewrite"] {
+    let executable = hook_executable()?;
+    for name in MANAGED_HOOKS {
         let path = hook_dir.join(name);
         ensure_not_symlink(&path)?;
-        let mode =
-            fs::metadata(&path).map_or(0o755, |metadata| metadata.permissions().mode() | 0o111);
         let original = crate::repo::optional(fs::read_to_string(&path))?.unwrap_or_default();
-        if install && !shell_hook(&original) {
+        update_managed_hook(&path, name, &original, &executable, install, true)?;
+    }
+    Ok(0)
+}
+
+fn update_managed_hook(
+    path: &Path,
+    name: &str,
+    original: &str,
+    executable: &str,
+    install: bool,
+    announce: bool,
+) -> Result<bool> {
+    let mode = fs::metadata(path).map_or(0o755, |metadata| metadata.permissions().mode() | 0o111);
+    if install && !shell_hook(original) {
+        if announce {
             eprintln!(
                 "skipped non-shell hook {}; run overgit apply from it manually",
                 path.display()
             );
-            continue;
         }
-        let mut content = strip_hook_block(&original)?;
-        if install {
-            let (shebang, body, generated, newline) = if content.starts_with("#!") {
-                match content.find('\n') {
-                    Some(end) => (&content[..=end], &content[end + 1..], false, false),
-                    None => (content.as_str(), "", false, true),
-                }
-            } else {
-                ("#!/bin/sh\n", content.as_str(), true, false)
-            };
-            let mut wrapped = shebang.to_owned();
-            if newline {
-                wrapped.push('\n');
+        return Ok(false);
+    }
+    let mut content = strip_hook_block(original)?;
+    if install {
+        let (shebang, body, generated, newline) = if content.starts_with("#!") {
+            match content.find('\n') {
+                Some(end) => (&content[..=end], &content[end + 1..], false, false),
+                None => (content.as_str(), "", false, true),
             }
-            writeln!(wrapped, "{HOOK_BEGIN}")?;
-            if generated {
-                writeln!(wrapped, "# overgit generated shebang")?;
-            }
-            if newline {
-                writeln!(wrapped, "# overgit added shebang newline")?;
-            }
-            // Apply before user code so exit, exec and traps retain their normal
-            // shell semantics. Keep stdin, variables and directory changes isolated.
-            // A sentinel protects path newlines from command substitution trimming;
-            // remove the sentinel and exactly one Git record terminator afterward.
-            write!(
-                wrapped,
-                "(\n  if [ \"${{OVERGIT_SKIP_HOOKS:-}}\" != 1 ] && overgit_hook_root=$(git rev-parse --show-toplevel 2>/dev/null && printf .); then\n    overgit_hook_root=${{overgit_hook_root%.}}\n    overgit_hook_root=${{overgit_hook_root%?}}\n    if [ -n \"$overgit_hook_root\" ] && [ -e \"$overgit_hook_root/.overgit/.git\" ]; then\n      {executable} -C \"$overgit_hook_root\" apply >/dev/null\n    fi\n  fi\n) </dev/null || true\n{HOOK_END}\n"
-            )?;
-            wrapped.push_str(body);
-            content = wrapped;
+        } else {
+            ("#!/bin/sh\n", content.as_str(), true, false)
+        };
+        let mut wrapped = shebang.to_owned();
+        if newline {
+            wrapped.push('\n');
         }
-        if content != original {
-            atomic_write(&path, content.as_bytes())?;
-            fs::set_permissions(&path, fs::Permissions::from_mode(mode))?;
+        writeln!(wrapped, "{HOOK_BEGIN}")?;
+        if generated {
+            writeln!(wrapped, "# overgit generated shebang")?;
+        }
+        if newline {
+            writeln!(wrapped, "# overgit added shebang newline")?;
+        }
+        // Apply before user code so exit, exec and traps retain their normal
+        // shell semantics. Keep stdin, variables and directory changes isolated.
+        // A sentinel protects path newlines from command substitution trimming;
+        // remove the sentinel and exactly one Git record terminator afterward.
+        write!(
+            wrapped,
+            "(\n  if [ \"${{OVERGIT_SKIP_HOOKS:-}}\" != 1 ] && overgit_hook_root=$(git rev-parse --show-toplevel 2>/dev/null && printf .); then\n    overgit_hook_root=${{overgit_hook_root%.}}\n    overgit_hook_root=${{overgit_hook_root%?}}\n    if [ -n \"$overgit_hook_root\" ] && {{ [ -e \"$overgit_hook_root/.overgit/gitdir\" ] || [ -e \"$overgit_hook_root/.overgit/.git\" ]; }}; then\n      {executable} -C \"$overgit_hook_root\" apply >/dev/null\n    fi\n  fi\n) </dev/null || true\n{HOOK_END}\n"
+        )?;
+        wrapped.push_str(body);
+        content = wrapped;
+    }
+    if content != original {
+        atomic_write(path, content.as_bytes())?;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
+        if announce {
             crate::say!("{} {}", if install { "installed" } else { "removed" }, name);
         }
+        return Ok(true);
     }
-    Ok(0)
+    Ok(false)
 }
 
 fn shell_hook(content: &str) -> bool {
@@ -412,12 +526,30 @@ pub fn worktree_add(
         "HEAD"
     };
     git::checked(overlay.arg("--").arg(child.root.join(".overgit")).arg(from), None).with_context(|| format!("base worktree {} exists, but linking its overlay failed; remove that worktree or retry with a different --overlay-branch", child.root.display()))?;
+    relocate_worktree_gitfile(&child)?;
     install_checkout(&child)?;
     crate::say!(
         "created worktree {} with overlay branch {selected_branch}",
         child.root.display()
     );
     Ok(0)
+}
+
+fn relocate_worktree_gitfile(child: &Repo) -> Result<()> {
+    let legacy_gitfile = child.root.join(LEGACY_OVERLAY_GIT_DIR);
+    let preferred_gitfile = child.root.join(OVERLAY_GIT_DIR);
+    let worktree_git_dir = read_gitfile_target(&legacy_gitfile)?;
+    ensure!(
+        !preferred_gitfile.try_exists()?,
+        "conflicting {} already exists",
+        preferred_gitfile.display()
+    );
+    ensure_not_symlink(&worktree_git_dir)?;
+    fs::rename(&legacy_gitfile, &preferred_gitfile)?;
+    let mut admin_gitdir = preferred_gitfile.as_os_str().as_bytes().to_vec();
+    admin_gitdir.push(b'\n');
+    atomic_write(&worktree_git_dir.join("gitdir"), &admin_gitdir)?;
+    Ok(())
 }
 
 pub fn worktree_list(repo: &Repo) -> Result<i32> {

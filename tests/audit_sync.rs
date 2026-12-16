@@ -20,7 +20,7 @@ mod tests {
         fn state(&self) -> [Vec<u8>; 5] {
             self.files([
                 ".overgit/local/sync.json",
-                ".overgit/.git/index",
+                ".overgit/gitdir/index",
                 ".overgit/manifest.json",
                 ".git/info/exclude",
                 "f",
@@ -143,14 +143,14 @@ mod tests {
         let sandbox = Sandbox::new(&[("f", b"fork\n")]).initialized();
         sandbox.conflict();
         sandbox.overlay("update-index --split-index");
-        let raw = sandbox.read(".overgit/.git/index");
+        let raw = sandbox.read(".overgit/gitdir/index");
         let shared = sandbox.overlay("rev-parse --shared-index-path");
         let shared = sandbox.root.join(String::from_utf8(shared).unwrap().trim());
         assert!(shared.exists());
         sandbox.cli("sync", 3);
         fs::remove_file(shared).unwrap();
         sandbox.run("sync --abort");
-        assert_eq!(sandbox.read(".overgit/.git/index"), raw);
+        assert_eq!(sandbox.read(".overgit/gitdir/index"), raw);
         sandbox.overlay("ls-files --stage");
         assert_eq!(sandbox.overlay("show :f"), b"private overlay\n");
     }
@@ -280,7 +280,7 @@ mod tests {
         let before = sandbox.state();
         sandbox.cli("sync --abort", 1);
         assert_eq!(sandbox.state(), before);
-        assert!(!sandbox.root.join(".overgit/.git/index.lock").exists());
+        assert!(!sandbox.root.join(".overgit/gitdir/index.lock").exists());
     }
 
     #[test]

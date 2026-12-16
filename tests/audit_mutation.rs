@@ -26,7 +26,7 @@ case "$*" in *"update-index --add --cacheinfo"*)
         touch "$AUDIT_ONCE"
         "$REAL_GIT" "$@" || exit $?
         if [ "$AUDIT_MODE" = kill ]; then kill -KILL "$PPID"; exit 0; fi
-        : > "$AUDIT_ROOT/.overgit/.git/index.lock"
+        : > "$AUDIT_ROOT/.overgit/gitdir/index.lock"
         exit 1
     fi ;;
 esac"#,
@@ -120,16 +120,16 @@ esac"#,
         assert!(sandbox.root.join(".overgit/local/mutation.json").is_file());
         // Clear the interrupted Git process's lock, then stage a new version that
         // exists only in the index, without creating its worktree file.
-        fs::remove_file(sandbox.root.join(".overgit/.git/index.lock")).unwrap();
+        fs::remove_file(sandbox.root.join(".overgit/gitdir/index.lock")).unwrap();
         let staged = b"external staged-only after failure\n";
         let oid = String::from_utf8(sandbox.git_input(
-            &["--git-dir=.overgit/.git"],
+            &["--git-dir=.overgit/gitdir"],
             &["hash-object", "-w", "--stdin"],
             staged,
         ))
         .unwrap();
         sandbox.git(&[
-            "--git-dir=.overgit/.git",
+            "--git-dir=.overgit/gitdir",
             "update-index",
             "--add",
             "--cacheinfo",
@@ -139,7 +139,7 @@ esac"#,
         ]);
         assert!(!sandbox.root.join("later-staged").exists());
         sandbox.run("doctor --fix");
-        sandbox.git("--git-dir=.overgit/.git gc --prune=now");
+        sandbox.git("--git-dir=.overgit/gitdir gc --prune=now");
         let mut rescued = false;
         for entry in fs::read_dir(sandbox.root.join(".overgit/local/backups")).unwrap() {
             let directory = entry.unwrap().path();
@@ -194,7 +194,7 @@ esac"#,
     #[test]
     fn killed_mid_add_can_recover_without_losing_original_bytes() {
         let sandbox = interrupted_repo();
-        let before_index = sandbox.read(".overgit/.git/index");
+        let before_index = sandbox.read(".overgit/gitdir/index");
         let before_manifest = sandbox.read(".overgit/manifest.json");
         sandbox.write("private", b"original bytes before SIGKILL\n");
         let killed = sandbox.injected(&["add", "private"], "kill");
@@ -202,7 +202,7 @@ esac"#,
         assert!(sandbox.root.join(".overgit/local/mutation.json").is_file());
         sandbox.run("doctor --fix");
         sandbox.assert_file("private", b"original bytes before SIGKILL\n");
-        assert_eq!(sandbox.read(".overgit/.git/index"), before_index);
+        assert_eq!(sandbox.read(".overgit/gitdir/index"), before_index);
         assert_eq!(sandbox.read(".overgit/manifest.json"), before_manifest);
         assert!(sandbox.run("list --porcelain").stdout.is_empty());
         assert!(!sandbox.root.join(".overgit/local/mutation.json").exists());
@@ -223,12 +223,12 @@ esac"#,
             0,
         );
         sandbox.write(".overgit/manifest.json", b"malformed\n");
-        sandbox.git("--git-dir=.overgit/.git --work-tree=. add -f .overgit/manifest.json");
-        sandbox.git("--git-dir=.overgit/.git commit -m 'damaged manifest'");
+        sandbox.git("--git-dir=.overgit/gitdir --work-tree=. add -f .overgit/manifest.json");
+        sandbox.git("--git-dir=.overgit/gitdir commit -m 'damaged manifest'");
         let failed = sandbox.injected(&["doctor", "--fix", "--rebuild"], "fail");
         assert_eq!(failed.status.code(), Some(1));
         assert!(sandbox.root.join(".overgit/local/mutation.json").is_file());
-        fs::remove_file(sandbox.root.join(".overgit/.git/index.lock")).unwrap();
+        fs::remove_file(sandbox.root.join(".overgit/gitdir/index.lock")).unwrap();
         fs::write(sibling.join("sibling-private"), b"private sibling bytes\n").unwrap();
         sandbox.cli_at(&sibling, &["add", "sibling-private"], 0);
         sandbox.cli("doctor --fix", 4);

@@ -261,7 +261,7 @@ case " $* " in
   *" ls-files -v -z "*)
     if [ ! -e "$MARKER" ]; then
       touch "$MARKER"
-      export GIT_DIR="$PWD/.overgit/.git" GIT_WORK_TREE="$PWD"
+      export GIT_DIR="$PWD/.overgit/gitdir" GIT_WORK_TREE="$PWD"
       case "$CHANGE" in
         index) "$REAL_GIT" update-index --cacheinfo "100644,$NEW,z" || exit $? ;;
         replace) "$REAL_GIT" replace "$OLD" "$NEW" || exit $? ;;
@@ -344,7 +344,7 @@ fn status_observes_a_replacement_created_by_a_smudge_filter() {
     repo.write(
         ".git/replacing-smudge",
         format!(
-            "set -eu\ngit --git-dir=.overgit/.git update-ref {reference} {}\ncat\n",
+            "set -eu\ngit --git-dir=.overgit/gitdir update-ref {reference} {}\ncat\n",
             new.trim()
         )
         .as_bytes(),
@@ -478,18 +478,18 @@ printf 'token\0/\0'
 "#,
     );
     repo.chmod(".overgit/local/monitor", 0o755);
-    let index = repo.read(".overgit/.git/index");
+    let index = repo.read(".overgit/gitdir/index");
     let mut reference = None;
     for cli in [&old, OVERGIT] {
         let marker = repo.temporary.path().join("enabled");
         repo.write("owned/f19", b"saved 19\n");
-        repo.write(".overgit/.git/index", &index);
+        repo.write(".overgit/gitdir/index", &index);
         let enable_monitor = r#"
 case " $* " in *" ls-files -v -z "*)
   if [ -z "${GIT_DIR:-}" ] && [ ! -e "$MARKER" ]; then
     touch "$MARKER"
-    "$REAL_GIT" --git-dir=.overgit/.git config core.fsmonitor "$PWD/.overgit/local/monitor" || exit $?
-    "$REAL_GIT" --git-dir=.overgit/.git update-index --fsmonitor || exit $?
+    "$REAL_GIT" --git-dir=.overgit/gitdir config core.fsmonitor "$PWD/.overgit/local/monitor" || exit $?
+    "$REAL_GIT" --git-dir=.overgit/gitdir update-index --fsmonitor || exit $?
     : >.overgit/local/calls
   fi ;;
 esac
@@ -523,7 +523,7 @@ fn removal_from_the_overlay_index_during_validation_preserves_the_working_file()
 case " $* " in *" ls-files --stage -z "*)
   if [ -z "${GIT_DIR:-}" ] && [ ! -e "$MARKER" ]; then
     touch "$MARKER"
-    "$REAL_GIT" --git-dir=.overgit/.git update-index --force-remove -- owned/f19 || exit $?
+    "$REAL_GIT" --git-dir=.overgit/gitdir update-index --force-remove -- owned/f19 || exit $?
   fi ;;
 esac
 "#,

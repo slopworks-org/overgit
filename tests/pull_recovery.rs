@@ -146,7 +146,7 @@ fi"#;
         bytes
     }
     fn remove_shared_indexes(root: &Path) {
-        for directory in [".git", ".overgit/.git"] {
+        for directory in [".git", ".overgit/gitdir"] {
             for entry in fs::read_dir(root.join(directory)).unwrap() {
                 let entry = entry.unwrap();
                 if entry

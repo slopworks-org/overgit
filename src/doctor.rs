@@ -2,25 +2,40 @@ use crate::{
     git,
     model::{Entry, Kind, MANIFEST, Manifest, Snapshot},
     mutation, ops,
-    repo::Repo,
+    repo::{
+        LEGACY_OVERLAY_GIT_DIR, OVERLAY_GIT_DIR, Repo, atomic_write, ensure_not_symlink, optional,
+        read_admin_gitdir, read_gitfile_target, same_existing_path,
+    },
 };
-use anyhow::{Context as _, Result};
+use anyhow::{Context as _, Result, bail, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
+    ffi::{OsStr, OsString},
     fs,
     io::{self, Write as _},
-    path::PathBuf,
+    os::unix::ffi::OsStrExt as _,
+    path::{Path, PathBuf},
 };
 
 mod findings;
 pub use findings::{Problem, Severity};
 
 pub fn run(repo: &Repo, fix: bool, rebuild: bool, porcelain: bool) -> Result<i32> {
-    if fix && repo.require_overlay().is_ok() && repo.assert_idle().is_ok() {
+    if fix
+        && !repo.is_broken_external_worktree()?
+        && repo.require_overlay().is_ok()
+        && repo.assert_idle().is_ok()
+    {
         if mutation::pending(repo) {
             mutation::recover(repo).context("cannot recover interrupted local mutation; original snapshots remain in mutation.json")?;
         }
         if !repo.local("sync.json").exists() && crate::pull::state_summary(repo)?.is_none() {
+            if repo.uses_legacy_overlay_dir() {
+                migrate_legacy_overlay(repo)?;
+            }
+            if crate::bootstrap::has_stale_managed_hooks(repo)? {
+                crate::bootstrap::refresh_managed_hooks(repo)?;
+            }
             let mut paths: BTreeSet<_> = repo
                 .index(true)?
                 .keys()
@@ -70,6 +85,13 @@ fn examine(repo: &Repo, fix: bool, rebuild: bool) -> Result<Vec<Problem>> {
         problems: Vec::new(),
     };
     audit.context()?;
+    if repo.has_conflicting_overlay_dirs() {
+        audit.report(findings::OVERLAY_GITDIR_CONFLICT.at(".overgit"));
+    }
+    if repo.is_broken_external_worktree()? {
+        audit.report(findings::EXTERNAL_OVERLAY_WORKTREE.at(".overgit"));
+        return Ok(audit.problems);
+    }
     if let Err(error) = repo.require_overlay() {
         audit.report(
             findings::OVERLAY_UNAVAILABLE
@@ -79,6 +101,22 @@ fn examine(repo: &Repo, fix: bool, rebuild: bool) -> Result<Vec<Problem>> {
             audit.report(findings::CLEAN_UNPROTECTED);
         }
         return Ok(audit.problems);
+    }
+    if repo.uses_legacy_overlay_dir() {
+        match legacy_migration_plan(repo) {
+            Ok(_) => audit.report(findings::LEGACY_OVERLAY_GITDIR.at(LEGACY_OVERLAY_GIT_DIR)),
+            Err(reason) => audit.report(
+                findings::LEGACY_OVERLAY_GITDIR
+                    .at(LEGACY_OVERLAY_GIT_DIR)
+                    .fixable(false)
+                    .because(format!(
+                        "overlay uses legacy .overgit/.git layout, but automatic migration was skipped ({reason:#})"
+                    )),
+            ),
+        }
+    }
+    if crate::bootstrap::has_stale_managed_hooks(repo)? {
+        audit.report(findings::STALE_MANAGED_HOOKS);
     }
     let index = match repo.index(true) {
         Ok(index) => index,
@@ -618,6 +656,234 @@ fn protect_and_save_manifest(repo: &Repo, manifest: &Manifest, reconstructed: bo
             repo.rescue("invalid indexed manifest", value)?;
         }
         repo.save_manifest(manifest)?;
+    }
+    Ok(())
+}
+
+enum MigrationPlan {
+    Linked {
+        legacy_gitfile: PathBuf,
+        preferred_gitfile: PathBuf,
+        worktree_git_dir: PathBuf,
+    },
+    Main {
+        legacy_dir: PathBuf,
+        preferred_dir: PathBuf,
+        worktrees: Vec<LinkedWorktreeMigration>,
+    },
+}
+
+struct LinkedWorktreeMigration {
+    id: OsString,
+    linked_gitfile: PathBuf,
+    sibling_gitdir: Option<PathBuf>,
+}
+
+fn legacy_migration_plan(repo: &Repo) -> Result<MigrationPlan> {
+    let legacy = repo.root.join(LEGACY_OVERLAY_GIT_DIR);
+    let preferred = repo.root.join(OVERLAY_GIT_DIR);
+    ensure_not_symlink(&legacy)?;
+    ensure_not_symlink(&preferred)?;
+    ensure!(
+        !preferred.try_exists()?,
+        "conflicting {} already exists",
+        preferred.display()
+    );
+    let meta = optional(fs::symlink_metadata(&legacy))?
+        .with_context(|| format!("missing legacy overlay at {}", legacy.display()))?;
+    if meta.is_file() {
+        return plan_linked_legacy_migration(legacy, preferred);
+    }
+    if meta.is_dir() {
+        return plan_main_legacy_migration(legacy, preferred);
+    }
+    bail!("unsupported overlay metadata type at {}", legacy.display())
+}
+
+fn plan_linked_legacy_migration(legacy: PathBuf, preferred: PathBuf) -> Result<MigrationPlan> {
+    let worktree_git_dir = read_gitfile_target(&legacy)?;
+    let dir_meta = optional(fs::symlink_metadata(&worktree_git_dir))?.with_context(|| {
+        format!(
+            "worktree admin directory {} is missing",
+            worktree_git_dir.display()
+        )
+    })?;
+    ensure!(
+        !dir_meta.file_type().is_symlink() && dir_meta.is_dir(),
+        "invalid worktree admin directory {}",
+        worktree_git_dir.display()
+    );
+    let worktree_git_dir = worktree_git_dir.canonicalize()?;
+    let back_target = read_admin_gitdir(&worktree_git_dir.join("gitdir"))?;
+    ensure!(
+        same_existing_path(&back_target, &legacy)?,
+        "worktree admin gitdir does not point back to {}",
+        legacy.display()
+    );
+    Ok(MigrationPlan::Linked {
+        legacy_gitfile: legacy,
+        preferred_gitfile: preferred,
+        worktree_git_dir,
+    })
+}
+
+fn plan_main_legacy_migration(legacy: PathBuf, preferred: PathBuf) -> Result<MigrationPlan> {
+    let mut worktrees = Vec::new();
+    let worktrees_dir = legacy.join("worktrees");
+    if let Some(wt_meta) = optional(fs::symlink_metadata(&worktrees_dir))? {
+        ensure!(
+            !wt_meta.file_type().is_symlink() && wt_meta.is_dir(),
+            "invalid worktrees directory {}",
+            worktrees_dir.display()
+        );
+        for entry in fs::read_dir(&worktrees_dir)? {
+            worktrees.push(plan_linked_worktree_entry(&entry?)?);
+        }
+    }
+    Ok(MigrationPlan::Main {
+        legacy_dir: legacy,
+        preferred_dir: preferred,
+        worktrees,
+    })
+}
+
+fn plan_linked_worktree_entry(entry: &fs::DirEntry) -> Result<LinkedWorktreeMigration> {
+    let id = entry.file_name();
+    let id_dir = entry.path();
+    ensure_not_symlink(&id_dir)?;
+    ensure!(
+        entry.file_type()?.is_dir(),
+        "invalid worktree admin entry {}",
+        id_dir.display()
+    );
+    let admin_gitdir_file = id_dir.join("gitdir");
+    let linked_gitfile = read_admin_gitdir(&admin_gitdir_file).with_context(|| {
+        format!(
+            "linked worktree {} is unreachable; prune stale worktrees before migrating",
+            id.display()
+        )
+    })?;
+    let linked_target = read_gitfile_target(&linked_gitfile).with_context(|| {
+        format!(
+            "linked worktree {} gitfile {} is missing or invalid; prune stale worktrees before migrating",
+            id.display(),
+            linked_gitfile.display()
+        )
+    })?;
+    ensure!(
+        same_existing_path(&linked_target, &id_dir)?,
+        "linked worktree {} does not point back to {}",
+        id.display(),
+        id_dir.display()
+    );
+    let overgit_dir = linked_gitfile
+        .parent()
+        .filter(|parent| parent.file_name() == Some(OsStr::new(".overgit")));
+    if let Some(overgit_dir) = overgit_dir {
+        ensure_not_broken_external_worktree(&id, &id_dir, overgit_dir)?;
+    }
+    let sibling_gitdir = if linked_gitfile.file_name() == Some(OsStr::new(".git"))
+        && let Some(parent) = overgit_dir
+    {
+        let candidate = parent.join("gitdir");
+        ensure_not_symlink(&candidate)?;
+        ensure!(
+            !candidate.try_exists()?,
+            "linked worktree already has {}",
+            candidate.display()
+        );
+        Some(candidate)
+    } else {
+        None
+    };
+    Ok(LinkedWorktreeMigration {
+        id,
+        linked_gitfile,
+        sibling_gitdir,
+    })
+}
+
+fn ensure_not_broken_external_worktree(
+    id: &OsStr,
+    id_dir: &Path,
+    overgit_dir: &Path,
+) -> Result<()> {
+    let manifest = overgit_dir.join("manifest.json");
+    ensure_not_symlink(&manifest)?;
+    if manifest.try_exists()? {
+        return Ok(());
+    }
+    let nested_dir = overgit_dir.join(".overgit");
+    let nested_manifest = nested_dir.join("manifest.json");
+    let has_nested_manifest = matches!(
+        optional(fs::symlink_metadata(&nested_dir))?,
+        Some(meta) if meta.is_dir() && !meta.file_type().is_symlink()
+    ) && matches!(
+        optional(fs::symlink_metadata(&nested_manifest))?,
+        Some(meta) if !meta.file_type().is_symlink()
+    );
+    let mut cmd = git::command(overgit_dir);
+    cmd.env("GIT_DIR", id_dir)
+        .args(["config", "--get", "core.worktree"]);
+    let output = git::output(&mut cmd, None)?;
+    let worktree_points_to_overgit = if output.status.code() == Some(1) {
+        true
+    } else {
+        git::check(&output)?;
+        let configured = git::text(output.stdout)?;
+        id_dir.join(configured).canonicalize().ok().as_ref()
+            == overgit_dir.canonicalize().ok().as_ref()
+    };
+    ensure!(
+        !has_nested_manifest && !worktree_points_to_overgit,
+        "linked worktree {} is a broken external checkout at {}; remove or prune the broken external worktree before migrating",
+        id.display(),
+        overgit_dir.display()
+    );
+    Ok(())
+}
+
+fn migrate_legacy_overlay(repo: &Repo) -> Result<()> {
+    if !repo.uses_legacy_overlay_dir()
+        || repo.has_conflicting_overlay_dirs()
+        || repo.is_broken_external_worktree()?
+    {
+        return Ok(());
+    }
+    let Ok(plan) = legacy_migration_plan(repo) else {
+        return Ok(());
+    };
+    match plan {
+        MigrationPlan::Linked {
+            legacy_gitfile,
+            preferred_gitfile,
+            worktree_git_dir,
+        } => {
+            fs::rename(&legacy_gitfile, &preferred_gitfile)?;
+            let mut admin_bytes = preferred_gitfile.as_os_str().as_bytes().to_vec();
+            admin_bytes.push(b'\n');
+            atomic_write(&worktree_git_dir.join("gitdir"), &admin_bytes)?;
+        }
+        MigrationPlan::Main {
+            legacy_dir,
+            preferred_dir,
+            worktrees,
+        } => {
+            fs::rename(&legacy_dir, &preferred_dir)?;
+            for worktree in worktrees {
+                let new_id_dir = preferred_dir.join("worktrees").join(&worktree.id);
+                let mut gitfile_bytes = b"gitdir: ".to_vec();
+                gitfile_bytes.extend_from_slice(new_id_dir.as_os_str().as_bytes());
+                gitfile_bytes.push(b'\n');
+                atomic_write(&worktree.linked_gitfile, &gitfile_bytes)?;
+                if let Some(sibling_gitdir) = worktree.sibling_gitdir {
+                    fs::rename(&worktree.linked_gitfile, &sibling_gitdir)?;
+                    let mut admin_bytes = sibling_gitdir.as_os_str().as_bytes().to_vec();
+                    admin_bytes.push(b'\n');
+                    atomic_write(&new_id_dir.join("gitdir"), &admin_bytes)?;
+                }
+            }
+        }
     }
     Ok(())
 }

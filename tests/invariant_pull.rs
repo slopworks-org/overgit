@@ -59,7 +59,7 @@ fn clone_retries_after_git_created_the_repository_before_populating_its_index() 
     repo.commit_file("note", b"overlay payload", "own");
     let dest = repo.temporary.path().join("clone");
     support::clone_base(repo.temporary.path(), &repo.root, &dest);
-    let source = repo.root.join(".overgit/.git");
+    let source = repo.root.join(".overgit/gitdir");
     let args = ["clone", source.to_str().unwrap()];
     let killed = with_git_wrapper(
         command(OVERGIT, &dest),
@@ -71,7 +71,7 @@ case " $* " in *" reset --mixed HEAD "*) kill -KILL "$PPID"; exit 0 ;; esac"#,
     .output()
     .unwrap();
     assert_eq!(killed.status.signal(), Some(9));
-    assert!(!dest.join(".overgit/.git/index").exists());
+    assert!(!dest.join(".overgit/gitdir/index").exists());
     cli_code(&dest, &args, 0);
     support::assert_file(&dest, "note", b"overlay payload");
     assert!(git_ok(&dest, "status --porcelain -uall").is_empty());

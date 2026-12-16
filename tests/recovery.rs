@@ -120,7 +120,7 @@ mod tests {
         sandbox.run("recovery list");
         sandbox.recovery("inspect", &id, "", 0);
         sandbox.recovery("restore", &id, "--to other.json --dry-run", 1);
-        fs::remove_file(sandbox.root.join(".overgit/.git/index")).unwrap();
+        fs::remove_file(sandbox.root.join(".overgit/gitdir/index")).unwrap();
         sandbox.run("recovery list");
         sandbox.recovery("inspect", &id, "", 0);
     }
@@ -250,7 +250,7 @@ mod tests {
         };
         other_cli(&[
             "clone",
-            sandbox.root.join(".overgit/.git").to_str().unwrap(),
+            sandbox.root.join(".overgit/gitdir").to_str().unwrap(),
         ]);
         sandbox.write("f", b"local divergence\n");
         sandbox.run("commit -m local");
@@ -260,7 +260,7 @@ mod tests {
             &[
                 "pull",
                 "--no-rebase",
-                other.join(".overgit/.git").to_str().unwrap(),
+                other.join(".overgit/gitdir").to_str().unwrap(),
             ],
             3,
         );
@@ -334,7 +334,7 @@ mod tests {
         let snapshot =
             |bytes: &[u8]| serde_json::json!({"mode":"100644","data":STANDARD.encode(bytes)});
         let manifest = sandbox.read(".overgit/manifest.json");
-        let index = sandbox.read(".overgit/.git/index");
+        let index = sandbox.read(".overgit/gitdir/index");
         let exclude = sandbox.read(".git/info/exclude");
         let head = String::from_utf8(sandbox.overlay("rev-parse HEAD")).unwrap();
         let destination = format!("old-parent/{}", "x".repeat(300));
@@ -449,13 +449,16 @@ mod tests {
         };
         other_cli(&[
             "clone",
-            sandbox.root.join(".overgit/.git").to_str().unwrap(),
+            sandbox.root.join(".overgit/gitdir").to_str().unwrap(),
         ]);
         sandbox.commit_file("released", b"committed on main\n", "add released");
-        other_cli(&["pull", sandbox.root.join(".overgit/.git").to_str().unwrap()]);
+        other_cli(&[
+            "pull",
+            sandbox.root.join(".overgit/gitdir").to_str().unwrap(),
+        ]);
         other_cli(&["rm", "released"]);
         other_cli(&["commit", "-m", "drop released"]);
-        sandbox.run(&["pull", other.join(".overgit/.git").to_str().unwrap()]);
+        sandbox.run(&["pull", other.join(".overgit/gitdir").to_str().unwrap()]);
         assert!(!sandbox.root.join(".overgit/local/backups").exists());
     }
 
@@ -672,7 +675,7 @@ mod tests {
         };
         other_cli(&[
             "clone",
-            sandbox.root.join(".overgit/.git").to_str().unwrap(),
+            sandbox.root.join(".overgit/gitdir").to_str().unwrap(),
         ]);
         sandbox.write("f1", b"local pull\n");
         sandbox.run("commit -m local-pull");
@@ -682,7 +685,7 @@ mod tests {
             &[
                 "pull",
                 "--no-rebase",
-                other.join(".overgit/.git").to_str().unwrap(),
+                other.join(".overgit/gitdir").to_str().unwrap(),
             ],
             3,
         );

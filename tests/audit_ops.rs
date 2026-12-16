@@ -51,7 +51,7 @@ mod tests {
     #[test]
     fn doctor_preserves_raw_overlay_exclude_comments_while_repairing_patterns() {
         let sandbox = Sandbox::new(&[("f", b"base\n")]).initialized();
-        let file = sandbox.root.join(".overgit/.git/info/exclude");
+        let file = sandbox.root.join(".overgit/gitdir/info/exclude");
         fs::write(&file, b"# raw \xff\n").unwrap();
         sandbox.run("doctor --fix");
         assert!(fs::read(file).unwrap().starts_with(b"# raw \xff\n"));

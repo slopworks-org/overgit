@@ -135,7 +135,7 @@ fn sync_recovery_is_bound_to_the_original_overlay_checkout() {
         }
         let before = repo.files([
             ".overgit/local/sync.json",
-            ".overgit/.git/index",
+            ".overgit/gitdir/index",
             MANIFEST,
             "f",
         ]);
@@ -144,7 +144,7 @@ fn sync_recovery_is_bound_to_the_original_overlay_checkout() {
             assert_eq!(
                 repo.files([
                     ".overgit/local/sync.json",
-                    ".overgit/.git/index",
+                    ".overgit/gitdir/index",
                     MANIFEST,
                     "f"
                 ]),
@@ -173,7 +173,7 @@ fn sync_keeps_the_checkout_that_supplied_its_merge_inputs() {
             r#"
 case " $* " in *" merge-file -p "*)
     touch "$MARK"
-    (unset GIT_INDEX_FILE; GIT_DIR="$ROOT/.overgit/.git" GIT_WORK_TREE="$ROOT" "$REAL_GIT" switch adjacent) ;;
+    (unset GIT_INDEX_FILE; GIT_DIR="$ROOT/.overgit/gitdir" GIT_WORK_TREE="$ROOT" "$REAL_GIT" switch adjacent) ;;
 esac"#,
         )
         .env("MARK", &mark)

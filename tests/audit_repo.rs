@@ -37,7 +37,7 @@ mod tests {
     #[test]
     fn overlay_info_parent_symlink_is_rejected_before_doctor_fix() {
         let sandbox = Sandbox::new(&[("tracked.txt", b"base\n")]).initialized();
-        let outside = redirect_directory(&sandbox, ".overgit/.git/info", "overlay-info");
+        let outside = redirect_directory(&sandbox, ".overgit/gitdir/info", "overlay-info");
         fs::write(outside.join("exclude"), b"# external sentinel\n").unwrap();
         sandbox.cli("doctor --fix", 1);
         assert_file(&outside, "exclude", b"# external sentinel\n");
@@ -46,7 +46,7 @@ mod tests {
     #[test]
     fn git_object_parent_symlink_cannot_redirect_owned_content() {
         let sandbox = Sandbox::new(&[("tracked.txt", b"base\n")]).initialized();
-        let outside = redirect_directory(&sandbox, ".overgit/.git/objects", "overlay-objects");
+        let outside = redirect_directory(&sandbox, ".overgit/gitdir/objects", "overlay-objects");
         let before = directory_entries(&outside);
         sandbox.write("private", b"never outside\n");
         sandbox.cli("add private", 1);

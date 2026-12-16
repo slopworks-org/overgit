@@ -12,7 +12,7 @@ mod tests {
             sandbox.commit_file("f", b"ours\nb\nc\n", "own f");
             sandbox.upstream(&[("f", Some(b"a\nb\ntheirs\n"))]);
             let lock = if overlay {
-                ".overgit/.git/index.lock"
+                ".overgit/gitdir/index.lock"
             } else {
                 sandbox.git("update-index --no-skip-worktree f");
                 ".git/index.lock"

@@ -95,7 +95,7 @@ fn decomposed_paths_survive_local_clone_pull_and_sibling_exclusions() {
     clone_base(&repo.root, &repo.root, &copy);
     cli_code(
         &copy,
-        &["clone", repo.root.join(".overgit/.git").to_str().unwrap()],
+        &["clone", repo.root.join(".overgit/gitdir").to_str().unwrap()],
         0,
     );
     assert_file(&copy, NFD, b"initial private\n");

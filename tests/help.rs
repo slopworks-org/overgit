@@ -74,3 +74,25 @@ fn version_matches_build_or_package_version() -> anyhow::Result<()> {
     assert_eq!(output.stdout_text().trim(), format!("overgit {expected}"));
     Ok(())
 }
+
+#[test]
+fn safety_help_warns_about_raw_clean_and_stash_all() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    for subcommand in ["init", "base", "apply"] {
+        let output = Command::new(env!("CARGO_BIN_EXE_overgit"))
+            .current_dir(temp.path())
+            .args([subcommand, "--help"])
+            .output()?;
+        output.assert_success();
+        let help = output.stdout_text();
+        assert!(help.contains("git clean -xfd/-Xfd"), "{subcommand}: {help}");
+        assert!(help.contains("git stash -a/--all"), "{subcommand}: {help}");
+        assert!(help.contains("overgit base clean"), "{subcommand}: {help}");
+        assert!(
+            help.contains("overgit base stash -u")
+                || (help.contains("overgit base stash") && help.contains("-u")),
+            "{subcommand}: {help}"
+        );
+    }
+    Ok(())
+}

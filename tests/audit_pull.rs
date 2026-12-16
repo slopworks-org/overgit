@@ -10,7 +10,7 @@ mod tests {
             Self::commit(&self.destination, b"local overlay\n", "local");
         }
         fn index(&self) -> Vec<u8> {
-            fs::read(self.destination.join(".overgit/.git/index")).unwrap()
+            fs::read(self.destination.join(".overgit/gitdir/index")).unwrap()
         }
         fn head(&self) -> Vec<u8> {
             cli(&self.destination, "git rev-parse HEAD", 0).stdout
@@ -22,7 +22,7 @@ mod tests {
         Pair::commit(&pair.source, b"updated\n", "updated");
         cli(
             pair.temporary.path(),
-            "-C other pull --ff-only ../base/.overgit/.git HEAD",
+            "-C other pull --ff-only ../base/.overgit/gitdir HEAD",
             0,
         );
         assert_file(&pair.destination, "f", b"updated\n");

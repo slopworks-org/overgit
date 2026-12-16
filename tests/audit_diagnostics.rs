@@ -211,7 +211,7 @@ mod tests {
         fs::remove_file(
             sandbox
                 .root
-                .join(".overgit/.git/objects")
+                .join(".overgit/gitdir/objects")
                 .join(&oid[..2])
                 .join(&oid[2..]),
         )
@@ -290,9 +290,9 @@ mod tests {
         assert!(has_code(&sandbox.doctor(4), "overlay-unavailable"));
         sandbox.init();
         sandbox.own();
-        fs::remove_file(sandbox.root.join(".overgit/.git/HEAD")).unwrap();
+        fs::remove_file(sandbox.root.join(".overgit/gitdir/HEAD")).unwrap();
         assert!(has_code(&sandbox.doctor(4), "overlay-unavailable"));
-        fs::remove_dir_all(sandbox.root.join(".overgit/.git")).unwrap();
+        fs::remove_dir_all(sandbox.root.join(".overgit/gitdir")).unwrap();
         let report = sandbox.doctor(4);
         assert!(has_code(&report, "overlay-unavailable"));
         assert!(has_code(&report, "clean-unprotected"));

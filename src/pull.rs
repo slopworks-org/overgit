@@ -354,21 +354,31 @@ fn temporary_checkout(repo: &Repo, directory: &Path) -> Result<Repo> {
     // A disposable base lets the normal path validator inspect the temporary overlay.
     // Source base files are never copied, checked out or modified here.
     git::run(&root, ["init", "--quiet"])?;
+    fs::create_dir(root.join(".overgit"))?;
+    let scratch = tempfile::tempdir()?;
+    let mut separate_git_dir = std::ffi::OsString::from("--separate-git-dir=");
+    separate_git_dir.push(root.join(crate::repo::OVERLAY_GIT_DIR));
     git::checked(
         git::command(&root)
-            .args([
-                "clone",
-                "--shared",
-                "--no-checkout",
-                "--origin",
-                "origin",
-                "--",
-            ])
+            .args(["clone", "--shared", "--no-checkout", "--origin", "origin"])
+            .arg(separate_git_dir)
+            .arg("--")
             .arg(repo.overlay_dir())
-            .arg(root.join(".overgit")),
+            .arg(scratch.path().join("checkout")),
         None,
     )?;
+    drop(scratch);
     let checkout = Repo::isolated(&root)?;
+    let unset = git::output(
+        checkout
+            .overlay_cmd()
+            .args(["config", "--local", "--unset-all", "core.worktree"]),
+        None,
+    )?;
+    ensure!(
+        unset.status.success() || unset.status.code() == Some(5),
+        "cannot clear temporary overlay core.worktree"
+    );
     // clone's origin and tracking refs refer to the source checkout. Replace them with
     // the source's actual configuration and refs before asking Git to pull.
     checkout.overlay(["config", "--remove-section", "remote.origin"])?;

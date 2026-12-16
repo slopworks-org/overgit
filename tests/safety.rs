@@ -114,12 +114,13 @@ mod tests {
         sandbox.commit_file("victim", b"saved overlay\n", "saved");
         sandbox.overlay("update-index --force-remove -- victim");
         sandbox.write("victim", b"ordinary edit\n");
-        sandbox.write(".overgit/.git/info/exclude", b"# custom\n");
+        sandbox.write(".overgit/gitdir/info/exclude", b"# custom\n");
         sandbox.cli("doctor", 4);
         sandbox.run("doctor --fix");
         sandbox.assert_file("victim", b"ordinary edit\n");
         assert_eq!(sandbox.overlay("show :victim"), b"saved overlay\n");
-        let exclude = fs::read_to_string(sandbox.root.join(".overgit/.git/info/exclude")).unwrap();
+        let exclude =
+            fs::read_to_string(sandbox.root.join(".overgit/gitdir/info/exclude")).unwrap();
         assert!(exclude.contains("# custom"));
         assert!(exclude.contains("/.overgit/local/"));
     }

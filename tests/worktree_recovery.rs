@@ -21,7 +21,7 @@ mod tests {
             &[
                 "pull",
                 "--no-rebase",
-                pair.source.join(".overgit/.git").to_str().unwrap(),
+                pair.source.join(".overgit/gitdir").to_str().unwrap(),
                 "HEAD",
             ],
             3,

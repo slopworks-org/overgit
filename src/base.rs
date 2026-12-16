@@ -20,29 +20,115 @@ use Hooks::{DetachAttach, IndexedPatch, ReadOnly};
 const TRACK_STAT: &str = "core.ignoreStat=false";
 const RM_OPTIONS: &str = "n,dry-run q,quiet cached f,force r ignore-unmatch sparse pathspec-from-file= pathspec-file-nul";
 const APPLY_OPTIONS: &str = "exclude= include= p= no-add stat numstat summary check index N,intent-to-add cached unsafe-paths apply 3,3way ours theirs union build-fake-ancestor= z C= whitespace= ignore-space-change ignore-whitespace R,reverse unidiff-zero reject allow-overlap v,verbose q,quiet inaccurate-eof recount directory= allow-empty binary allow-binary-replacement";
-fn rule(cwd: &Path, globals: &[OsString], root: &Path, args: &[OsString]) -> Result<Hooks> {
+const STASH_OPTIONS: &str = "p,patch S,staged k,keep-index q,quiet u,include-untracked a,all m,message= U,unified= inter-hunk-context= auto-advance pathspec-from-file= pathspec-file-nul";
+
+fn raw_stash_has_all(args: &[OsString]) -> bool {
+    let mut all = false;
+    let mut i = 0;
+    while i < args.len() {
+        let bytes = args[i].as_bytes();
+        if bytes == b"--" {
+            break;
+        }
+        if matches!(
+            bytes,
+            b"-m"
+                | b"--message"
+                | b"-U"
+                | b"--unified"
+                | b"--inter-hunk-context"
+                | b"--pathspec-from-file"
+        ) {
+            i += 2;
+            continue;
+        }
+        if bytes == b"--all" {
+            all = true;
+        } else if bytes == b"--no-all" {
+            all = false;
+        } else if bytes.starts_with(b"-") && !bytes.starts_with(b"--") && bytes.len() > 1 {
+            let short = &bytes[1..];
+            for (pos, &b) in short.iter().enumerate() {
+                if b == b'a' {
+                    all = true;
+                } else if matches!(b, b'm' | b'U') {
+                    if pos + 1 == short.len() {
+                        i += 1;
+                    }
+                    break;
+                }
+            }
+        }
+        i += 1;
+    }
+    all
+}
+
+fn clean_insert_index(args: &[OsString]) -> usize {
+    let mut i = 0;
+    while i < args.len() {
+        let bytes = args[i].as_bytes();
+        if bytes == b"--" {
+            return i;
+        }
+        if bytes == b"--exclude" {
+            i += 2;
+            continue;
+        }
+        if bytes.starts_with(b"-")
+            && !bytes.starts_with(b"--")
+            && bytes.len() > 1
+            && let Some(pos) = bytes[1..].iter().position(|&b| b == b'e')
+            && pos + 1 == bytes[1..].len()
+        {
+            i += 2;
+            continue;
+        }
+        i += 1;
+    }
+    args.len()
+}
+
+fn rule(
+    cwd: &Path,
+    globals: &[OsString],
+    root: &Path,
+    args: &[OsString],
+) -> Result<(Hooks, Option<[&'static str; 3]>)> {
     let option = args.get(1).and_then(|arg| arg.to_str());
+    let mut parse_offset = 1usize;
     let spec = match args[0].to_str().unwrap_or_default() {
-        _ if option == Some("-h") => return Ok(ReadOnly),
+        _ if option == Some("-h") => return Ok((ReadOnly, None)),
         "mv" => "v,verbose f,force n,dry-run k sparse",
         "rm" => RM_OPTIONS,
         "clean" => "q,quiet n,dry-run f,force i,interactive d e,exclude= x X",
         "apply" => APPLY_OPTIONS,
-        "commit" => return Ok(Hooks::Commit),
-        "stash" if matches!(option, Some("list" | "show")) => return Ok(ReadOnly),
+        "commit" => return Ok((Hooks::Commit, None)),
+        "stash" if matches!(option, Some("list" | "show")) => return Ok((ReadOnly, None)),
+        "stash"
+            if option.is_none()
+                || option
+                    .is_some_and(|arg| matches!(arg, "push" | "save") || arg.starts_with('-')) =>
+        {
+            if matches!(option, Some("push" | "save")) {
+                parse_offset = 2;
+            }
+            STASH_OPTIONS
+        }
         "status" | "diff" | "log" | "show" | "blame" | "grep" | "rev-parse" | "ls-files"
-        | "help" => return Ok(ReadOnly),
+        | "help" => return Ok((ReadOnly, None)),
         "pull" | "merge" | "rebase" | "checkout" | "switch" | "reset" | "cherry-pick"
-        | "revert" | "stash" | "restore" | "bisect" | "am" => return Ok(DetachAttach),
-        _ => return Ok(Hooks::None),
+        | "revert" | "stash" | "restore" | "bisect" | "am" => return Ok((DetachAttach, None)),
+        _ => return Ok((Hooks::None, None)),
     };
+    let parse_args = &args[parse_offset..];
     let spec = format!("options\n--\n{} \n", spec.replace(' ', " \n"));
     let mut parse = git(cwd, globals);
     parse.args(["rev-parse", "--parseopt", "--stuck-long", "--"]);
-    let out = crate::git::output(parse.args(&args[1..]), Some(spec.as_bytes()))?;
+    let out = crate::git::output(parse.args(parse_args), Some(spec.as_bytes()))?;
     let parsed = out.stdout.strip_prefix(b"set -- ");
     if parsed.is_none() && !out.stdout.is_empty() {
-        return Ok(ReadOnly); // Git printed help or completion.
+        return Ok((ReadOnly, None)); // Git printed help or completion.
     }
     let words = alias_words(parsed.unwrap_or_default()).context("invalid Git option list")?;
     let flags = words.split(|w| w == "--").next().unwrap_or_default();
@@ -52,25 +138,70 @@ fn rule(cwd: &Path, globals: &[OsString], root: &Path, args: &[OsString]) -> Res
     let ancestor = flags.iter().any(|w| w.as_bytes().starts_with(fake_index));
     let report = ["stat", "numstat", "check", "summary"].into_iter().any(on);
     if on("dry-run") || (report && !on("apply") && !ancestor) {
-        return Ok(ReadOnly);
+        return Ok((ReadOnly, None));
     }
+    if args[0] == "stash" && !root.join(crate::repo::LEGACY_OVERLAY_GIT_DIR).exists() {
+        let stash_all = if parsed.is_some() {
+            on("all")
+        } else {
+            raw_stash_has_all(parse_args)
+        };
+        ensure!(
+            !stash_all,
+            "refusing `stash -a`/`--all`: stashing ignored files would sweep .overgit/ into the base stash; use `-u`/`--include-untracked` instead"
+        );
+    }
+    let mut clean_excludes = None;
     if args[0] == "clean" {
-        let mut clean = git(cwd, globals);
-        clean.args(["clean", "-ndx"]);
-        let force = |w: &&OsString| matches!(w.as_bytes(), b"--force" | b"--no-force");
-        clean.args(flags.iter().filter(force));
-        if parsed.is_none() {
-            // Unknown options may consume operands. Overestimate force on this error path.
-            let bytes = args.iter().flat_map(|w| w.as_bytes());
-            clean.args(bytes.filter(|&&b| b == b'f').take(2).map(|_| "-f"));
-        }
-        let probe = clean.arg("--").arg(root.join(".overgit")).output()?;
-        crate::git::check(&probe)?;
         let refusal = "refusing clean flags that could delete .overgit. Use a single -f (`overgit base -c clean.requireForce=true clean -f`) with your other options and paths.";
-        ensure!(probe.stdout.is_empty(), "{refusal}");
+        if root.join(crate::repo::LEGACY_OVERLAY_GIT_DIR).exists() {
+            let mut clean = git(cwd, globals);
+            clean.args(["clean", "-ndx"]);
+            let force = |w: &&OsString| matches!(w.as_bytes(), b"--force" | b"--no-force");
+            clean.args(flags.iter().filter(force));
+            if parsed.is_none() {
+                // Unknown options may consume operands. Overestimate force on this error path.
+                let bytes = args.iter().flat_map(|w| w.as_bytes());
+                clean.args(bytes.filter(|&&b| b == b'f').take(2).map(|_| "-f"));
+            }
+            let probe = clean.arg("--").arg(root.join(".overgit")).output()?;
+            crate::git::check(&probe)?;
+            ensure!(probe.stdout.is_empty(), "{refusal}");
+        } else {
+            ensure!(parsed.is_some(), "{refusal}");
+            let mut force_level = 0usize;
+            for flag in flags {
+                if flag == "--force" {
+                    force_level += 1;
+                } else if flag == "--no-force" {
+                    force_level = 0;
+                }
+            }
+            let require_force = git(cwd, globals)
+                .args([
+                    "config",
+                    "--type=bool",
+                    "--default=true",
+                    "--get",
+                    "clean.requireForce",
+                ])
+                .output()?;
+            crate::git::check(&require_force)?;
+            let require_force = crate::git::text(require_force.stdout)? == "true";
+            ensure!(force_level < 2 && require_force, "{refusal}");
+            let ignore_only = flags.iter().any(|flag| flag == "-X");
+            clean_excludes = Some(if ignore_only {
+                ["!/.overgit", "!/.overgit/", "!/.overgit/**"]
+            } else {
+                ["/.overgit", "/.overgit/", "/.overgit/**"]
+            });
+        }
     }
     let index = on("index") || on("3way");
-    Ok(if index { IndexedPatch } else { DetachAttach })
+    Ok((
+        if index { IndexedPatch } else { DetachAttach },
+        clean_excludes,
+    ))
 }
 fn subcommand(args: &[OsString]) -> Option<usize> {
     let mut words = args.iter().enumerate();
@@ -148,17 +279,26 @@ fn alias(cwd: &Path, globals: &[OsString], name: &[u8]) -> Result<Option<Vec<OsS
     }
     Ok(expansion)
 }
-fn hooks(cwd: &Path, args: &[OsString], root: &Path) -> Result<Hooks> {
-    let mut args = args.to_vec();
+fn hooks(cwd: &Path, args: &mut Vec<OsString>, root: &Path) -> Result<Hooks> {
+    let mut expanded = args.clone();
     let mut seen = std::collections::HashSet::new();
     for _ in 0..16 {
-        let Some(i) = subcommand(&args).filter(|i| seen.insert(args[*i].clone())) else {
+        let Some(i) = subcommand(&expanded).filter(|i| seen.insert(expanded[*i].clone())) else {
             return Ok(Hooks::None); // Git handles invalid invocations and alias cycles.
         };
-        let Some(words) = alias(cwd, &args[..i], args[i].as_bytes())? else {
-            return rule(cwd, &args[..i], root, &args[i..]);
+        let Some(words) = alias(cwd, &expanded[..i], expanded[i].as_bytes())? else {
+            let (hooks, clean_excludes) = rule(cwd, &expanded[..i], root, &expanded[i..])?;
+            if let Some(excludes) = clean_excludes {
+                let insert_at = i + 1 + clean_insert_index(&expanded[i + 1..]);
+                let extra = excludes
+                    .into_iter()
+                    .flat_map(|pattern| [OsString::from("-e"), OsString::from(pattern)]);
+                expanded.splice(insert_at..insert_at, extra);
+                *args = expanded;
+            }
+            return Ok(hooks);
         };
-        args.splice(i..=i, words);
+        expanded.splice(i..=i, words);
     }
     anyhow::bail!("Git alias chain is too deep; run overgit base with the expanded command")
 }
@@ -221,10 +361,13 @@ pub fn run(cwd: &Path, args: &[OsString]) -> Result<i32> {
         return passthrough(&mut child);
     };
     let root = match git_path(cwd, &args[..i], "--show-toplevel")? {
-        Some(root) if root.join(".overgit/.git").try_exists()? => root,
+        Some(root) if Repo::has_overlay_at(&root)? => root,
         _ => return passthrough(&mut child),
     };
-    let hooks = hooks(cwd, args, &root)?;
+    let mut child_args = args.to_vec();
+    let hooks = hooks(cwd, &mut child_args, &root)?;
+    let mut child = Command::new("git");
+    child.current_dir(cwd).args(&child_args);
     let writes = matches!(hooks, DetachAttach | IndexedPatch);
     if !writes && !root.join(".overgit/local/detached.json").try_exists()? {
         return passthrough(&mut child);

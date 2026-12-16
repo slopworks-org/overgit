@@ -126,7 +126,7 @@ mod tests {
             sandbox.temporary.path(),
             &[
                 "clone",
-                root.join(".overgit/.git").to_str().unwrap(),
+                root.join(".overgit/gitdir").to_str().unwrap(),
                 reader.to_str().unwrap(),
                 "--base",
                 root.to_str().unwrap(),
@@ -678,7 +678,7 @@ mod tests {
             &other,
             &[
                 "clone",
-                sandbox.root.join(".overgit/.git").to_str().unwrap(),
+                sandbox.root.join(".overgit/gitdir").to_str().unwrap(),
             ],
             0,
         );
@@ -926,7 +926,7 @@ mod tests {
                 .output()
                 .unwrap();
         output.assert_success();
-        assert!(sandbox.root.join(".overgit/.git").exists());
+        assert!(sandbox.root.join(".overgit/gitdir").exists());
         assert!(!other.root.join(".overgit").exists());
         assert_eq!(git_ok(&other.root, "ls-files --stage"), before);
     }
@@ -1160,7 +1160,7 @@ mod tests {
             git_ok(&sandbox.root, "ls-files --stage -z"),
             base_index_before
         );
-        assert!(!sandbox.root.join(".overgit/.git/MERGE_HEAD").exists());
+        assert!(!sandbox.root.join(".overgit/gitdir/MERGE_HEAD").exists());
         sandbox.clean_base();
     }
 

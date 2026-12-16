@@ -24,7 +24,7 @@ mod tests {
         let original_exclude = fs::read(sibling.join(".git/info/exclude")).unwrap();
         let binary = env!("CARGO_BIN_EXE_overgit");
         run(&root, binary, &["init"]);
-        assert!(root.join(".overgit/.git").is_dir());
+        assert!(root.join(".overgit/gitdir").is_dir());
         assert!(!sibling.join(".overgit").exists());
         fs::write(root.join("tracked"), b"overlay\n").unwrap();
         run(&root, binary, &["add", "tracked"]);

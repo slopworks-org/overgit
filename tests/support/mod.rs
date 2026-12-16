@@ -294,7 +294,7 @@ impl Sandbox {
     pub fn metadata(&self) -> [Vec<u8>; 4] {
         self.files([
             ".overgit/manifest.json",
-            ".overgit/.git/index",
+            ".overgit/gitdir/index",
             ".git/index",
             ".git/info/exclude",
         ])
@@ -345,7 +345,7 @@ impl Sandbox {
     }
 
     pub fn overlay_input(&self, args: &[&str], input: &[u8]) -> Vec<u8> {
-        self.git_input(&["--git-dir=.overgit/.git", "--work-tree=."], args, input)
+        self.git_input(&["--git-dir=.overgit/gitdir", "--work-tree=."], args, input)
     }
     pub fn git_input(&self, globals: &[&str], args: &[&str], input: &[u8]) -> Vec<u8> {
         let out = with_input(self.command("git").args(globals).args(args), input);
@@ -449,7 +449,7 @@ impl Pair {
         let sandbox =
             Sandbox::new(&[("f", b"base\n"), ("unrelated", b"base only\n")]).initialized();
         sandbox.commit_file("f", b"common overlay\n", "common overlay");
-        let destination = sandbox.clone_overlay(&sandbox.root.join(".overgit/.git"));
+        let destination = sandbox.clone_overlay(&sandbox.root.join(".overgit/gitdir"));
         Self {
             temporary: sandbox.temporary,
             source: sandbox.root,

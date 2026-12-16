@@ -19,7 +19,7 @@ fn directory_ignore_negations_are_checked_before_accepting_ownership() {
 
     let fresh = Sandbox::new(&[(".gitignore", b"!.overgit/\n")]);
     fresh.cli("init", 1);
-    fresh.assert_paths(&[], &[".overgit/.git"]);
+    fresh.assert_paths(&[], &[".overgit/gitdir", ".overgit/.git"]);
 
     let global = Sandbox::new(&[(".gitignore", b"!*.md\n")]).initialized();
     global.write(".git/user-excludes", b"/drafts/\n");
@@ -61,7 +61,7 @@ fn failed_pull_restores_the_original_effective_ignore_rules() {
     support::clone_base(repo.temporary.path(), &repo.root, &directory);
     support::git_ok(&directory, "rm x.md");
     support::git_ok(&directory, "commit -m removal");
-    let remote = repo.root.join(".overgit/.git");
+    let remote = repo.root.join(".overgit/gitdir");
     cli_code(&directory, &["clone", remote.to_str().unwrap()], 0);
     repo.commit_file(".gitignore", b"!*.md\n", "include-markdown");
     let head = cli_code(&directory, "git rev-parse HEAD", 0).stdout;
@@ -78,7 +78,7 @@ fn a_rejecting_pre_commit_hook_keeps_its_staged_edits() {
     let repo = Sandbox::new(&[]).initialized();
     repo.own_file("owned", b"original");
     let head = repo.overlay("rev-parse HEAD");
-    let hook = ".overgit/.git/hooks/pre-commit";
+    let hook = ".overgit/gitdir/hooks/pre-commit";
     repo.write(
         hook,
         br#"#!/bin/sh
@@ -208,9 +208,9 @@ esac"#,
         .output()
         .unwrap();
         assert_eq!(interrupted.status.signal(), Some(15));
-        assert!(dest.join(".overgit/.git/index.lock").exists());
+        assert!(dest.join(".overgit/gitdir/index.lock").exists());
         cli_code(dest, "pull --abort", 0);
-        assert!(!dest.join(".overgit/.git/index.lock").exists());
+        assert!(!dest.join(".overgit/gitdir/index.lock").exists());
         let expected = if after {
             b"incoming\n".as_slice()
         } else {
@@ -264,7 +264,7 @@ fn clone_retry_and_isolated_pull_honor_the_user_default_remote_name() {
     source.commit_file("note", b"shared", "own");
     let dest = source.temporary.path().join("reader");
     fs::create_dir(&dest).unwrap();
-    let remote = source.root.join(".overgit/.git");
+    let remote = source.root.join(".overgit/gitdir");
     for action in [
         vec![
             "clone",

@@ -59,7 +59,7 @@ diagnostics! {
         "run sync and choose an explicit ownership decision";
     ASSUME_UNCHANGED: WARNING, "assume-unchanged",
         "base has an assume-unchanged flag",
-        "unowned assume-unchanged flags are left under your control; clear explicitly if unwanted";
+        "left under your control; clear it with git if unwanted";
     BASE_DETACHED: INFO, "base-detached",
         "base HEAD is detached",
         "this is supported; select a branch before relying on upstream tracking";
@@ -77,7 +77,7 @@ diagnostics! {
         "finish or abort the base operation, or disable sparse checkout, before mutating the overlay";
     BASE_PULL_OWNED: WARNING, "base-pull-owned",
         "fetched upstream changes an owned path",
-        "run overgit base pull (followed by overgit sync) to update the base safely";
+        "run overgit base pull, then overgit sync";
     BASE_SPARSE_CHECKOUT: WARNING, "base-sparse-checkout",
         "",
         "finish or abort the base operation, or disable sparse checkout, before mutating the overlay";

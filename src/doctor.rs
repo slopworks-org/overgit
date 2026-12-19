@@ -547,7 +547,7 @@ fn render_infos(
     if !routine.is_empty() {
         writeln!(
             out,
-            "info: {} active (run `overgit list` to view)",
+            "info: {} active (run overgit list to view)",
             routine.join(", ")
         )?;
     }
@@ -587,9 +587,7 @@ fn examine(repo: &Repo, fix: bool, rebuild: bool) -> Result<Vec<Problem>> {
                 findings::LEGACY_OVERLAY_GITDIR
                     .at(LEGACY_OVERLAY_GIT_DIR)
                     .fixable(false)
-                    .with_hint(
-                        "resolve the migration blocker above (remove or prune broken or stale worktrees), then migrate with `overgit doctor --fix`",
-                    )
+                    .with_hint("fix the blocker above, then retry overgit doctor --fix")
                     .because(format!(
                         "overlay uses legacy .overgit/.git layout, but automatic migration was skipped ({reason:#})"
                     )),
@@ -845,11 +843,11 @@ impl Audit<'_> {
             if flags.assume {
                 let can_fix = owned && !staged.contains(path) && self.repo.work(path).is_ok();
                 let hint = if can_fix {
-                    "run doctor --fix to clear the owned assume-unchanged flag"
+                    "run doctor --fix to clear this flag"
                 } else if owned {
-                    "resolve the staged change or path obstruction before clearing this assume-unchanged flag"
+                    "fix the staged change or path error first"
                 } else {
-                    "unowned assume-unchanged flags are left under your control; clear explicitly if unwanted"
+                    "left under your control; clear it with git if unwanted"
                 };
                 self.report(
                     findings::ASSUME_UNCHANGED
@@ -870,9 +868,9 @@ impl Audit<'_> {
                 let can_fix = self.repo.work(path).is_ok();
                 let mut finding = findings::OWNED_SKIP_MISSING.at(path);
                 if !can_fix {
-                    finding = finding.fixable(false).with_hint(
-                        "repair the reported path obstruction before hiding it from the base",
-                    );
+                    finding = finding
+                        .fixable(false)
+                        .with_hint("fix the path error above before hiding it from the base");
                 }
                 self.report(finding);
                 if self.fix && can_fix {

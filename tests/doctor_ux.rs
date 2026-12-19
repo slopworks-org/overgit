@@ -82,7 +82,7 @@ mod tests {
         assert!(human.contains("warning: legacy-overlay-gitdir"), "{human}");
         assert!(!human.contains("run doctor --fix"), "{human}");
         assert!(
-            human.contains("resolve the migration blocker") && human.contains("remove or prune"),
+            human.contains("fix the blocker above, then retry overgit doctor --fix"),
             "{human}"
         );
 
@@ -130,8 +130,7 @@ mod tests {
             human.contains("paths: \"f1\", \"f2\", \"f3\", \"f4\", \"f5\" (+2 more)"),
             "{human}"
         );
-        let expected_hint =
-            "run overgit base pull (followed by overgit sync) to update the base safely";
+        let expected_hint = "run overgit base pull, then overgit sync";
         assert_eq!(human.matches(expected_hint).count(), 1, "{human}");
 
         let porcelain = sandbox.cli("doctor --porcelain", 4).json();
@@ -166,7 +165,7 @@ mod tests {
         assert!(!human.contains("warning:"), "{human}");
         assert!(
             human.contains(
-                "info: 2 opaque directories, 1 delete pattern active (run `overgit list` to view)"
+                "info: 2 opaque directories, 1 delete pattern active (run overgit list to view)"
             ),
             "{human}"
         );
@@ -198,9 +197,7 @@ mod tests {
         let warn_pos = combined.find("warning: unowned-skip").unwrap();
         let detached_pos = combined.find("info: base-detached").unwrap();
         let summary_pos = combined
-            .find(
-                "info: 2 opaque directories, 1 delete pattern active (run `overgit list` to view)",
-            )
+            .find("info: 2 opaque directories, 1 delete pattern active (run overgit list to view)")
             .unwrap();
         assert!(warn_pos < detached_pos, "{combined}");
         assert!(detached_pos < summary_pos, "{combined}");
@@ -224,7 +221,7 @@ mod tests {
         let out = info_only.run("doctor --fix").stdout_text().into_owned();
         assert!(out.contains("fix: nothing to fix\nhealthy\n"), "{out}");
         assert!(
-            out.contains("info: 1 opaque directory active (run `overgit list` to view)"),
+            out.contains("info: 1 opaque directory active (run overgit list to view)"),
             "{out}"
         );
 
@@ -306,7 +303,7 @@ mod tests {
         assert_eq!(unowned["fixable"], false);
         assert_eq!(
             unowned["hint"],
-            "unowned assume-unchanged flags are left under your control; clear explicitly if unwanted"
+            "left under your control; clear it with git if unwanted"
         );
 
         let staged = row(
@@ -315,10 +312,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(staged["fixable"], false);
-        assert_eq!(
-            staged["hint"],
-            "resolve the staged change or path obstruction before clearing this assume-unchanged flag"
-        );
+        assert_eq!(staged["hint"], "fix the staged change or path error first");
 
         let clean = row(
             &porcelain,
@@ -326,10 +320,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(clean["fixable"], true);
-        assert_eq!(
-            clean["hint"],
-            "run doctor --fix to clear the owned assume-unchanged flag"
-        );
+        assert_eq!(clean["hint"], "run doctor --fix to clear this flag");
         assert_no_misleading_fix_hint(&porcelain);
 
         // Corrupt manifest with no valid index or HEAD copy reports rebuild skip reason.

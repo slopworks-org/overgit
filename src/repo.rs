@@ -8,8 +8,9 @@ use anyhow::{Context as _, Result, bail, ensure};
 use once_cell::unsync::OnceCell;
 use sha2::{Digest as _, Sha256};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     ffi::OsStr,
+    fmt::Write as _,
     fs::{self, File},
     io::Write as _,
     os::unix::{
@@ -601,26 +602,55 @@ impl Repo {
     }
     pub fn index(&self, overlay: bool) -> Result<BTreeMap<String, (String, String)>> {
         let bytes = self.read_index(overlay, None)?;
-        let mut result = BTreeMap::new();
-        for record in git::records(&bytes) {
-            let (header, raw) = git::fields(record, "invalid Git index record")?;
-            let (mode, oid, stage) = index_header(header)?;
-            if stage.context("index stage missing")? != "0" {
-                ensure!(
-                    !overlay,
-                    "unmerged overlay index; finish the Git operation first"
-                );
-                continue;
-            }
-            match str::from_utf8(raw) {
-                Ok(path) => {
-                    result.insert(path.to_owned(), (mode.into(), oid.into()));
-                }
-                Err(error) if overlay => return Err(error.into()),
-                Err(_) => {}
+        parse_index_bytes(&bytes, overlay)
+    }
+    pub(crate) fn sibling_base_index(
+        &self,
+        root: &Path,
+    ) -> Result<BTreeMap<String, (String, String)>> {
+        for relative in [
+            ".git",
+            ".overgit",
+            OVERLAY_GIT_DIR,
+            LEGACY_OVERLAY_GIT_DIR,
+            ".overgit/local",
+            MANIFEST,
+        ] {
+            ensure_not_symlink(&root.join(relative))?;
+        }
+        for relative in [OVERLAY_GIT_DIR, LEGACY_OVERLAY_GIT_DIR] {
+            let path = root.join(relative);
+            if path.exists() {
+                ensure_gitfile_metadata(&path)?;
             }
         }
-        Ok(result)
+        let dot_git = root.join(".git");
+        let same_common = if dot_git.is_file() {
+            ensure_gitfile_metadata(&dot_git)?;
+            let gitdir = read_gitfile_target(&dot_git)?;
+            ensure_git_metadata(&gitdir)?;
+            let common_file = gitdir.join("commondir");
+            ensure_not_symlink(&common_file)?;
+            if let Ok(bytes) = fs::read(&common_file) {
+                let raw = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+                let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+                let resolved = gitdir.join(OsStr::from_bytes(raw));
+                ensure_git_metadata(&resolved)?;
+                same_existing_path(&resolved, &self.common).unwrap_or(false)
+            } else {
+                false
+            }
+        } else if dot_git.is_dir() {
+            ensure_git_metadata(&dot_git)?;
+            same_existing_path(&dot_git, &self.common).unwrap_or(false)
+        } else {
+            bail!("missing or invalid .git at {}", root.display());
+        };
+        if !same_common {
+            return Self::discover(root)?.index(false);
+        }
+        let bytes = git::run(root, ["ls-files", "--stage", "-z"])?;
+        parse_index_bytes(&bytes, false)
     }
     pub fn index_file(&self, path: &str, overlay: bool) -> Result<Option<(String, String)>> {
         let bytes = self.read_index(overlay, Some(path))?;
@@ -819,7 +849,13 @@ impl Repo {
         };
         self.blob(path, overlay, mode, &oid).map(Some)
     }
-    fn blob(&self, path: &str, overlay: bool, mode: String, oid: &str) -> Result<Snapshot> {
+    pub(crate) fn blob(
+        &self,
+        path: &str,
+        overlay: bool,
+        mode: String,
+        oid: &str,
+    ) -> Result<Snapshot> {
         ensure!(mode != "160000", "submodules are unsupported at {path:?}");
         let data = self.read_object(path, overlay, &mode, oid)?;
         Ok(Snapshot { mode, data })
@@ -831,11 +867,7 @@ impl Repo {
         self.head_tree_snapshot(path, overlay, false)
     }
     pub fn committed_snapshot(&self, path: &str, overlay: bool) -> Result<Option<Snapshot>> {
-        if overlay {
-            if self.head(true)?.is_none() {
-                return Ok(None);
-            }
-        } else if !self.base_head_exists()? {
+        if !self.head_exists(overlay)? {
             return Ok(None);
         }
         self.head_tree_snapshot(path, overlay, true)
@@ -862,10 +894,10 @@ impl Repo {
         allow_non_blob: bool,
     ) -> Result<Option<Snapshot>> {
         let bytes = if overlay {
-            if self.head(true)?.is_none() {
+            if !self.head_exists(true)? {
                 return Ok(None);
             }
-            self.overlay(["ls-tree", "-z", "HEAD", "--", path])?
+            self.head_tree_entry(path, true)?
         } else {
             self.base_tree_entry(path)?
         };
@@ -942,18 +974,10 @@ impl Repo {
         &self,
         validate: bool,
     ) -> Result<impl Iterator<Item = Result<(String, Snapshot)>> + '_> {
-        // Freeze the path, mode and object IDs in one listing. Read large blobs
-        // one at a time from those IDs, even if a later Git command stages edits.
-        Ok(self
-            .index(true)?
-            .into_iter()
-            .map(move |(path, (mode, oid))| {
-                let value = self.blob(&path, true, mode, &oid)?;
-                if validate {
-                    value.validate()?;
-                }
-                Ok((path, value))
-            }))
+        // Freeze the path, mode and object IDs in one listing. Stream blobs in a
+        // single pipelined cat-file pass, falling back to live reads on any error.
+        let index = self.index(true)?;
+        Ok(crate::inspection::BlobStream::new(self, index, validate))
     }
     pub fn restore_objects(
         &self,
@@ -966,9 +990,11 @@ impl Repo {
                 self.rescue(&path, &value)?;
             }
         }
-        for value in original.values() {
-            self.store_blob(&value.data)?;
-        }
+        let payloads: Vec<&[u8]> = original
+            .values()
+            .map(|value| value.data.as_slice())
+            .collect();
+        self.store_blobs(&payloads)?;
         Ok(())
     }
     pub fn store_blob(&self, data: &[u8]) -> Result<Vec<u8>> {
@@ -976,6 +1002,128 @@ impl Repo {
             self.overlay_cmd().args(["hash-object", "-w", "--stdin"]),
             Some(data),
         )
+    }
+    pub(crate) fn for_replacement_pass<'a>(
+        &self,
+        paths: impl IntoIterator<Item = &'a str>,
+    ) -> std::borrow::Cow<'_, Self> {
+        let mut count = 0_usize;
+        for path in paths {
+            count += 1;
+            if Path::new(path)
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|name| name.eq_ignore_ascii_case(".gitattributes"))
+            {
+                return std::borrow::Cow::Borrowed(self);
+            }
+        }
+        if count <= 1 {
+            return std::borrow::Cow::Borrowed(self);
+        }
+        let Ok(attributes_file) =
+            self.probe(false, &["config", "--path", "--get", "core.attributesFile"])
+        else {
+            return std::borrow::Cow::Borrowed(self);
+        };
+        if let Some(configured) = attributes_file {
+            let joined = self.root.join(&configured);
+            let mut normalized = PathBuf::new();
+            for component in joined.components() {
+                match component {
+                    Component::ParentDir => {
+                        normalized.pop();
+                    }
+                    Component::CurDir => {}
+                    other => normalized.push(other.as_os_str()),
+                }
+            }
+            if normalized.starts_with(&self.root)
+                || joined
+                    .canonicalize()
+                    .is_ok_and(|resolved| resolved.starts_with(&self.root))
+            {
+                return std::borrow::Cow::Borrowed(self);
+            }
+        }
+        std::borrow::Cow::Owned(self.for_inspection())
+    }
+    pub(crate) fn store_blobs(&self, payloads: &[&[u8]]) -> Result<Vec<String>> {
+        const LARGE_BLOB_THRESHOLD: usize = 8 * 1024 * 1024;
+        const TEMP_BATCH_BYTE_LIMIT: usize = 16 * 1024 * 1024;
+
+        match payloads {
+            [] => return Ok(Vec::new()),
+            [single] => return Ok(vec![git::text(self.store_blob(single)?)?]),
+            _ => {}
+        }
+        let mut seen: HashMap<&[u8], usize> = HashMap::with_capacity(payloads.len());
+        let mut unique: Vec<&[u8]> = Vec::new();
+        let mut index_map = Vec::with_capacity(payloads.len());
+        for &payload in payloads {
+            let idx = *seen.entry(payload).or_insert_with(|| {
+                let idx = unique.len();
+                unique.push(payload);
+                idx
+            });
+            index_map.push(idx);
+        }
+        let mut unique_oids = vec![String::new(); unique.len()];
+        let mut small = Vec::new();
+        for (idx, payload) in unique.into_iter().enumerate() {
+            if payload.len() > LARGE_BLOB_THRESHOLD {
+                unique_oids[idx] = git::text(self.store_blob(payload)?)?;
+            } else {
+                small.push((idx, payload));
+            }
+        }
+        let mut cursor = 0;
+        while cursor < small.len() {
+            let mut batch_bytes = 0_usize;
+            let mut end = cursor;
+            while end < small.len() {
+                let next_len = small[end].1.len();
+                if end > cursor && batch_bytes.saturating_add(next_len) > TEMP_BATCH_BYTE_LIMIT {
+                    break;
+                }
+                batch_bytes = batch_bytes.saturating_add(next_len);
+                end += 1;
+            }
+            let chunk = &small[cursor..end];
+            if let [(idx, payload)] = chunk {
+                unique_oids[*idx] = git::text(self.store_blob(payload)?)?;
+            } else {
+                let dir = tempfile::tempdir()?;
+                let mut stdin = String::new();
+                for (i, (_, payload)) in chunk.iter().enumerate() {
+                    fs::write(dir.path().join(i.to_string()), payload)?;
+                    writeln!(stdin, "{i}")?;
+                }
+                let out = git::checked(
+                    self.overlay_cmd().current_dir(dir.path()).args([
+                        "hash-object",
+                        "-w",
+                        "--no-filters",
+                        "--stdin-paths",
+                    ]),
+                    Some(stdin.as_bytes()),
+                )?;
+                let text = String::from_utf8(out)?;
+                let chunk_oids: Vec<&str> = text.lines().collect();
+                ensure!(
+                    chunk_oids.len() == chunk.len(),
+                    "unexpected hash-object output count"
+                );
+                for ((idx, _), oid) in chunk.iter().zip(chunk_oids) {
+                    oid.clone_into(&mut unique_oids[*idx]);
+                }
+            }
+            cursor = end;
+        }
+        Ok(index_map
+            .into_iter()
+            .map(|i| unique_oids[i].clone())
+            .collect())
     }
     pub fn rescue_staged(
         &self,
@@ -1011,6 +1159,146 @@ impl Repo {
             path,
         ])?;
         Ok(())
+    }
+    pub(crate) fn stage_many<'a>(
+        &self,
+        entries: impl IntoIterator<Item = (&'a str, &'a Snapshot)>,
+    ) -> Result<()> {
+        let entries: Vec<_> = entries.into_iter().collect();
+        for (_, value) in &entries {
+            value.validate()?;
+        }
+        match entries.as_slice() {
+            [] => Ok(()),
+            [(path, value)] => self.stage(path, value),
+            _ => {
+                let payloads: Vec<&[u8]> = entries
+                    .iter()
+                    .map(|(_, value)| value.data.as_slice())
+                    .collect();
+                let oids = self.store_blobs(&payloads)?;
+                let mut info = Vec::new();
+                for ((path, value), oid) in entries.into_iter().zip(oids) {
+                    info.extend_from_slice(value.mode.as_bytes());
+                    info.push(b' ');
+                    info.extend_from_slice(oid.as_bytes());
+                    info.push(b'\t');
+                    info.extend_from_slice(path.as_bytes());
+                    info.push(0);
+                }
+                git::checked(
+                    self.overlay_cmd()
+                        .args(["update-index", "-z", "--index-info"]),
+                    Some(&info),
+                )?;
+                Ok(())
+            }
+        }
+    }
+    pub(crate) fn restage_many<'a>(
+        &self,
+        entries: impl IntoIterator<Item = (&'a str, Option<&'a Snapshot>)>,
+    ) -> Result<Vec<Option<Snapshot>>> {
+        let entries: Vec<_> = entries.into_iter().collect();
+        match entries.as_slice() {
+            [] => return Ok(Vec::new()),
+            [(path, value)] => return Ok(vec![self.restage(path, *value)?]),
+            _ => {}
+        }
+        let mut planned = Vec::with_capacity(entries.len());
+        let mut saved_results = Vec::with_capacity(entries.len());
+        let has_replace_refs;
+        {
+            let reader = self.for_inspection();
+            for (path, replacement) in &entries {
+                let index_entry = reader.index_file(path, true)?;
+                let saved = match &index_entry {
+                    Some((mode, oid)) => Some(reader.blob(path, true, mode.clone(), oid)?),
+                    None => None,
+                };
+                if let Some(saved) = &saved
+                    && *replacement != Some(saved)
+                    && !reader.is_committed(path, saved)?
+                {
+                    self.rescue(path, saved)?;
+                }
+                if let Some(value) = *replacement {
+                    value.validate()?;
+                }
+                let unchanged_oid = match (*replacement, &saved, index_entry) {
+                    (Some(value), Some(saved), Some((_, oid))) if value == saved => Some(oid),
+                    _ => None,
+                };
+                planned.push((*path, *replacement, unchanged_oid));
+                saved_results.push(saved);
+            }
+            has_replace_refs = planned.iter().any(|(_, _, oid)| oid.is_some())
+                && (std::env::var_os("GIT_REPLACE_REF_BASE").is_some()
+                    || !self
+                        .overlay(["for-each-ref", "--count=1", "refs/replace/"])?
+                        .is_empty());
+        }
+        let mut to_remove = Vec::new();
+        let mut to_stage: Vec<(&str, &Snapshot, Option<String>)> = Vec::new();
+        for (path, replacement, unchanged_oid) in planned {
+            match replacement {
+                None => {
+                    to_remove.extend_from_slice(path.as_bytes());
+                    to_remove.push(0);
+                }
+                Some(value) => {
+                    let reusable_oid = if has_replace_refs {
+                        None
+                    } else {
+                        unchanged_oid
+                    };
+                    to_stage.push((path, value, reusable_oid));
+                }
+            }
+        }
+        if !to_remove.is_empty() {
+            git::checked(
+                self.overlay_cmd()
+                    .args(["update-index", "--force-remove", "-z", "--stdin"]),
+                Some(&to_remove),
+            )?;
+        }
+        if !to_stage.is_empty() {
+            if to_stage.iter().all(|(_, _, oid)| oid.is_none()) {
+                self.stage_many(to_stage.into_iter().map(|(path, value, _)| (path, value)))?;
+            } else {
+                let mut need_hash_idx = Vec::new();
+                let mut need_hash_payloads = Vec::new();
+                for (i, (_, value, oid)) in to_stage.iter().enumerate() {
+                    if oid.is_none() {
+                        need_hash_idx.push(i);
+                        need_hash_payloads.push(value.data.as_slice());
+                    }
+                }
+                if !need_hash_payloads.is_empty() {
+                    let oids = self.store_blobs(&need_hash_payloads)?;
+                    for (i, oid) in need_hash_idx.into_iter().zip(oids) {
+                        to_stage[i].2 = Some(oid);
+                    }
+                }
+                let mut info = Vec::new();
+                for (path, value, oid) in to_stage {
+                    let oid = oid.context("missing staged object id")?;
+                    info.extend_from_slice(value.mode.as_bytes());
+                    info.push(b' ');
+                    info.extend_from_slice(oid.as_bytes());
+                    info.push(b'\t');
+                    info.extend_from_slice(path.as_bytes());
+                    info.push(0);
+                }
+                git::checked(
+                    self.overlay_cmd()
+                        .args(["update-index", "-z", "--index-info"]),
+                    Some(&info),
+                )?;
+            }
+        }
+        Ok(saved_results)
     }
     pub fn unstage_path(&self, path: &str) -> Result<()> {
         self.overlay(["update-index", "--force-remove", "--", path])?;
@@ -1598,6 +1886,29 @@ pub fn write_snapshot(path: &Path, value: &Snapshot) -> Result<()> {
         temporary.persist(path)?;
     }
     Ok(())
+}
+
+fn parse_index_bytes(bytes: &[u8], overlay: bool) -> Result<BTreeMap<String, (String, String)>> {
+    let mut result = BTreeMap::new();
+    for record in git::records(bytes) {
+        let (header, raw) = git::fields(record, "invalid Git index record")?;
+        let (mode, oid, stage) = index_header(header)?;
+        if stage.context("index stage missing")? != "0" {
+            ensure!(
+                !overlay,
+                "unmerged overlay index; finish the Git operation first"
+            );
+            continue;
+        }
+        match str::from_utf8(raw) {
+            Ok(path) => {
+                result.insert(path.to_owned(), (mode.into(), oid.into()));
+            }
+            Err(error) if overlay => return Err(error.into()),
+            Err(_) => {}
+        }
+    }
+    Ok(result)
 }
 
 fn index_header(header: &[u8]) -> Result<(&str, &str, Option<&str>)> {

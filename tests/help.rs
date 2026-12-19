@@ -23,7 +23,6 @@ fn every_command_help_works_without_git_or_a_repository() -> anyhow::Result<()> 
         "pull",
         "git",
         "base",
-        "apply",
         "attach",
         "detach",
         "sync",
@@ -78,7 +77,7 @@ fn version_matches_build_or_package_version() -> anyhow::Result<()> {
 #[test]
 fn safety_help_warns_about_raw_clean_and_stash_all() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
-    for subcommand in ["init", "base", "apply"] {
+    for subcommand in ["init", "base", "attach"] {
         let output = Command::new(env!("CARGO_BIN_EXE_overgit"))
             .current_dir(temp.path())
             .args([subcommand, "--help"])
@@ -94,5 +93,72 @@ fn safety_help_warns_about_raw_clean_and_stash_all() -> anyhow::Result<()> {
             "{subcommand}: {help}"
         );
     }
+    Ok(())
+}
+
+#[test]
+fn help_clarifies_attach_sync_and_base_pull_workflow() -> anyhow::Result<()> {
+    let temp = tempfile::tempdir()?;
+    let run_help = |args: &[&str]| -> anyhow::Result<String> {
+        let output = Command::new(env!("CARGO_BIN_EXE_overgit"))
+            .current_dir(temp.path())
+            .args(args)
+            .output()?;
+        output.assert_success();
+        Ok(output.stdout_text().into_owned())
+    };
+
+    let root_help = run_help(&["--help"])?;
+    assert!(root_help.contains("attach"), "{root_help}");
+    assert!(!root_help.contains("[alias: attach]"), "{root_help}");
+    assert!(
+        !root_help.lines().any(|line| {
+            let trimmed = line.trim_start();
+            trimmed == "apply" || trimmed.starts_with("apply ")
+        }),
+        "{root_help}"
+    );
+    assert!(root_help.contains("overgit base pull"), "{root_help}");
+    assert!(root_help.contains("overgit sync"), "{root_help}");
+    assert!(
+        root_help.contains("only restores saved overlay files"),
+        "{root_help}"
+    );
+    assert!(
+        root_help.contains("sync merges new upstream base changes"),
+        "{root_help}"
+    );
+
+    let attach_help = run_help(&["attach", "--help"])?;
+    let attach_flat = attach_help.split_whitespace().collect::<Vec<_>>().join(" ");
+    assert!(!attach_flat.contains("same command"), "{attach_help}");
+    assert!(
+        attach_flat.contains("without merging upstream base changes"),
+        "{attach_help}"
+    );
+    assert!(attach_help.contains("overgit base pull"), "{attach_help}");
+    assert!(attach_help.contains("overgit sync"), "{attach_help}");
+
+    let sync_help = run_help(&["sync", "--help"])?;
+    assert!(sync_help.contains("overgit base pull"), "{sync_help}");
+    assert!(
+        sync_help.contains("three-way merges new upstream base HEAD changes"),
+        "{sync_help}"
+    );
+    assert!(
+        sync_help.contains("unlike attach, which only restores saved overlay files"),
+        "{sync_help}"
+    );
+
+    let removed = Command::new(env!("CARGO_BIN_EXE_overgit"))
+        .current_dir(temp.path())
+        .arg("apply")
+        .output()?;
+    assert_eq!(removed.status.code(), Some(2));
+    assert!(
+        removed.stderr_text().contains("unrecognized subcommand"),
+        "{}",
+        removed.stderr_text()
+    );
     Ok(())
 }

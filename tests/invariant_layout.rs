@@ -80,7 +80,7 @@ fn all_single_leaf_ownership_layouts_round_trip_through_detach_and_release() {
                         );
                     }
                     repo.cli(&["which", path], i32::from(!owned));
-                    repo.run("apply --dry-run");
+                    repo.run("attach --dry-run");
                     if pass == 0 {
                         repo.run("detach");
                         repo.run("detach");
@@ -98,7 +98,7 @@ fn all_single_leaf_ownership_layouts_round_trip_through_detach_and_release() {
                         if tracked {
                             assert_eq!(repo.git("ls-files -v -- dir/note")[0], b'H');
                         }
-                        repo.cli("apply --dry-run", 4);
+                        repo.cli("attach --dry-run", 4);
                     }
                 }
                 repo.run("restore --all");

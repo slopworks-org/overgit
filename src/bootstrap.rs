@@ -287,7 +287,9 @@ fn managed_hook_block(content: &str) -> Option<&str> {
 
 fn is_stale_managed_hook(content: &str) -> bool {
     shell_hook(content)
-        && managed_hook_block(content).is_some_and(|block| !block.contains(OVERLAY_GIT_DIR))
+        && managed_hook_block(content).is_some_and(|block| {
+            !block.contains(OVERLAY_GIT_DIR) || block.contains(" apply >/dev/null")
+        })
 }
 
 fn read_regular_hook(path: &Path) -> Result<Option<String>> {
@@ -366,7 +368,7 @@ fn update_managed_hook(
     if install && !shell_hook(original) {
         if announce {
             eprintln!(
-                "skipped non-shell hook {}; run overgit apply from it manually",
+                "skipped non-shell hook {}; run overgit attach from it manually",
                 path.display()
             );
         }
@@ -399,7 +401,7 @@ fn update_managed_hook(
         // remove the sentinel and exactly one Git record terminator afterward.
         write!(
             wrapped,
-            "(\n  if [ \"${{OVERGIT_SKIP_HOOKS:-}}\" != 1 ] && overgit_hook_root=$(git rev-parse --show-toplevel 2>/dev/null && printf .); then\n    overgit_hook_root=${{overgit_hook_root%.}}\n    overgit_hook_root=${{overgit_hook_root%?}}\n    if [ -n \"$overgit_hook_root\" ] && {{ [ -e \"$overgit_hook_root/.overgit/gitdir\" ] || [ -e \"$overgit_hook_root/.overgit/.git\" ]; }}; then\n      {executable} -C \"$overgit_hook_root\" apply >/dev/null\n    fi\n  fi\n) </dev/null || true\n{HOOK_END}\n"
+            "(\n  if [ \"${{OVERGIT_SKIP_HOOKS:-}}\" != 1 ] && overgit_hook_root=$(git rev-parse --show-toplevel 2>/dev/null && printf .); then\n    overgit_hook_root=${{overgit_hook_root%.}}\n    overgit_hook_root=${{overgit_hook_root%?}}\n    if [ -n \"$overgit_hook_root\" ] && {{ [ -e \"$overgit_hook_root/.overgit/gitdir\" ] || [ -e \"$overgit_hook_root/.overgit/.git\" ]; }}; then\n      {executable} -C \"$overgit_hook_root\" attach >/dev/null\n    fi\n  fi\n) </dev/null || true\n{HOOK_END}\n"
         )?;
         wrapped.push_str(body);
         content = wrapped;

@@ -137,7 +137,7 @@ fn prepare_case_copy(
         fs::write(copy.join("extra"), b"additional file\n").unwrap();
     } else if let Some(i) = missing {
         fs::remove_file(copy.join(name(i))).unwrap();
-    } else if label == "apply restores flag" {
+    } else if label == "attach restores flag" {
         checked(
             repo.command("git").current_dir(copy).args([
                 "update-index",
@@ -160,7 +160,7 @@ fn verify_case_copy(copy: &std::path::Path, label: &str, missing: Option<usize>,
             fs::read(copy.join(name(i))).unwrap(),
             format!("overlay {i}\n").as_bytes()
         );
-    } else if label == "apply restores flag" {
+    } else if label == "attach restores flag" {
         assert_eq!(
             support::git_ok(copy, &["ls-files", "-v", "--", first_name])[0],
             b'S'
@@ -199,12 +199,12 @@ fn benchmark() {
         ("which (all)", which),
         ("status", vec!["status", "--porcelain"]),
         ("doctor", vec!["doctor", "--porcelain"]),
-        ("apply preview", vec!["apply", "--dry-run"]),
-        ("apply clean", vec!["apply"]),
-        ("apply missing first", vec!["apply"]),
-        ("apply missing middle", vec!["apply"]),
-        ("apply missing last", vec!["apply"]),
-        ("apply restores flag", vec!["apply"]),
+        ("attach preview", vec!["attach", "--dry-run"]),
+        ("attach clean", vec!["attach"]),
+        ("attach missing first", vec!["attach"]),
+        ("attach missing middle", vec!["attach"]),
+        ("attach missing last", vec!["attach"]),
+        ("attach restores flag", vec!["attach"]),
         ("detach", vec!["detach"]),
         ("attach", vec!["attach"]),
         ("sync preview", vec!["sync", "--dry-run"]),
@@ -234,14 +234,14 @@ fn benchmark() {
             continue;
         }
         let missing = match label {
-            "apply missing first" => Some(order[0]),
-            "apply missing middle" => Some(order[owned / 2]),
-            "apply missing last" => Some(order[owned - 1]),
+            "attach missing first" => Some(order[0]),
+            "attach missing middle" => Some(order[owned / 2]),
+            "attach missing last" => Some(order[owned - 1]),
             _ => None,
         };
         let needs_copy = matches!(
             label,
-            "add one" | "apply restores flag" | "detach" | "attach"
+            "add one" | "attach restores flag" | "detach" | "attach"
         ) || missing.is_some();
         compare(label, samples, |side| {
             let cli = [&original, &candidate][side];
@@ -378,7 +378,7 @@ fn apply_git_processes() {
         let trace = repo.temporary.path().join(format!("{label}.json"));
         let out = checked(
             repo.command(binary)
-                .args(["apply", "--dry-run"])
+                .args(["attach", "--dry-run"])
                 .env("GIT_TRACE2_EVENT", &trace),
             0,
         );

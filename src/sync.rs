@@ -499,7 +499,7 @@ fn execute(repo: &Repo, only: &[String], style: &str, index: Option<&IndexEdit>)
             Action::Missing => {
                 missing = true;
                 if !dry_run {
-                    eprintln!("missing {path:?}; run `overgit apply` before syncing it");
+                    eprintln!("missing {path:?}; run `overgit attach` before syncing it");
                 }
                 "missing"
             }

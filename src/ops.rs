@@ -1043,7 +1043,7 @@ pub fn stage_owned(repo: &Repo) -> Result<()> {
         if let Some(value) = repo.work(path)? {
             staged.push((path.as_str(), value));
         } else {
-            eprintln!("missing owned file {path:?}; kept staged content, run `overgit apply`");
+            eprintln!("missing owned file {path:?}; kept staged content, run `overgit attach`");
         }
     }
     repo.restage_many(staged.iter().map(|(path, value)| (*path, Some(value))))?;

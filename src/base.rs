@@ -333,7 +333,31 @@ fn changed_base_path(repo: &Repo) -> Result<Option<String>> {
     }
     Ok(None)
 }
-fn finish(root: &Path, notify: bool) -> Result<()> {
+fn count_sync_needed(repo: &Repo) -> usize {
+    let Ok(manifest) = repo.manifest() else {
+        return 0;
+    };
+    if manifest.entries.is_empty() {
+        return 0;
+    }
+    let inspected = repo.for_inspection();
+    let Ok(managed) = inspected.managed_files(&manifest) else {
+        return 0;
+    };
+    let inspected = inspected.with_layout(managed.keys());
+    manifest
+        .entries
+        .iter()
+        .filter(|(path, entry)| match inspected.tree_snapshot(path, false) {
+            Err(_) => false,
+            Ok(current) => match entry.kind {
+                crate::model::Kind::Add => current.is_some(),
+                crate::model::Kind::Override | crate::model::Kind::Delete => current != entry.base,
+            },
+        })
+        .count()
+}
+fn finish(root: &Path, notify: bool) -> Result<Option<Repo>> {
     // Rediscover after Git changes the index. Repo caches path spellings and gitlinks.
     let repo = Repo::discover(root)?;
     if let Some(operation) = repo.base_operation()? {
@@ -341,19 +365,20 @@ fn finish(root: &Path, notify: bool) -> Result<()> {
             eprintln!("overgit: overlay remains detached ({operation}).");
             eprintln!("Finish or abort with overgit base, or run overgit attach once Git is idle.");
         }
+        return Ok(None);
     } else if let Some(path) = changed_base_path(&repo)? {
         if notify {
             eprintln!("overgit: overlay remains detached because {path:?} has base changes.");
             eprintln!("Review with overgit base status, then commit or discard with overgit base.");
         }
-    } else {
-        repo.assert_no_sync()?;
-        ops::reconcile(&repo, false, false)?;
+        return Ok(None);
     }
-    Ok(())
+    repo.assert_no_sync()?;
+    ops::reconcile(&repo, false, false)?;
+    Ok(Some(repo))
 }
 pub fn run(cwd: &Path, args: &[OsString]) -> Result<i32> {
-    crate::QUIET.store(true, std::sync::atomic::Ordering::Relaxed);
+    let user_quiet = crate::QUIET.swap(true, std::sync::atomic::Ordering::Relaxed);
     let mut child = Command::new("git");
     child.current_dir(cwd).args(args);
     let passthrough = |git: &mut Command| Err(git.exec()).context("cannot start Git");
@@ -400,13 +425,50 @@ pub fn run(cwd: &Path, args: &[OsString]) -> Result<i32> {
         repo.base(["-c", TRACK_STAT, "update-index", "-q", "--refresh"])?;
     }
     let owned = repo.detached() && auto_attach(&repo)?;
+    let notify = writes || hooks == Hooks::Commit;
+    let (before_head, had_base_op) = if owned && !user_quiet && notify {
+        (
+            repo.head(false).ok().flatten(),
+            repo.base_operation().ok().flatten().is_some(),
+        )
+    } else {
+        (None, false)
+    };
     let result = read.unwrap_or_else(git_status);
-    if owned && let Err(error) = finish(&repo.root, writes || hooks == Hooks::Commit) {
-        let success = matches!(result, Ok(0));
-        let outcome = if success { "succeeded" } else { "finished" };
-        eprintln!("overgit: base Git command {outcome}, but re-attaching failed: {error:#}");
-        eprintln!("overgit: overlay remains detached. Fix the problem and run overgit attach.");
-        return result.map(|code| code.max(1));
+    if owned {
+        let reattached = match finish(&repo.root, notify) {
+            Ok(reattached) => reattached,
+            Err(error) => {
+                let success = matches!(result, Ok(0));
+                let outcome = if success { "succeeded" } else { "finished" };
+                eprintln!(
+                    "overgit: base Git command {outcome}, but re-attaching failed: {error:#}"
+                );
+                eprintln!(
+                    "overgit: overlay remains detached. Fix the problem and run overgit attach."
+                );
+                return result.map(|code| code.max(1));
+            }
+        };
+        if matches!(result, Ok(0))
+            && !user_quiet
+            && notify
+            && let Some(reattached_repo) = reattached
+        {
+            let head_moved = reattached_repo.head(false).ok().flatten() != before_head;
+            if head_moved || had_base_op {
+                let changed = count_sync_needed(&reattached_repo);
+                if changed == 1 {
+                    eprintln!(
+                        "overgit: upstream changed 1 owned path; run `overgit sync` to merge it."
+                    );
+                } else if changed > 1 {
+                    eprintln!(
+                        "overgit: upstream changed {changed} owned paths; run `overgit sync` to merge them."
+                    );
+                }
+            }
+        }
     }
     result
 }

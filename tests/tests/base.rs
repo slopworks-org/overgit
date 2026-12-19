@@ -350,7 +350,14 @@ fn pull_preserves_all_ownership_and_prints_only_git_output() {
     let expected = git_ok(&control, "pull");
     let output = sandbox.run("base pull");
     assert_eq!(output.stdout, expected);
-    assert!(!output.stderr_text().contains("overgit:"));
+    assert!(
+        output
+            .stderr_text()
+            .contains("overgit: upstream changed 2 owned paths; run `overgit sync` to merge them."),
+        "{}",
+        output.stderr_text()
+    );
+    assert!(!output.stderr_text().contains("remains detached"));
     assert_eq!(
         git_ok(root, "rev-parse HEAD"),
         git_ok(&writer, "rev-parse HEAD")
@@ -923,14 +930,14 @@ fn shell_aliases_external_commands_and_alias_cycles_keep_git_behavior() {
 fn legacy_apply_cannot_acquire_the_repository_lock_during_a_base_write() {
     let sandbox = mounted();
     let root = &sandbox.root;
-    // Previous installers call apply unconditionally and ignore its exit code.
+    // Previous installers call attach unconditionally and ignore its exit code.
     write(
         root,
         ".git/hooks/post-checkout",
         br#"#!/bin/sh
 set -eu
 unset OVERGIT_SKIP_HOOKS
-if "$TEST_OVERGIT" apply; then exit 9; fi
+if "$TEST_OVERGIT" attach; then exit 9; fi
 "$TEST_OVERGIT" list >/dev/null
 test -f .overgit/local/detached.json
 test "$(cat owned)" = base

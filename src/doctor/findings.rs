@@ -175,7 +175,7 @@ diagnostics! {
         "",
         "commit or unstage the base changes before repairing the mask";
     STALE_MANAGED_HOOKS: REPAIR, "stale-managed-hooks",
-        "installed managed base hooks only check legacy .overgit/.git",
+        "installed managed base hooks are outdated (legacy .overgit/.git or removed apply command)",
         FIX;
     SYNC_IN_PROGRESS: INFO, "sync-in-progress",
         "",

@@ -37,7 +37,7 @@ fn contradictory_duplicate_manifest_owners_are_rejected_before_use() {
     repo.commit_file("note", b"saved", "own");
     repo.write(MANIFEST, br#"{"version":2,"entries":{"note":{"kind":"delete","base":{"mode":"100644","data":"eA=="}},"note":{"kind":"add","base":null}}}"#);
     let before = repo.metadata();
-    for action in ["list", "apply"] {
+    for action in ["list", "attach"] {
         repo.cli(action, 1);
         assert_eq!(repo.metadata(), before);
         repo.assert_file("note", b"saved");
@@ -290,7 +290,7 @@ fn apply_rescues_a_file_created_after_planning_its_replacement() {
             r#"
 case " $* " in *" worktree list --porcelain -z "*) printf late > note ;; esac"#,
         )
-        .arg("apply"),
+        .arg("attach"),
         0,
     );
     repo.assert_file("note", b"saved");

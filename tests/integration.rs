@@ -31,7 +31,7 @@ mod tests {
                 ".overgit/manifest.json",
                 &serde_json::to_vec(&invalid).unwrap(),
             );
-            sandbox.reject("apply");
+            sandbox.reject("attach");
             sandbox.assert_file("safe", b"untouched");
             assert_eq!(git_ok(&sandbox.root, "ls-files -v safe"), b"H safe\n");
         }
@@ -402,11 +402,11 @@ mod tests {
         sandbox.run("commit -m own");
         sandbox.write("config", b"unexpected local bytes\n");
         fs::remove_file(sandbox.root.join("added")).unwrap();
-        sandbox.cli("apply --dry-run", 4);
+        sandbox.cli("attach --dry-run", 4);
         sandbox.assert_file("config", b"unexpected local bytes\n");
         assert!(!sandbox.root.join("added").exists());
         assert!(!sandbox.root.join(".overgit/local/backups").exists());
-        sandbox.run("apply");
+        sandbox.run("attach");
         sandbox.assert_file("config", b"owned\n");
         sandbox.assert_file("added", b"added bytes\n");
         assert!(
@@ -414,7 +414,7 @@ mod tests {
                 .iter()
                 .any(|bytes| bytes == b"unexpected local bytes\n")
         );
-        sandbox.cli("apply --dry-run", 0);
+        sandbox.cli("attach --dry-run", 0);
         sandbox.clean_base();
     }
 
@@ -905,7 +905,7 @@ mod tests {
         let sandbox = Sandbox::new(&[("config", b"base\n")]).initialized();
         sandbox.commit_file("config", b"mine\n", "own");
         sandbox.write(".overgit/manifest.json", b"{ invalid json");
-        sandbox.reject("apply");
+        sandbox.reject("attach");
         sandbox.assert_file("config", b"mine\n");
         sandbox.run("doctor --fix");
         sandbox.assert_file("config", b"mine\n");
@@ -938,9 +938,9 @@ mod tests {
         sandbox.commit_file("owned", b"overlay content\n", "own");
         fs::remove_file(sandbox.root.join("owned")).unwrap();
         sandbox.write("owned/nested/valuable", b"directory data\n");
-        sandbox.reject("apply");
+        sandbox.reject("attach");
         sandbox.assert_file("owned/nested/valuable", b"directory data\n");
-        sandbox.run("apply --force");
+        sandbox.run("attach --force");
         sandbox.assert_file("owned", b"overlay content\n");
         assert!(
             backup_contents(&sandbox.root.join(".overgit/local/backups"), None)

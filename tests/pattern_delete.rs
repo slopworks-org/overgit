@@ -69,7 +69,7 @@ mod tests {
             let staged = "rules/new/SPEC.md";
             repo.write(staged, b"staged base bytes");
             repo.git(&["add", staged]);
-            for command in ["sync", "apply"] {
+            for command in ["sync", "attach"] {
                 repo.cli(command, 1);
             }
             let report = repo.cli("doctor --porcelain", 4).json();
@@ -457,7 +457,7 @@ mod tests {
                 &serde_json::to_vec_pretty(&invalid).unwrap(),
             );
             sandbox.cli("list", 1);
-            sandbox.cli("apply", 1);
+            sandbox.cli("attach", 1);
         }
     }
 

@@ -165,7 +165,7 @@ mod tests {
             cli_code(root, "add extra.txt", 0);
             cli_code(root, "commit -m 'legacy commit'", 0);
             fs::remove_file(root.join("extra.txt")).unwrap();
-            cli_code(root, "apply", 0);
+            cli_code(root, "attach", 0);
             assert_file(root, "extra.txt", b"legacy extra\n");
             cli_code(root, "base status --short", 0);
             cli_code(root, "git rev-parse --git-dir", 0);
@@ -225,6 +225,8 @@ mod tests {
             fs::read_to_string(sandbox.root.join(".git/hooks/post-checkout")).unwrap();
         assert!(refreshed_hook.contains(".overgit/gitdir"));
         assert!(refreshed_hook.contains(".overgit/.git"));
+        assert!(refreshed_hook.contains("attach >/dev/null"));
+        assert!(!refreshed_hook.contains("apply >/dev/null"));
         assert!(refreshed_hook.contains("echo user-body"));
 
         let exclude =
@@ -373,7 +375,7 @@ mod tests {
 
             for failing_cmd in [
                 vec!["status"],
-                vec!["apply"],
+                vec!["attach"],
                 vec![
                     "clone",
                     sandbox.root.join(".overgit/.git").to_str().unwrap(),

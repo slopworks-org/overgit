@@ -21,6 +21,10 @@ overgit init
 overgit add personal.sh config.toml
 overgit rm --pattern SPEC.md
 overgit commit -m "personal setup"
+
+# Update the base repo, then merge upstream changes into owned files
+overgit base pull
+overgit sync
 ```
 
 Run `overgit --help` (and `overgit <command> --help`) for workflows, syncing, and safety guidance.

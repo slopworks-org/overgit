@@ -36,7 +36,7 @@ fn attach_checks_the_ignore_rules_it_will_install() {
     repo.commit_file("notes.md", b"private", "own");
     repo.run("detach");
     repo.assert_file(".gitignore", b"!*.md\n");
-    repo.cli("apply --dry-run", 4);
+    repo.cli("attach --dry-run", 4);
     repo.run("attach");
     repo.assert_file("notes.md", b"private");
     assert!(repo.git("status --porcelain -uall").is_empty());
@@ -45,7 +45,7 @@ fn attach_checks_the_ignore_rules_it_will_install() {
     repo.overlay("add -f .gitignore");
     repo.write(".gitignore", b"# overlay\n");
     let before = repo.metadata();
-    for action in ["apply --dry-run", "apply"] {
+    for action in ["attach --dry-run", "attach"] {
         repo.cli(action, 1);
         assert_eq!(repo.metadata(), before);
         repo.assert_file(".gitignore", b"# overlay\n");

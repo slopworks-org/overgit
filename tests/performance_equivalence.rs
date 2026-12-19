@@ -150,7 +150,7 @@ fn replay_workflow() {
             (&["commit", "--no-all", "-m", "hide"], 0),
             (&["which", "--porcelain", "hidden", "base"], 1),
             (&["sync", "-n"], 0),
-            (&["apply", "-n"], 0),
+            (&["attach", "-n"], 0),
             (&["detach"], 0),
             (&["attach"], 0),
             (&["status", "--porcelain"], 0),
@@ -249,7 +249,7 @@ fn unusual_git_states() {
         for args in [
             &["status", "--porcelain"][..],
             &["doctor", "--porcelain"],
-            &["apply", "-n"],
+            &["attach", "-n"],
             &["sync", "-n"],
             &["sync", "-n", "--only", "a"],
             &["which", "dir/é\t[]", "other"],
@@ -293,7 +293,7 @@ fn changed_during_preview(cli: &str, change: &str) -> Observation {
     .unwrap();
     let marker = repo.temporary.path().join("changed");
     let out = with_git_wrapper(repo.command(cli), repo.temporary.path(), AT_FLAGS)
-        .args(["apply", "--dry-run"])
+        .args(["attach", "--dry-run"])
         .env("OLD", old.trim())
         .env("NEW", new.trim())
         .env("CHANGE", change)
@@ -400,7 +400,7 @@ fn apply_repairs_and_rescues_after_a_clean_prefix() {
                 .arg(&repo.root),
             0,
         );
-        let mut out = observe(&repo, cli, &["apply"]);
+        let mut out = observe(&repo, cli, &["attach"]);
         assert_eq!(out.code, Some(0), "{out:?}");
         for i in 17..20 {
             repo.assert_file(&format!("owned/f{i:02}"), format!("saved {i}\n").as_bytes());
@@ -431,7 +431,7 @@ fn actual_apply_preserves_a_native_edit_after_file_planning() {
 case " $* " in *" worktree list --porcelain -z "*) printf late > owned/f19 ;; esac
 "#,
         )
-        .arg("apply"),
+        .arg("attach"),
         0,
     );
     assert!(out.stdout.is_empty() && out.stderr.is_empty());
@@ -459,7 +459,7 @@ esac
 "#,
         )
         .env("MARKER", repo.temporary.path().join("config-copy"))
-        .arg("apply"),
+        .arg("attach"),
         1,
     );
     assert!(String::from_utf8_lossy(&out.stderr).contains("config"));
@@ -500,7 +500,7 @@ esac
         let out: Observation =
             with_git_wrapper(repo.command(cli), repo.temporary.path(), enable_monitor)
                 .env("MARKER", &marker)
-                .args(["apply", "--dry-run"])
+                .args(["attach", "--dry-run"])
                 .output()
                 .unwrap()
                 .into();
@@ -531,7 +531,7 @@ case " $* " in *" ls-files --stage -z "*)
 esac
 "#,
         )
-        .arg("apply")
+        .arg("attach")
         .env("MARKER", &marker),
         1,
     );

@@ -29,7 +29,7 @@ mod tests {
         sandbox.own();
         let outside = redirect_directory(&sandbox, ".git/info", "base-info");
         let before = fs::read(outside.join("exclude")).unwrap();
-        sandbox.cli("apply", 1);
+        sandbox.cli("attach", 1);
         assert_eq!(fs::read(outside.join("exclude")).unwrap(), before);
         sandbox.assert_file("tracked.txt", b"overlay\n");
     }
@@ -147,11 +147,11 @@ mod tests {
         let sandbox = Sandbox::new(&[("tracked.txt", b"base\n")]).initialized();
         sandbox.own();
         sandbox.write("tracked.txt", b"unexpected edit\n");
-        sandbox.run("apply");
+        sandbox.run("attach");
         fs::remove_file(sandbox.root.join("tracked.txt")).unwrap();
         fs::create_dir(sandbox.root.join("tracked.txt")).unwrap();
         sandbox.write("tracked.txt/child", b"directory edit\n");
-        sandbox.run("apply --force");
+        sandbox.run("attach --force");
         let mut types = Vec::new();
         for entry in fs::read_dir(sandbox.root.join(".overgit/local/backups")).unwrap() {
             let directory = entry.unwrap().path();

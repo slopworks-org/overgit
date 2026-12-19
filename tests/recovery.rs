@@ -137,7 +137,7 @@ mod tests {
         fs::create_dir(&outside).unwrap();
         fs::write(outside.join("secret"), b"outside\n").unwrap();
         symlink(&outside, sandbox.root.join("owned/link")).unwrap();
-        sandbox.run("apply --force");
+        sandbox.run("attach --force");
         let entry = fs::read_dir(sandbox.root.join(".overgit/local/backups"))
             .unwrap()
             .map(|entry| entry.unwrap().path())
@@ -646,7 +646,7 @@ mod tests {
         fs::remove_file(sandbox.root.join("dir_target")).unwrap();
         fs::create_dir(sandbox.root.join("dir_target")).unwrap();
         sandbox.write("dir_target/inner", b"inner\n");
-        sandbox.run("apply --force");
+        sandbox.run("attach --force");
         let dir_id = fs::read_dir(sandbox.root.join(".overgit/local/backups"))
             .unwrap()
             .map(|e| e.unwrap().path())
@@ -1185,7 +1185,7 @@ mod tests {
 
         sandbox.overlay(&["reset", "--hard", before_rewrite.trim()]);
         sandbox.git(&["update-index", "--no-skip-worktree", "whiteout_base"]);
-        sandbox.run("apply --force");
+        sandbox.run("attach --force");
         sandbox.write("whiteout_base", b"base whiteout\n");
         sandbox.own_file("rewritten", b"rewritten v2\n");
         sandbox.run("rm whiteout_base");

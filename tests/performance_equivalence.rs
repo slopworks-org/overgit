@@ -50,7 +50,10 @@ fn files(dir: &Path) -> Vec<(std::path::PathBuf, u32, Vec<u8>)> {
     let mut result = Vec::new();
     for entry in fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
-        if path.file_name().unwrap() == ".git" {
+        if path.file_name().unwrap() == ".git"
+            || (path.file_name().unwrap() == "gitdir"
+                && dir.file_name().is_some_and(|name| name == ".overgit"))
+        {
             continue;
         }
         let meta = fs::symlink_metadata(&path).unwrap();

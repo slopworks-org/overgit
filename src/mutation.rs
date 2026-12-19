@@ -247,24 +247,27 @@ pub(crate) fn recover_work(
     }
     let mut leaves: Vec<_> = work.iter().collect();
     leaves.sort_by_key(|(path, value)| (value.is_some(), !Path::new(path).ends_with(".gitignore")));
-    for (path, value) in leaves {
-        let current = match repo.work(path) {
-            // Older recovery restores could journal an absent path whose invalid
-            // filename was masked by a missing parent. There are no original bytes
-            // to restore there. Keep any created directories rather than deleting
-            // unjournaled content, and finish recovering the remaining state.
-            Err(error)
-                if value.is_none()
-                    && error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                        error.kind() == std::io::ErrorKind::InvalidFilename
-                    }) =>
-            {
-                continue;
+    {
+        let target = repo.for_replacement_pass(work.keys().map(String::as_str));
+        for (path, value) in leaves {
+            let current = match target.work(path) {
+                // Older recovery restores could journal an absent path whose invalid
+                // filename was masked by a missing parent. There are no original bytes
+                // to restore there. Keep any created directories rather than deleting
+                // unjournaled content, and finish recovering the remaining state.
+                Err(error)
+                    if value.is_none()
+                        && error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                            error.kind() == std::io::ErrorKind::InvalidFilename
+                        }) =>
+                {
+                    continue;
+                }
+                other => other?,
+            };
+            if current != *value {
+                target.replace(path, value.as_ref(), None, false)?;
             }
-            other => other?,
-        };
-        if current != *value {
-            repo.replace(path, value.as_ref(), None, false)?;
         }
     }
     // Recreate empty directories that a mask pruned. Remove newly created parents
@@ -375,6 +378,7 @@ fn recovery_protection(repo: &Repo, state: &Before) -> Result<crate::model::Mani
     let manifest = if let Ok(manifest) = repo.manifest() {
         manifest
     } else {
+        let reader = repo.for_inspection();
         let mut manifest = crate::model::Manifest::default();
         for path in state
             .indexed
@@ -382,7 +386,7 @@ fn recovery_protection(repo: &Repo, state: &Before) -> Result<crate::model::Mani
             .filter(|path| path.as_str() != MANIFEST)
         {
             if crate::model::validate_path(path).is_ok() {
-                let base = repo.indexed(path, false)?;
+                let base = reader.indexed(path, false)?;
                 manifest
                     .entries
                     .insert(path.clone(), crate::model::Entry::owned(base));

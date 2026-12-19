@@ -119,6 +119,62 @@ fn compare(
     );
 }
 
+fn prepare_case_copy(
+    repo: &Sandbox,
+    detached_template: &std::path::Path,
+    copy: &std::path::Path,
+    label: &str,
+    missing: Option<usize>,
+    first_name: &str,
+) {
+    let source = if label == "attach" {
+        detached_template
+    } else {
+        &repo.root
+    };
+    checked(repo.command("cp").arg("-R").arg(source).arg(copy), 0);
+    if label == "add one" {
+        fs::write(copy.join("extra"), b"additional file\n").unwrap();
+    } else if let Some(i) = missing {
+        fs::remove_file(copy.join(name(i))).unwrap();
+    } else if label == "apply restores flag" {
+        checked(
+            repo.command("git").current_dir(copy).args([
+                "update-index",
+                "--no-skip-worktree",
+                "--",
+                first_name,
+            ]),
+            0,
+        );
+        assert_eq!(
+            support::git_ok(copy, &["ls-files", "-v", "--", first_name])[0],
+            b'H'
+        );
+    }
+}
+
+fn verify_case_copy(copy: &std::path::Path, label: &str, missing: Option<usize>, first_name: &str) {
+    if let Some(i) = missing {
+        assert_eq!(
+            fs::read(copy.join(name(i))).unwrap(),
+            format!("overlay {i}\n").as_bytes()
+        );
+    } else if label == "apply restores flag" {
+        assert_eq!(
+            support::git_ok(copy, &["ls-files", "-v", "--", first_name])[0],
+            b'S'
+        );
+        assert_eq!(fs::read(copy.join(first_name)).unwrap(), b"overlay 0\n");
+    } else if label == "detach" {
+        assert!(copy.join(".overgit/local/detached.json").is_file());
+        assert_eq!(fs::read(copy.join(first_name)).unwrap(), b"base 0\n");
+    } else if label == "attach" {
+        assert!(!copy.join(".overgit/local/detached.json").exists());
+        assert_eq!(fs::read(copy.join(first_name)).unwrap(), b"overlay 0\n");
+    }
+}
+
 #[test]
 #[ignore = "manual release benchmark using two supplied binaries"]
 fn benchmark() {
@@ -149,9 +205,27 @@ fn benchmark() {
         ("apply missing middle", vec!["apply"]),
         ("apply missing last", vec!["apply"]),
         ("apply restores flag", vec!["apply"]),
+        ("detach", vec!["detach"]),
+        ("attach", vec!["attach"]),
         ("sync preview", vec!["sync", "--dry-run"]),
         ("add one", vec!["add", "extra"]),
     ];
+    let detached_template = repo.temporary.path().join("detached-template");
+    if env::var("OVERGIT_CASE").map_or(true, |case| "attach".contains(&case)) {
+        checked(
+            repo.command("cp")
+                .arg("-R")
+                .arg(&repo.root)
+                .arg(&detached_template),
+            0,
+        );
+        checked(
+            repo.command(&original)
+                .current_dir(&detached_template)
+                .arg("detach"),
+            0,
+        );
+    }
     eprintln!(
         "owned={owned}, unowned={background}, samples={samples}; milliseconds, warm-up excluded"
     );
@@ -165,6 +239,10 @@ fn benchmark() {
             "apply missing last" => Some(order[owned - 1]),
             _ => None,
         };
+        let needs_copy = matches!(
+            label,
+            "add one" | "apply restores flag" | "detach" | "attach"
+        ) || missing.is_some();
         compare(label, samples, |side| {
             let cli = [&original, &candidate][side];
             let executable = match label {
@@ -174,27 +252,8 @@ fn benchmark() {
             };
             let mut cmd = repo.command(executable);
             let copy = repo.temporary.path().join("copy");
-            let restore_flag = label == "apply restores flag";
-            let needs_copy = label == "add one" || missing.is_some() || restore_flag;
-            let flag = || support::git_ok(&copy, &["ls-files", "-v", "--", &names[0]])[0];
             if needs_copy {
-                checked(repo.command("cp").arg("-R").arg(&repo.root).arg(&copy), 0);
-                if label == "add one" {
-                    fs::write(copy.join("extra"), b"additional file\n").unwrap();
-                } else if let Some(i) = missing {
-                    fs::remove_file(copy.join(name(i))).unwrap();
-                } else if restore_flag {
-                    checked(
-                        repo.command("git").current_dir(&copy).args([
-                            "update-index",
-                            "--no-skip-worktree",
-                            "--",
-                            &names[0],
-                        ]),
-                        0,
-                    );
-                    assert_eq!(flag(), b'H');
-                }
+                prepare_case_copy(&repo, &detached_template, &copy, label, missing, &names[0]);
                 cmd.current_dir(&copy);
             }
             cmd.args(&args);
@@ -206,17 +265,8 @@ fn benchmark() {
                 "{label}: {}",
                 String::from_utf8_lossy(&out.stderr)
             );
-            if let Some(i) = missing {
-                assert_eq!(
-                    fs::read(copy.join(name(i))).unwrap(),
-                    format!("overlay {i}\n").as_bytes()
-                );
-            }
-            if restore_flag {
-                assert_eq!(flag(), b'S');
-                assert_eq!(fs::read(copy.join(&names[0])).unwrap(), b"overlay 0\n");
-            }
             if needs_copy {
+                verify_case_copy(&copy, label, missing, &names[0]);
                 fs::remove_dir_all(&copy).unwrap();
             }
             (elapsed, out)
@@ -351,5 +401,49 @@ fn apply_git_processes() {
             "{label}, {owned} paths, {} Git commands: {calls:?}",
             calls.values().sum::<u32>()
         );
+    }
+}
+
+#[test]
+#[ignore = "manual Git process trace for doctor, detach, and attach using two supplied binaries"]
+fn batch_git_processes() {
+    let old = env::var("OVERGIT_BASELINE").unwrap();
+    let candidate = env::var("OVERGIT_CANDIDATE").unwrap_or_else(|_| OVERGIT.to_owned());
+    let owned = count("OVERGIT_OWNED", 64);
+    let repo = fixture(&old, owned, count("OVERGIT_BASE", 256));
+    for (label, binary) in [("before", &old), ("after", &candidate)] {
+        let copy = repo.temporary.path().join(format!("trace-copy-{label}"));
+        checked(repo.command("cp").arg("-R").arg(&repo.root).arg(&copy), 0);
+        for (cmd_label, args) in [
+            ("doctor", &["doctor", "--porcelain"][..]),
+            ("detach", &["detach"][..]),
+            ("attach", &["attach"][..]),
+        ] {
+            let trace = repo
+                .temporary
+                .path()
+                .join(format!("{label}-{cmd_label}.json"));
+            checked(
+                repo.command(binary)
+                    .current_dir(&copy)
+                    .args(args)
+                    .env("GIT_TRACE2_EVENT", &trace),
+                0,
+            );
+            let mut calls = std::collections::BTreeMap::new();
+            for line in fs::read_to_string(&trace).unwrap().lines() {
+                let event: serde_json::Value = serde_json::from_str(line).unwrap();
+                if event["event"] == "cmd_name" {
+                    *calls
+                        .entry(event["name"].as_str().unwrap().to_owned())
+                        .or_insert(0_u32) += 1;
+                }
+            }
+            eprintln!(
+                "{label} {cmd_label:6}, {owned} paths, {} Git commands: {calls:?}",
+                calls.values().sum::<u32>()
+            );
+        }
+        fs::remove_dir_all(&copy).unwrap();
     }
 }

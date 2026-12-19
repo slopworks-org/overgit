@@ -11,8 +11,7 @@ use anyhow::{Context as _, Result, bail, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
-    fs,
-    io::{self, Write as _},
+    fs, io,
     os::unix::ffi::OsStrExt as _,
     path::{Path, PathBuf},
 };
@@ -21,59 +20,538 @@ mod findings;
 pub use findings::{Problem, Severity};
 
 pub fn run(repo: &Repo, fix: bool, rebuild: bool, porcelain: bool) -> Result<i32> {
-    if fix
-        && !repo.is_broken_external_worktree()?
-        && repo.require_overlay().is_ok()
-        && repo.assert_idle().is_ok()
-    {
-        if mutation::pending(repo) {
-            mutation::recover(repo).context("cannot recover interrupted local mutation; original snapshots remain in mutation.json")?;
-        }
-        if !repo.local("sync.json").exists() && crate::pull::state_summary(repo)?.is_none() {
-            if repo.uses_legacy_overlay_dir() {
-                migrate_legacy_overlay(repo)?;
-            }
-            if crate::bootstrap::has_stale_managed_hooks(repo)? {
-                crate::bootstrap::refresh_managed_hooks(repo)?;
-            }
-            let mut paths: BTreeSet<_> = repo
-                .index(true)?
-                .keys()
-                .filter(|path| path.as_str() != MANIFEST)
-                .cloned()
-                .collect();
-            if let Some(manifest) = load_manifest(repo, rebuild, &mut Vec::new())? {
-                paths.extend(repo.managed_files(&manifest)?.into_keys());
-            }
-            let repo = &repo.with_layout(&paths);
-            let paths: Vec<_> = paths
-                .into_iter()
-                .filter(|path| crate::model::validate_path(path).is_ok() && repo.work(path).is_ok())
-                .collect();
-            mutation::run(repo, &paths, || examine(repo, true, rebuild))?;
-        }
-    }
-    let problems = diagnose(repo)?;
+    let (problems, fix_report) = if fix {
+        let (problems, report) = run_fix(repo, rebuild)?;
+        (problems, Some(report))
+    } else {
+        (diagnose(repo)?, None)
+    };
     if porcelain {
         crate::print_json(&problems)?;
-    } else {
+    } else if !crate::QUIET.load(std::sync::atomic::Ordering::Relaxed) {
         let mut out = io::stdout().lock();
-        if problems.is_empty() {
-            writeln!(out, "healthy")?;
-        }
-        for finding in &problems {
-            writeln!(
-                out,
-                "{}{}  {}",
-                finding.code,
-                finding.location(),
-                finding.message
-            )?;
-            writeln!(out, "  {}", finding.hint)?;
-        }
+        render_human(&mut out, &problems, fix_report.as_ref())?;
     }
     let warnings = problems.iter().any(|p| p.severity == Severity::Warning);
     Ok(if warnings { 4 } else { 0 })
+}
+
+fn run_fix(repo: &Repo, rebuild: bool) -> Result<(Vec<Problem>, FixReport)> {
+    let mut actions = FixActions::default();
+    let can_recover = !repo.is_broken_external_worktree()?
+        && repo.require_overlay().is_ok()
+        && repo.assert_idle().is_ok();
+    if can_recover && mutation::pending(repo) {
+        mutation::recover(repo).context(
+            "cannot recover interrupted local mutation; original snapshots remain in mutation.json",
+        )?;
+        actions.recovered_mutation = true;
+    }
+    let initial = diagnose(repo)?;
+    let can_mutate = can_recover
+        && !repo.local("sync.json").exists()
+        && crate::pull::state_summary(repo).is_ok_and(|state| state.is_none());
+    let mut mutation_ran = false;
+    let mut has_valid_manifest_candidate = false;
+    let mut indexed_manifest_repair = None;
+    if can_mutate {
+        actions.migrated_legacy = initial
+            .iter()
+            .any(|p| p.code == "legacy-overlay-gitdir" && p.fixable);
+        actions.refreshed_hooks = initial
+            .iter()
+            .any(|p| p.code == "stale-managed-hooks" && p.fixable);
+        has_valid_manifest_candidate = !rebuild
+            && initial.iter().any(|p| p.code == "manifest-invalid")
+            && manifest_candidates(repo)?.any(|v| v.manifest("manifest").is_ok());
+        let invalid_indexed_manifest = !initial.iter().any(|p| {
+            matches!(
+                p.code,
+                "manifest-invalid" | "manifest-untracked" | "overlay-index-invalid"
+            )
+        }) && repo
+            .indexed(MANIFEST, true)?
+            .is_some_and(|v| v.manifest("manifest").is_err());
+        mutation_ran = invalid_indexed_manifest
+            || initial
+                .iter()
+                .any(|p| is_actionable_in_mutation(p, rebuild, has_valid_manifest_candidate));
+        if actions.migrated_legacy {
+            migrate_legacy_overlay(repo)?;
+        }
+        if actions.refreshed_hooks {
+            crate::bootstrap::refresh_managed_hooks(repo)?;
+        }
+        if mutation_ran {
+            run_mutation_repair(repo, rebuild)?;
+            if invalid_indexed_manifest {
+                indexed_manifest_repair = Some(
+                    repo.indexed(MANIFEST, true)?
+                        .is_some_and(|v| v.manifest("manifest").is_ok()),
+                );
+            }
+        }
+    }
+    let mutation_outcome = if mutation_ran {
+        MutationOutcome::Ran {
+            has_valid_manifest_candidate,
+            indexed_manifest_repair,
+        }
+    } else {
+        MutationOutcome::Skipped {
+            can_mutate,
+            has_valid_manifest_candidate,
+        }
+    };
+    let did_run_fix = actions.migrated_legacy || actions.refreshed_hooks || mutation_ran;
+    if did_run_fix {
+        let problems = diagnose(repo)?;
+        let report = build_fix_report(&initial, &problems, &actions, mutation_outcome, rebuild);
+        Ok((problems, report))
+    } else {
+        let report = build_fix_report(&initial, &initial, &actions, mutation_outcome, rebuild);
+        Ok((initial, report))
+    }
+}
+
+fn run_mutation_repair(repo: &Repo, rebuild: bool) -> Result<()> {
+    let mut paths: BTreeSet<_> = repo
+        .index(true)?
+        .keys()
+        .filter(|path| path.as_str() != MANIFEST)
+        .cloned()
+        .collect();
+    if let Some(manifest) = load_manifest(repo, rebuild, &mut Vec::new())? {
+        paths.extend(repo.managed_files(&manifest)?.into_keys());
+    }
+    let repo = &repo.with_layout(&paths);
+    let paths: Vec<_> = paths
+        .into_iter()
+        .filter(|path| crate::model::validate_path(path).is_ok() && repo.work(path).is_ok())
+        .collect();
+    mutation::run(repo, &paths, || examine(repo, true, rebuild))?;
+    Ok(())
+}
+
+#[derive(Default)]
+struct FixActions {
+    recovered_mutation: bool,
+    migrated_legacy: bool,
+    refreshed_hooks: bool,
+}
+
+#[derive(Clone, Copy)]
+enum MutationOutcome {
+    Ran {
+        has_valid_manifest_candidate: bool,
+        indexed_manifest_repair: Option<bool>,
+    },
+    Skipped {
+        can_mutate: bool,
+        has_valid_manifest_candidate: bool,
+    },
+}
+
+#[derive(Default)]
+struct FixReport {
+    fixed: Vec<String>,
+    skipped: Vec<String>,
+}
+
+fn is_actionable_in_mutation(
+    finding: &Problem,
+    rebuild: bool,
+    has_valid_manifest_candidate: bool,
+) -> bool {
+    match finding.code {
+        "manifest-invalid" => rebuild || has_valid_manifest_candidate,
+        "orphan-overlay-file" => rebuild,
+        "manifest-untracked"
+        | "overlay-worktree-invalid"
+        | "overlay-config-drift"
+        | "overlay-exclude-drift"
+        | "opaque-file-visible"
+        | "pattern-file-visible"
+        | "overlay-content-missing"
+        | "whiteout-tracked"
+        | "worktree-drift"
+        | "base-exclude-drift" => true,
+        "assume-unchanged" | "owned-skip-missing" => finding.fixable,
+        _ => false,
+    }
+}
+
+fn build_fix_report(
+    initial: &[Problem],
+    final_problems: &[Problem],
+    actions: &FixActions,
+    mutation: MutationOutcome,
+    rebuild: bool,
+) -> FixReport {
+    let mut report = FixReport::default();
+    if actions.recovered_mutation {
+        report
+            .fixed
+            .push("recovered interrupted local mutation".to_owned());
+    }
+    if actions.migrated_legacy
+        && !final_problems
+            .iter()
+            .any(|p| p.code == "legacy-overlay-gitdir")
+    {
+        report
+            .fixed
+            .push("migrated .overgit/.git to .overgit/gitdir".to_owned());
+    }
+    if actions.refreshed_hooks
+        && !final_problems
+            .iter()
+            .any(|p| p.code == "stale-managed-hooks")
+    {
+        report.fixed.push("refreshed managed base hooks".to_owned());
+    }
+    let (can_mutate, has_valid_manifest_candidate) = match mutation {
+        MutationOutcome::Ran {
+            has_valid_manifest_candidate,
+            indexed_manifest_repair,
+        } => {
+            match indexed_manifest_repair {
+                Some(true) => report
+                    .fixed
+                    .push(format!("repaired invalid indexed manifest {MANIFEST:?}")),
+                Some(false) => report.skipped.push(format!(
+                    "invalid indexed manifest {MANIFEST:?}: remained unresolved after repair"
+                )),
+                None => {}
+            }
+            record_mutation_outcomes(
+                &mut report,
+                initial,
+                final_problems,
+                rebuild,
+                has_valid_manifest_candidate,
+            );
+            (true, has_valid_manifest_candidate)
+        }
+        MutationOutcome::Skipped {
+            can_mutate,
+            has_valid_manifest_candidate,
+        } => (can_mutate, has_valid_manifest_candidate),
+    };
+    record_skipped_blockers(
+        &mut report,
+        final_problems,
+        can_mutate,
+        rebuild,
+        has_valid_manifest_candidate,
+    );
+    report
+}
+
+fn record_mutation_outcomes(
+    report: &mut FixReport,
+    initial: &[Problem],
+    final_problems: &[Problem],
+    rebuild: bool,
+    has_valid_manifest_candidate: bool,
+) {
+    let mut remaining_counts: BTreeMap<(&str, Option<&str>), usize> = BTreeMap::new();
+    for problem in final_problems {
+        *remaining_counts
+            .entry((problem.code, problem.path.as_deref()))
+            .or_default() += 1;
+    }
+    let mut resolved_groups: Vec<(&'static str, usize, Option<&str>, bool)> = Vec::new();
+    let mut resolved_index: BTreeMap<&'static str, usize> = BTreeMap::new();
+    for finding in initial {
+        if !is_actionable_in_mutation(finding, rebuild, has_valid_manifest_candidate) {
+            continue;
+        }
+        let key = (finding.code, finding.path.as_deref());
+        if let Some(count) = remaining_counts.get_mut(&key)
+            && *count > 0
+        {
+            *count -= 1;
+            report.skipped.push(format!(
+                "{}{}: remained unresolved after repair",
+                finding.code,
+                finding.location()
+            ));
+            continue;
+        }
+        if let Some(&idx) = resolved_index.get(finding.code) {
+            resolved_groups[idx].1 += 1;
+            resolved_groups[idx].3 &= finding.path.is_some();
+        } else {
+            let idx = resolved_groups.len();
+            resolved_index.insert(finding.code, idx);
+            resolved_groups.push((
+                finding.code,
+                1,
+                finding.path.as_deref(),
+                finding.path.is_some(),
+            ));
+        }
+    }
+    for (code, count, first_path, all_have_paths) in resolved_groups {
+        if count == 1 {
+            let location = first_path.map_or_else(String::new, |p| format!(" {p:?}"));
+            report.fixed.push(format!("repaired {code}{location}"));
+        } else if all_have_paths {
+            report
+                .fixed
+                .push(format!("repaired {code} ({count} paths)"));
+        } else {
+            report.fixed.push(format!("repaired {code} ({count})"));
+        }
+    }
+}
+
+fn record_skipped_blockers(
+    report: &mut FixReport,
+    final_problems: &[Problem],
+    can_mutate: bool,
+    rebuild: bool,
+    has_valid_manifest_candidate: bool,
+) {
+    let mut orphan_count = 0usize;
+    let mut orphan_first_location: Option<String> = None;
+    let mut orphan_all_have_paths = true;
+    for problem in final_problems {
+        match problem.code {
+            "legacy-overlay-gitdir" if !problem.fixable => {
+                let reason = problem
+                    .message
+                    .split_once(" (")
+                    .and_then(|(_, rest)| rest.strip_suffix(')'))
+                    .unwrap_or(problem.message.as_ref());
+                report
+                    .skipped
+                    .push(format!("{}{}: {reason}", problem.code, problem.location()));
+            }
+            "orphan-overlay-file" if can_mutate && !rebuild => {
+                orphan_count += 1;
+                orphan_all_have_paths &= problem.path.is_some();
+                if orphan_first_location.is_none() {
+                    orphan_first_location = Some(problem.location());
+                }
+            }
+            "manifest-invalid" if can_mutate && !rebuild && !has_valid_manifest_candidate => {
+                report.skipped.push(format!(
+                    "{}{}: no valid index or HEAD copy survives; requires --rebuild",
+                    problem.code,
+                    problem.location()
+                ));
+            }
+            _ => {}
+        }
+    }
+    if orphan_count == 1 {
+        let location = orphan_first_location.unwrap_or_default();
+        report
+            .skipped
+            .push(format!("orphan-overlay-file{location}: requires --rebuild"));
+    } else if orphan_count > 1 {
+        let label = if orphan_all_have_paths {
+            format!("orphan-overlay-file ({orphan_count} paths)")
+        } else {
+            format!("orphan-overlay-file ({orphan_count})")
+        };
+        report.skipped.push(format!("{label}: requires --rebuild"));
+    }
+    if !can_mutate && final_problems.iter().any(|p| p.fixable) {
+        const BLOCKERS: &[&str] = &[
+            "external-overlay-worktree",
+            "overlay-unavailable",
+            "base-operation-in-progress",
+            "base-sparse-checkout",
+            "sync-in-progress",
+            "sync-interrupted",
+            "sync-state-invalid",
+            "pull-in-progress",
+            "pull-state-invalid",
+        ];
+        let active: Vec<_> = BLOCKERS
+            .iter()
+            .copied()
+            .filter(|code| final_problems.iter().any(|p| p.code == *code))
+            .collect();
+        if active.is_empty() {
+            report.skipped.push(
+                "automatic repairs: blocked by active repository state or operation".to_owned(),
+            );
+        } else {
+            report.skipped.push(format!(
+                "automatic repairs: blocked by {}",
+                active.join(", ")
+            ));
+        }
+    }
+}
+
+fn format_paths(paths: &[&str]) -> String {
+    let shown = paths
+        .iter()
+        .take(5)
+        .map(|p| format!("{p:?}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    if paths.len() > 5 {
+        format!("{shown} (+{} more)", paths.len() - 5)
+    } else {
+        shown
+    }
+}
+
+fn render_human(
+    out: &mut impl io::Write,
+    problems: &[Problem],
+    fix_report: Option<&FixReport>,
+) -> io::Result<()> {
+    let mut warnings = Vec::new();
+    let mut other_infos = Vec::new();
+    let mut opaque_count = 0usize;
+    let mut pattern_count = 0usize;
+    for finding in problems {
+        match finding.severity {
+            Severity::Warning => warnings.push(finding),
+            Severity::Info => match finding.code {
+                "opaque-directory" => opaque_count += 1,
+                "delete-pattern" => pattern_count += 1,
+                _ => other_infos.push(finding),
+            },
+        }
+    }
+    if let Some(report) = fix_report {
+        render_fix_summary(out, report, !warnings.is_empty())?;
+    }
+    if warnings.is_empty() {
+        writeln!(out, "healthy")?;
+    } else {
+        render_warnings(out, &warnings)?;
+    }
+    let has_info = !other_infos.is_empty() || opaque_count > 0 || pattern_count > 0;
+    if !warnings.is_empty() && has_info {
+        writeln!(out)?;
+    }
+    render_infos(out, &other_infos, opaque_count, pattern_count)
+}
+
+fn render_fix_summary(
+    out: &mut impl io::Write,
+    report: &FixReport,
+    has_warnings: bool,
+) -> io::Result<()> {
+    for item in &report.fixed {
+        writeln!(out, "fixed: {item}")?;
+    }
+    if report.fixed.is_empty() {
+        let message = if has_warnings {
+            "fix: nothing to fix automatically"
+        } else {
+            "fix: nothing to fix"
+        };
+        writeln!(out, "{message}")?;
+    }
+    for item in &report.skipped {
+        writeln!(out, "skipped: {item}")?;
+    }
+    if has_warnings {
+        writeln!(out)?;
+    }
+    Ok(())
+}
+
+fn render_warnings(out: &mut impl io::Write, warnings: &[&Problem]) -> io::Result<()> {
+    let mut groups: Vec<(&Problem, Vec<&Problem>)> = Vec::new();
+    let mut group_index: BTreeMap<(&str, &str, &str, bool), usize> = BTreeMap::new();
+    for &finding in warnings {
+        let key = (
+            finding.code,
+            finding.message.as_ref(),
+            finding.hint,
+            finding.fixable,
+        );
+        if let Some(&idx) = group_index.get(&key) {
+            groups[idx].1.push(finding);
+        } else {
+            let idx = groups.len();
+            group_index.insert(key, idx);
+            groups.push((finding, vec![finding]));
+        }
+    }
+    for (first, items) in groups {
+        if items.len() == 1 {
+            writeln!(
+                out,
+                "warning: {}{}  {}",
+                first.code,
+                first.location(),
+                first.message
+            )?;
+            writeln!(out, "  hint: {}", first.hint)?;
+            continue;
+        }
+        let paths: Vec<_> = items.iter().filter_map(|p| p.path.as_deref()).collect();
+        let count = items.len();
+        if paths.len() == count {
+            writeln!(
+                out,
+                "warning: {} ({count} paths)  {}",
+                first.code, first.message
+            )?;
+        } else {
+            writeln!(out, "warning: {} ({count})  {}", first.code, first.message)?;
+        }
+        if !paths.is_empty() {
+            writeln!(out, "  paths: {}", format_paths(&paths))?;
+        }
+        writeln!(out, "  hint: {}", first.hint)?;
+    }
+    Ok(())
+}
+
+fn render_infos(
+    out: &mut impl io::Write,
+    other_infos: &[&Problem],
+    opaque_count: usize,
+    pattern_count: usize,
+) -> io::Result<()> {
+    for finding in other_infos {
+        writeln!(
+            out,
+            "info: {}{}  {}",
+            finding.code,
+            finding.location(),
+            finding.message
+        )?;
+        writeln!(out, "  hint: {}", finding.hint)?;
+    }
+    let mut routine = Vec::new();
+    if opaque_count > 0 {
+        let noun = if opaque_count == 1 {
+            "opaque directory"
+        } else {
+            "opaque directories"
+        };
+        routine.push(format!("{opaque_count} {noun}"));
+    }
+    if pattern_count > 0 {
+        let noun = if pattern_count == 1 {
+            "delete pattern"
+        } else {
+            "delete patterns"
+        };
+        routine.push(format!("{pattern_count} {noun}"));
+    }
+    if !routine.is_empty() {
+        writeln!(
+            out,
+            "info: {} active (run `overgit list` to view)",
+            routine.join(", ")
+        )?;
+    }
+    Ok(())
 }
 pub fn diagnose(repo: &Repo) -> Result<Vec<Problem>> {
     examine(&repo.for_inspection(), false, false)
@@ -109,6 +587,9 @@ fn examine(repo: &Repo, fix: bool, rebuild: bool) -> Result<Vec<Problem>> {
                 findings::LEGACY_OVERLAY_GITDIR
                     .at(LEGACY_OVERLAY_GIT_DIR)
                     .fixable(false)
+                    .with_hint(
+                        "resolve the migration blocker above (remove or prune broken or stale worktrees), then migrate with `overgit doctor --fix`",
+                    )
                     .because(format!(
                         "overlay uses legacy .overgit/.git layout, but automatic migration was skipped ({reason:#})"
                     )),
@@ -362,8 +843,21 @@ impl Audit<'_> {
             let flags = git::IndexFlags::from(tag);
             let owned = files.contains_key(path);
             if flags.assume {
-                self.report(findings::ASSUME_UNCHANGED.at(path).fixable(owned));
-                if self.fix && owned && !staged.contains(path) && self.repo.work(path).is_ok() {
+                let can_fix = owned && !staged.contains(path) && self.repo.work(path).is_ok();
+                let hint = if can_fix {
+                    "run doctor --fix to clear the owned assume-unchanged flag"
+                } else if owned {
+                    "resolve the staged change or path obstruction before clearing this assume-unchanged flag"
+                } else {
+                    "unowned assume-unchanged flags are left under your control; clear explicitly if unwanted"
+                };
+                self.report(
+                    findings::ASSUME_UNCHANGED
+                        .at(path)
+                        .fixable(can_fix)
+                        .with_hint(hint),
+                );
+                if self.fix && can_fix {
                     self.repo
                         .base(["update-index", "--no-assume-unchanged", "--", path])?;
                 }
@@ -373,8 +867,15 @@ impl Audit<'_> {
                     self.report(findings::UNOWNED_SKIP.at(path));
                 }
             } else if owned && !self.repo.detached() && !staged.contains(path) {
-                self.report(findings::OWNED_SKIP_MISSING.at(path));
-                if self.fix && self.repo.work(path).is_ok() {
+                let can_fix = self.repo.work(path).is_ok();
+                let mut finding = findings::OWNED_SKIP_MISSING.at(path);
+                if !can_fix {
+                    finding = finding.fixable(false).with_hint(
+                        "repair the reported path obstruction before hiding it from the base",
+                    );
+                }
+                self.report(finding);
+                if self.fix && can_fix {
                     need_skip.push(path);
                 }
             }

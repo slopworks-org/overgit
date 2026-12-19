@@ -34,6 +34,10 @@ impl Problem {
         self.fixable = fixable;
         self
     }
+    pub(super) fn with_hint(mut self, hint: &'static str) -> Self {
+        self.hint = hint;
+        self
+    }
 }
 const INFO: (Severity, bool) = (Severity::Info, false);
 const WARNING: (Severity, bool) = (Severity::Warning, false);
@@ -44,6 +48,8 @@ macro_rules! diagnostics {
             severity: $class.0, fixable: $class.1, code: $code, path: None,
             message: std::borrow::Cow::Borrowed($message), hint: $hint,
         };)*
+        #[cfg(test)]
+        const ALL: &[&Problem] = &[$(&$issue),*];
     };
 }
 const FIX: &str = "run doctor --fix";
@@ -53,7 +59,7 @@ diagnostics! {
         "run sync and choose an explicit ownership decision";
     ASSUME_UNCHANGED: WARNING, "assume-unchanged",
         "base has an assume-unchanged flag",
-        "owned flags can be repaired with doctor --fix; unowned flags are left under your control";
+        "unowned assume-unchanged flags are left under your control; clear explicitly if unwanted";
     BASE_DETACHED: INFO, "base-detached",
         "base HEAD is detached",
         "this is supported; select a branch before relying on upstream tracking";
@@ -71,7 +77,7 @@ diagnostics! {
         "finish or abort the base operation, or disable sparse checkout, before mutating the overlay";
     BASE_PULL_OWNED: WARNING, "base-pull-owned",
         "fetched upstream changes an owned path",
-        "detach before updating the base, then attach and sync";
+        "run overgit base pull (followed by overgit sync) to update the base safely";
     BASE_SPARSE_CHECKOUT: WARNING, "base-sparse-checkout",
         "",
         "finish or abort the base operation, or disable sparse checkout, before mutating the overlay";
@@ -195,4 +201,23 @@ diagnostics! {
     WORKTREE_DRIFT: REPAIR, "worktree-drift",
         "worktree lost its saved overlay content or mode",
         "run doctor --fix; unexpected existing bytes are rescued before replacement";
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ALL;
+
+    #[test]
+    fn non_fixable_static_hints_do_not_suggest_running_doctor_fix() {
+        for problem in ALL {
+            if !problem.fixable {
+                assert!(
+                    !problem.hint.contains("run doctor --fix"),
+                    "non-fixable finding {:?} has misleading hint: {:?}",
+                    problem.code,
+                    problem.hint
+                );
+            }
+        }
+    }
 }

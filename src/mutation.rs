@@ -36,7 +36,7 @@ pub fn pending(repo: &Repo) -> bool {
 pub fn assert_clear(repo: &Repo) -> Result<()> {
     ensure!(
         !pending(repo),
-        "an interrupted local mutation needs recovery; run `overgit doctor --fix` before changing the overlay"
+        "an interrupted local mutation needs recovery; run overgit doctor --fix before changing the overlay"
     );
     Ok(())
 }
@@ -103,7 +103,7 @@ pub fn run<T>(repo: &Repo, paths: &[String], change: impl FnOnce() -> Result<T>)
         Ok(value) => { fs::remove_file(repo.local("mutation.json"))?; Ok(value) }
         Err(error) => match recover(repo) {
             Ok(()) => Err(error.context("local mutation failed and was rolled back")),
-            Err(recovery) => Err(error.context(format!("recovery is incomplete ({recovery:#}); original bytes remain in .overgit/local/mutation.json; run doctor --fix after removing the obstruction"))),
+            Err(recovery) => Err(error.context(format!("recovery is incomplete ({recovery:#}); original bytes remain in .overgit/local/mutation.json; run overgit doctor --fix after removing the obstruction"))),
         },
     }
 }

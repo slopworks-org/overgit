@@ -148,12 +148,12 @@ fn rule(
         };
         ensure!(
             !stash_all,
-            "refusing `stash -a`/`--all`: stashing ignored files would sweep .overgit/ into the base stash; use `-u`/`--include-untracked` instead"
+            "refusing stash -a or --all: stashing ignored files would sweep .overgit/ into the base stash; use -u or --include-untracked instead"
         );
     }
     let mut clean_excludes = None;
     if args[0] == "clean" {
-        let refusal = "refusing clean flags that could delete .overgit. Use a single -f (`overgit base -c clean.requireForce=true clean -f`) with your other options and paths.";
+        let refusal = "refusing clean flags that could delete .overgit. Use a single -f with overgit base -c clean.requireForce=true clean -f and your other options and paths.";
         if root.join(crate::repo::LEGACY_OVERLAY_GIT_DIR).exists() {
             let mut clean = git(cwd, globals);
             clean.args(["clean", "-ndx"]);
@@ -307,7 +307,10 @@ fn auto_attach(repo: &Repo) -> Result<bool> {
     crate::repo::ensure_not_symlink(&path)?;
     let marker: serde_json::Value = crate::repo::read_json(&path)?;
     let complete = marker["complete"] != false;
-    ensure!(complete, "incomplete detach; run overgit doctor --fix");
+    ensure!(
+        complete,
+        "incomplete detach; run overgit attach to restore saved overlay content"
+    );
     Ok(marker["auto_attach"] == true)
 }
 fn changed_base_path(repo: &Repo) -> Result<Option<String>> {
@@ -459,12 +462,20 @@ pub fn run(cwd: &Path, args: &[OsString]) -> Result<i32> {
             if head_moved || had_base_op {
                 let changed = count_sync_needed(&reattached_repo);
                 if changed == 1 {
-                    eprintln!(
-                        "overgit: upstream changed 1 owned path; run `overgit sync` to merge it."
+                    crate::format::eprintln_labeled(
+                        "",
+                        "overgit:",
+                        crate::format::Style::Info,
+                        "upstream changed 1 owned path; run overgit sync to merge it.",
                     );
                 } else if changed > 1 {
-                    eprintln!(
-                        "overgit: upstream changed {changed} owned paths; run `overgit sync` to merge them."
+                    crate::format::eprintln_labeled(
+                        "",
+                        "overgit:",
+                        crate::format::Style::Info,
+                        &format!(
+                            "upstream changed {changed} owned paths; run overgit sync to merge them."
+                        ),
                     );
                 }
             }

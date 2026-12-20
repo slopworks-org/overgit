@@ -725,7 +725,7 @@ fn verify_files(repo: &Repo, manifest: &Manifest, installing: bool, bulk: bool) 
         (
             "overlay index contains unowned file",
             "whiteout unexpectedly tracked by overlay at",
-            "; run doctor",
+            "; run overgit doctor",
         )
     };
     let available = |path: &str| -> Result<()> {
@@ -1043,7 +1043,12 @@ pub fn stage_owned(repo: &Repo) -> Result<()> {
         if let Some(value) = repo.work(path)? {
             staged.push((path.as_str(), value));
         } else {
-            eprintln!("missing owned file {path:?}; kept staged content, run `overgit attach`");
+            crate::format::eprintln_labeled(
+                "",
+                "warning:",
+                crate::format::Style::Warning,
+                &format!("missing owned file {path:?}; kept staged content, run overgit attach"),
+            );
         }
     }
     repo.restage_many(staged.iter().map(|(path, value)| (*path, Some(value))))?;
@@ -1158,7 +1163,7 @@ pub fn detach(repo: &Repo, force: bool, auto_attach: bool) -> Result<i32> {
         crate::repo::write_json(&repo.local("detached.json"), &marker)
     })?;
     crate::say!(
-        "detached {} paths; run base Git commands, then `overgit attach`",
+        "detached {} paths; run base Git commands, then overgit attach",
         plans.len()
     );
     Ok(0)

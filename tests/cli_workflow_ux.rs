@@ -54,7 +54,7 @@ fn base_pull_hints_singular_and_respects_quiet() {
     assert!(
         output
             .stderr_text()
-            .contains("overgit: upstream changed 1 owned path; run `overgit sync` to merge it."),
+            .contains("overgit: upstream changed 1 owned path; run overgit sync to merge it."),
         "{}",
         output.stderr_text()
     );
@@ -133,7 +133,7 @@ fn base_switch_reset_and_merge_hint_including_add_collision_and_quiet_on_return(
     assert!(
         to_topic
             .stderr_text()
-            .contains("overgit: upstream changed 2 owned paths; run `overgit sync` to merge them."),
+            .contains("overgit: upstream changed 2 owned paths; run overgit sync to merge them."),
         "{}",
         to_topic.stderr_text()
     );
@@ -147,7 +147,7 @@ fn base_switch_reset_and_merge_hint_including_add_collision_and_quiet_on_return(
     assert!(
         reset_forward
             .stderr_text()
-            .contains("overgit: upstream changed 2 owned paths; run `overgit sync` to merge them."),
+            .contains("overgit: upstream changed 2 owned paths; run overgit sync to merge them."),
         "{}",
         reset_forward.stderr_text()
     );
@@ -159,7 +159,7 @@ fn base_switch_reset_and_merge_hint_including_add_collision_and_quiet_on_return(
     assert!(
         merged
             .stderr_text()
-            .contains("overgit: upstream changed 2 owned paths; run `overgit sync` to merge them."),
+            .contains("overgit: upstream changed 2 owned paths; run overgit sync to merge them."),
         "{}",
         merged.stderr_text()
     );
@@ -200,7 +200,7 @@ fn base_rebase_continue_hints_after_conflict_resolution() {
     assert!(
         finished
             .stderr_text()
-            .contains("overgit: upstream changed 1 owned path; run `overgit sync` to merge it."),
+            .contains("overgit: upstream changed 1 owned path; run overgit sync to merge it."),
         "{}",
         finished.stderr_text()
     );

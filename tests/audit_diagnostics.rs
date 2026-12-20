@@ -88,10 +88,10 @@ mod tests {
         assert!(has_code(&status["problems"], "recovery-entries"));
         assert!(status["warnings"].as_array().unwrap().is_empty());
         let text = String::from_utf8(sandbox.run("status").stdout).unwrap();
-        assert!(text.contains("info recovery-entries"));
-        assert!(text.contains(".overgit/local/backups"));
-        assert!(!text.contains("warning recovery-entries"));
-        assert!(!text.contains("secret staged-only"));
+        assert!(text.contains("info: recovery-entries"), "{text}");
+        assert!(text.contains(".overgit/local/backups"), "{text}");
+        assert!(!text.contains("warning: recovery-entries"), "{text}");
+        assert!(!text.contains("secret staged-only"), "{text}");
         assert_eq!(sandbox.metadata(), before);
         assert_file(&rescue, "recovery.json", b"malformed metadata\n");
     }

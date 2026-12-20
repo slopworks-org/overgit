@@ -1,5 +1,6 @@
 use crate::{
     doctor::{Problem, Severity},
+    format::{RenderConfig, Style, write_labeled},
     git,
     model::{Kind, Manifest},
     ops,
@@ -211,7 +212,7 @@ fn base_changes(
             manifest.entries.contains_key(p) || (xy != "??" && manifest.is_masked(p))
         }) {
             warnings.push(format!(
-                "base can see owned path {path:?} ({xy}); run doctor"
+                "base can see owned path {path:?} ({xy}); run overgit doctor"
             ));
             continue;
         }
@@ -236,42 +237,82 @@ fn pull_blocked(repo: &Repo, manifest: &Manifest, base: &Revision) -> Result<Vec
     repo.upstream_changes(manifest, "@{upstream}")
 }
 
-fn render_header(
-    repo: &Repo,
-    base: &Revision,
-    overlay: &Revision,
+struct HeaderState<'a> {
+    base: &'a Revision,
+    overlay: &'a Revision,
     detached: bool,
-    detach: Option<&Value>,
+    detach: Option<&'a Value>,
     pull: bool,
     syncing: bool,
-) {
-    let base_branch = base.branch.as_deref().unwrap_or("(detached)");
-    let overlay_branch = overlay.branch.as_deref().unwrap_or("(detached)");
-    crate::say!("base {base_branch}  overlay {overlay_branch}");
-    crate::say!("overlay ahead {} behind {}", overlay.ahead, overlay.behind);
-    if detached {
-        crate::say!("overlay detached; run attach when base operations are done");
+}
+
+fn render_header(
+    out: &mut impl io::Write,
+    cfg: RenderConfig,
+    repo: &Repo,
+    state: &HeaderState<'_>,
+) -> io::Result<()> {
+    let base_branch = state.base.branch.as_deref().unwrap_or("(detached)");
+    let overlay_branch = state.overlay.branch.as_deref().unwrap_or("(detached)");
+    writeln!(out, "base {base_branch}  overlay {overlay_branch}")?;
+    writeln!(
+        out,
+        "overlay ahead {} behind {}",
+        state.overlay.ahead, state.overlay.behind
+    )?;
+    if state.detached {
+        write_labeled(
+            out,
+            cfg,
+            "",
+            "info:",
+            Style::Info,
+            "overlay detached; run overgit attach when base operations are done",
+        )?;
     }
-    if let Some(marker) = detach
+    if let Some(marker) = state.detach
         && !marker.is_null()
     {
-        crate::say!(
+        writeln!(
+            out,
             "detach complete {}  started {}  restored {} paths",
             marker["complete"],
             marker["started_unix_secs"],
             marker["restored"].as_array().map_or(0, Vec::len)
-        );
+        )?;
     }
-    if pull {
-        crate::say!("isolated pull pending; use pull --status, --continue or --abort");
+    if state.pull {
+        write_labeled(
+            out,
+            cfg,
+            "",
+            "info:",
+            Style::Info,
+            "isolated pull pending; use overgit pull --status, overgit pull --continue or overgit pull --abort",
+        )?;
     }
-    if syncing {
+    if state.syncing {
         if crate::sync::is_interrupted(repo) {
-            crate::say!("sync was interrupted; run `overgit sync --abort` before retrying");
+            write_labeled(
+                out,
+                cfg,
+                "",
+                "warning:",
+                Style::Warning,
+                "sync was interrupted; run overgit sync --abort before retrying",
+            )?;
         } else {
-            crate::say!("sync in progress; resolve, then sync --continue or --abort");
+            write_labeled(
+                out,
+                cfg,
+                "",
+                "info:",
+                Style::Info,
+                "sync in progress; resolve pending paths, then run overgit sync --continue or overgit sync --abort",
+            )?;
         }
     }
+    Ok(())
 }
 fn render_files(manifest: &Manifest, files: &[Owned], changes: &[Change], all: bool) {
     for (label, entries) in [
@@ -311,26 +352,39 @@ fn render_files(manifest: &Manifest, files: &[Owned], changes: &[Change], all: b
     }
 }
 fn render_attention(
+    out: &mut impl io::Write,
+    cfg: RenderConfig,
     blocked: &[String],
     pending: &[String],
     warnings: &[String],
     problems: &[Problem],
-) {
+) -> io::Result<()> {
     const MAX_LINES: usize = 10;
     for path in blocked.iter().take(MAX_LINES) {
-        crate::say!("base upstream touches owned path {path:?}; detach before pulling");
+        writeln!(
+            out,
+            "base upstream touches owned path {path:?}; detach before pulling"
+        )?;
     }
     if blocked.len() > MAX_LINES {
-        crate::say!(
+        writeln!(
+            out,
             "... and {} more owned paths touched by base upstream; detach before pulling",
             blocked.len() - MAX_LINES
-        );
+        )?;
     }
     for path in pending {
-        crate::say!("sync pending {path:?}");
+        write_labeled(
+            out,
+            cfg,
+            "",
+            "warning:",
+            Style::Warning,
+            &format!("sync pending {path:?}"),
+        )?;
     }
     for warning in warnings {
-        crate::say!("warning {warning}");
+        write_labeled(out, cfg, "", "warning:", Style::Warning, warning)?;
     }
     for problem in problems {
         if problem.severity == Severity::Info
@@ -340,14 +394,12 @@ fn render_attention(
                 .path
                 .as_ref()
                 .map_or_else(String::new, |p| format!(" at {p:?}"));
-            crate::say!(
-                "info {} {}{location}\n  {}",
-                problem.code,
-                problem.message,
-                problem.hint
-            );
+            let body = format!("{} {}{location}", problem.code, problem.message);
+            write_labeled(out, cfg, "", "info:", Style::Info, &body)?;
+            write_labeled(out, cfg, "  ", "hint:", Style::Hint, problem.hint)?;
         }
     }
+    Ok(())
 }
 pub fn status(repo: &Repo, short: bool, all: bool, porcelain: bool) -> Result<i32> {
     let inspection = repo.for_inspection();
@@ -402,26 +454,35 @@ pub fn status(repo: &Repo, short: bool, all: bool, porcelain: bool) -> Result<i3
             "files":files, "opaque":manifest.opaque, "patterns":manifest.patterns, "base_changes":changes,
             "pull_blocked":blocked, "warnings":warnings, "problems":problems});
         crate::print_json(&report)?;
-    } else {
+    } else if !crate::QUIET.load(std::sync::atomic::Ordering::Relaxed) {
+        let cfg = RenderConfig::stdout();
+        let mut out = io::stdout().lock();
         if !short {
             render_header(
+                &mut out,
+                cfg,
                 repo,
-                &base,
-                &overlay,
-                detached,
-                detach.as_ref(),
-                pull.is_some(),
-                syncing,
-            );
+                &HeaderState {
+                    base: &base,
+                    overlay: &overlay,
+                    detached,
+                    detach: detach.as_ref(),
+                    pull: pull.is_some(),
+                    syncing,
+                },
+            )?;
         }
+        drop(out);
         render_files(&manifest, &files, &changes, all);
-        render_attention(&blocked, &pending, &warnings, &problems);
+        let mut out = io::stdout().lock();
+        render_attention(&mut out, cfg, &blocked, &pending, &warnings, &problems)?;
         if !short {
             let owned = files.len() + manifest.opaque.len() + manifest.patterns.len();
-            crate::say!(
+            writeln!(
+                out,
                 "{owned} owned paths; {} base worktrees",
                 ops::worktree_roots(repo)?.len()
-            );
+            )?;
         }
     }
     Ok(0)

@@ -118,7 +118,7 @@ pub fn run(repo: &Repo, args: &[String]) -> Result<i32> {
     let directory = session_dir(repo)?;
     ensure!(
         !directory.exists(),
-        "a pull is already pending; inspect it with `overgit pull --status`, continue or abort it"
+        "a pull is already pending; inspect it with overgit pull --status, continue with overgit pull --continue, or abort with overgit pull --abort"
     );
     let previous = repo.manifest()?;
     ops::validate_overlay(repo, &previous)?;
@@ -197,14 +197,29 @@ fn operation(checkout: &Repo) -> Result<Option<&'static str>> {
     .then_some("changes"))
 }
 fn report_pending(repo: &Repo, checkout: &Repo) -> i32 {
-    crate::say!("pull is pending in {}", checkout.root.display());
-    crate::say!(
-        "edit files there, stage with `overgit -C {:?} pull --git add <path>`, then `overgit pull --continue`",
-        repo.root
-    );
-    crate::say!(
-        "`overgit pull --abort` leaves the original repository unchanged and archives the isolated work"
-    );
+    if !crate::QUIET.load(Ordering::Relaxed) {
+        crate::format::println_labeled(
+            "",
+            "info:",
+            crate::format::Style::Info,
+            &format!("pull is pending in {}", checkout.root.display()),
+        );
+        crate::format::println_labeled(
+            "  ",
+            "hint:",
+            crate::format::Style::Hint,
+            &format!(
+                "edit files there, stage with overgit -C \"{}\" pull --git add <path>, then run overgit pull --continue",
+                repo.root.display()
+            ),
+        );
+        crate::format::println_labeled(
+            "  ",
+            "hint:",
+            crate::format::Style::Hint,
+            "overgit pull --abort leaves the original repository unchanged and archives the isolated work",
+        );
+    }
     3
 }
 fn user_git(checkout: &Repo, name: &str, arguments: &[String]) -> Result<i32> {

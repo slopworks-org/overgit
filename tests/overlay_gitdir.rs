@@ -272,9 +272,112 @@ mod tests {
     }
 
     #[test]
-    fn doctor_fix_skips_main_migration_when_linked_worktree_is_unreachable() {
+    fn doctor_fix_auto_prunes_unlocked_stale_worktree_and_migrates_reachable_worktree() {
         let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
-        let linked = make_legacy_pair(&sandbox, "deleted-linked");
+        let stale = make_legacy_pair(&sandbox, "deleted-linked");
+        let stale_admin_id = fs::read_to_string(stale.join(".overgit/.git"))
+            .unwrap()
+            .trim()
+            .strip_prefix("gitdir: ")
+            .unwrap()
+            .rsplit('/')
+            .next()
+            .unwrap()
+            .to_owned();
+
+        // Add a second reachable linked worktree using legacy .overgit/.git layout.
+        let reachable = sandbox.temporary.path().join("reachable-linked");
+        sandbox.run(&["worktree", "add", reachable.to_str().unwrap(), "-b", "keep"]);
+        let reach_preferred = reachable.join(".overgit/gitdir");
+        let reach_legacy = reachable.join(".overgit/.git");
+        let reach_admin_raw = fs::read_to_string(&reach_preferred).unwrap();
+        let reach_id = PathBuf::from(reach_admin_raw.trim().strip_prefix("gitdir: ").unwrap())
+            .file_name()
+            .unwrap()
+            .to_owned();
+        let reach_admin = sandbox.root.join(".overgit/.git/worktrees").join(&reach_id);
+        fs::rename(&reach_preferred, &reach_legacy).unwrap();
+        fs::write(
+            &reach_legacy,
+            format!("gitdir: {}\n", reach_admin.display()),
+        )
+        .unwrap();
+        fs::write(
+            reach_admin.join("gitdir"),
+            format!("{}\n", reach_legacy.canonicalize().unwrap().display()),
+        )
+        .unwrap();
+
+        // Delete the stale unlocked worktree directory.
+        fs::remove_dir_all(&stale).unwrap();
+
+        let before = sandbox.cli("doctor --porcelain", 4).json();
+        let finding = row(
+            &before,
+            &serde_json::json!({"code": "legacy-overlay-gitdir"}),
+        )
+        .unwrap();
+        assert_eq!(finding["fixable"], true, "{before}");
+        assert!(
+            finding["message"]
+                .as_str()
+                .unwrap()
+                .contains("stale unlocked worktree"),
+            "{finding}"
+        );
+
+        let fix_out = sandbox.run("doctor --fix").stdout_text().into_owned();
+        assert!(
+            fix_out.contains("fixed: pruned 1 stale overlay worktree"),
+            "{fix_out}"
+        );
+        assert!(
+            fix_out.contains("fixed: migrated .overgit/.git to .overgit/gitdir"),
+            "{fix_out}"
+        );
+        assert!(fix_out.contains("healthy"), "{fix_out}");
+
+        assert!(sandbox.root.join(".overgit/gitdir").is_dir());
+        assert!(!sandbox.root.join(".overgit/.git").exists());
+        assert!(
+            !sandbox
+                .root
+                .join(".overgit/gitdir/worktrees")
+                .join(&stale_admin_id)
+                .exists()
+        );
+        assert!(reachable.join(".overgit/gitdir").is_file());
+        assert!(!reachable.join(".overgit/.git").exists());
+        assert_not_nested_git_repo(&sandbox.root);
+        assert_not_nested_git_repo(&reachable);
+
+        cli_code(&reachable, "doctor", 0);
+        cli_code(&reachable, "status", 0);
+        assert_file(&reachable, "owned.txt", b"overlay content\n");
+    }
+
+    #[test]
+    fn doctor_fix_skips_main_migration_when_linked_worktree_is_locked_and_unreachable() {
+        let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
+        let linked = make_legacy_pair(&sandbox, "locked-linked");
+        let admin_id = PathBuf::from(
+            fs::read_to_string(linked.join(".overgit/.git"))
+                .unwrap()
+                .trim()
+                .strip_prefix("gitdir: ")
+                .unwrap(),
+        )
+        .file_name()
+        .unwrap()
+        .to_owned();
+        sandbox.run(&[
+            "git",
+            "worktree",
+            "lock",
+            "--reason",
+            "external drive",
+            linked.join(".overgit").to_str().unwrap(),
+        ]);
         fs::remove_dir_all(&linked).unwrap();
 
         let before = sandbox.cli("doctor --porcelain", 4).json();
@@ -283,7 +386,10 @@ mod tests {
             &serde_json::json!({"code": "legacy-overlay-gitdir"}),
         )
         .unwrap();
-        assert_eq!(finding["fixable"], false);
+        assert_eq!(finding["fixable"], false, "{before}");
+        let hint = finding["hint"].as_str().unwrap();
+        assert!(hint.contains("overgit git worktree unlock"), "{hint}");
+        assert!(hint.contains("overgit worktree prune"), "{hint}");
 
         let after = sandbox.cli("doctor --fix --porcelain", 4).json();
         assert!(
@@ -295,6 +401,139 @@ mod tests {
         );
         assert!(sandbox.root.join(".overgit/.git").is_dir());
         assert!(!sandbox.root.join(".overgit/gitdir").exists());
+        assert!(
+            sandbox
+                .root
+                .join(".overgit/.git/worktrees")
+                .join(&admin_id)
+                .join("locked")
+                .exists()
+        );
+    }
+
+    #[test]
+    fn doctor_fix_skips_main_migration_when_reachable_worktree_gitfile_is_invalid() {
+        let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
+        let linked = make_legacy_pair(&sandbox, "invalid-gitfile-linked");
+        fs::write(linked.join(".overgit/.git"), b"corrupt gitfile\n").unwrap();
+
+        let before = sandbox.cli("doctor --porcelain", 4).json();
+        let finding = row(
+            &before,
+            &serde_json::json!({"code": "legacy-overlay-gitdir"}),
+        )
+        .unwrap();
+        assert_eq!(finding["fixable"], false, "{before}");
+
+        let after = sandbox.cli("doctor --fix --porcelain", 4).json();
+        assert!(
+            row(
+                &after,
+                &serde_json::json!({"code": "legacy-overlay-gitdir", "fixable": false})
+            )
+            .is_some()
+        );
+        assert!(sandbox.root.join(".overgit/.git").is_dir());
+        assert!(!sandbox.root.join(".overgit/gitdir").exists());
+    }
+
+    #[test]
+    fn worktree_prune_handles_dry_run_locked_and_reachable_from_main_and_linked() {
+        let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
+        sandbox.commit_file("owned.txt", b"overlay\n", "own");
+
+        // Clean repository: dry-run and real prune exit 0.
+        let clean_dry = sandbox
+            .run("worktree prune --dry-run")
+            .stdout_text()
+            .into_owned();
+        assert!(
+            clean_dry.contains("no stale overlay worktrees to prune"),
+            "{clean_dry}"
+        );
+        let clean = sandbox.run("worktree prune").stdout_text().into_owned();
+        assert!(
+            clean.contains("no stale overlay worktrees to prune"),
+            "{clean}"
+        );
+
+        let stale_unlocked = sandbox.temporary.path().join("stale-unlocked");
+        let stale_locked = sandbox.temporary.path().join("stale-locked");
+        let reachable = sandbox.temporary.path().join("reachable");
+        sandbox.run(&[
+            "worktree",
+            "add",
+            stale_unlocked.to_str().unwrap(),
+            "-b",
+            "u",
+        ]);
+        sandbox.run(&["worktree", "add", stale_locked.to_str().unwrap(), "-b", "l"]);
+        sandbox.run(&["worktree", "add", reachable.to_str().unwrap(), "-b", "r"]);
+
+        let unlocked_admin = read_linked_admin_dir(&stale_unlocked);
+        let locked_admin = read_linked_admin_dir(&stale_locked);
+        let reach_admin = read_linked_admin_dir(&reachable);
+
+        sandbox.run(&[
+            "git",
+            "worktree",
+            "lock",
+            "--reason",
+            "offline",
+            stale_locked.join(".overgit/gitdir").to_str().unwrap(),
+        ]);
+        fs::remove_dir_all(&stale_unlocked).unwrap();
+        fs::remove_dir_all(&stale_locked).unwrap();
+
+        // Dry-run from main reports unlocked stale (exit 4) and skipped locked without deleting anything.
+        let dry_out = sandbox
+            .cli("worktree prune --dry-run", 4)
+            .stdout_text()
+            .into_owned();
+        assert!(
+            dry_out.contains("would prune stale overlay worktree"),
+            "{dry_out}"
+        );
+        assert!(
+            dry_out.contains("skipped: locked overlay worktree"),
+            "{dry_out}"
+        );
+        assert!(
+            dry_out.contains("overgit git worktree unlock <path>"),
+            "{dry_out}"
+        );
+        assert!(unlocked_admin.exists());
+        assert!(locked_admin.exists());
+        assert!(reach_admin.exists());
+
+        // Real prune from linked worktree prunes ONLY the unlocked unreachable entry.
+        let prune_out = cli_code(&reachable, "worktree prune", 0)
+            .stdout_text()
+            .into_owned();
+        assert!(
+            prune_out.contains("pruned stale overlay worktree"),
+            "{prune_out}"
+        );
+        assert!(
+            prune_out.contains("skipped: locked overlay worktree"),
+            "{prune_out}"
+        );
+        assert!(!unlocked_admin.exists());
+        assert!(locked_admin.exists());
+        assert!(reach_admin.exists());
+
+        // Subsequent dry-run exits 0 (only locked remains).
+        let after_dry = sandbox
+            .cli("worktree prune --dry-run", 0)
+            .stdout_text()
+            .into_owned();
+        assert!(
+            after_dry.contains("skipped: locked overlay worktree"),
+            "{after_dry}"
+        );
+        assert!(locked_admin.exists());
+        assert!(reach_admin.exists());
+        cli_code(&reachable, "status", 0);
     }
 
     #[test]
@@ -755,6 +994,245 @@ mod tests {
             row(&report, &serde_json::json!({"code": "overlay-unavailable"})).is_some(),
             "{report}"
         );
+    }
+
+    #[test]
+    fn worktree_prune_refuses_symlinked_worktrees_dir_without_touching_target() {
+        let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
+        let outside = sandbox.temporary.path().join("outside-worktrees");
+        fs::create_dir(&outside).unwrap();
+        let sentinel = outside.join("sentinel");
+        fs::write(&sentinel, b"keep\n").unwrap();
+        symlink(&outside, sandbox.root.join(".overgit/gitdir/worktrees")).unwrap();
+
+        for args in ["worktree prune --dry-run", "worktree prune"] {
+            let out = sandbox.cli(args, 1);
+            assert!(
+                out.stderr_text().contains("symlink"),
+                "{args}: {}",
+                out.stderr_text()
+            );
+        }
+        assert_file(&outside, "sentinel", b"keep\n");
+    }
+
+    #[test]
+    fn worktree_prune_ignores_symlinked_entries_and_gitdirs_while_pruning_stale_unlocked() {
+        let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
+        sandbox.commit_file("owned.txt", b"overlay\n", "own");
+        let stale = sandbox.temporary.path().join("stale-unlocked");
+        sandbox.run(&["worktree", "add", stale.to_str().unwrap(), "-b", "stale"]);
+        let stale_admin = read_linked_admin_dir(&stale);
+        fs::remove_dir_all(&stale).unwrap();
+
+        let wt_dir = sandbox.root.join(".overgit/gitdir/worktrees");
+        let outside_dir = sandbox.temporary.path().join("outside-admin");
+        fs::create_dir(&outside_dir).unwrap();
+        fs::write(outside_dir.join("sentinel"), b"untouched\n").unwrap();
+        let symlink_entry = wt_dir.join("symlink-admin");
+        symlink(&outside_dir, &symlink_entry).unwrap();
+
+        let outside_gitdir = sandbox.temporary.path().join("outside-gitdir");
+        fs::write(&outside_gitdir, "/nonexistent/dir/.overgit/gitdir\n").unwrap();
+        let symlink_gitdir_entry = wt_dir.join("symlink-gitdir");
+        fs::create_dir(&symlink_gitdir_entry).unwrap();
+        symlink(&outside_gitdir, symlink_gitdir_entry.join("gitdir")).unwrap();
+
+        let out = sandbox.run("worktree prune").stdout_text().into_owned();
+        assert!(out.contains("pruned stale overlay worktree"), "{out}");
+        assert!(!stale_admin.exists());
+        assert!(
+            fs::symlink_metadata(&symlink_entry)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert!(
+            fs::symlink_metadata(symlink_gitdir_entry.join("gitdir"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_file(&outside_dir, "sentinel", b"untouched\n");
+        assert_eq!(
+            fs::read_to_string(&outside_gitdir).unwrap(),
+            "/nonexistent/dir/.overgit/gitdir\n"
+        );
+    }
+
+    #[test]
+    fn symlinked_locked_file_prevents_pruning_in_prune_and_doctor_fix() {
+        let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
+        let linked = make_legacy_pair(&sandbox, "dangling-lock");
+        let admin_id = PathBuf::from(
+            fs::read_to_string(linked.join(".overgit/.git"))
+                .unwrap()
+                .trim()
+                .strip_prefix("gitdir: ")
+                .unwrap(),
+        )
+        .file_name()
+        .unwrap()
+        .to_owned();
+        let admin_dir = sandbox.root.join(".overgit/.git/worktrees").join(&admin_id);
+        symlink("/does/not/exist/lock", admin_dir.join("locked")).unwrap();
+        fs::remove_dir_all(&linked).unwrap();
+
+        let prune_out = sandbox.run("worktree prune").stdout_text().into_owned();
+        assert!(
+            prune_out.contains("skipped: locked overlay worktree"),
+            "{prune_out}"
+        );
+        assert!(admin_dir.exists());
+        assert!(
+            fs::symlink_metadata(admin_dir.join("locked"))
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+
+        let doctor = sandbox.cli("doctor --fix --porcelain", 4).json();
+        assert!(
+            row(
+                &doctor,
+                &serde_json::json!({"code": "legacy-overlay-gitdir", "fixable": false})
+            )
+            .is_some(),
+            "{doctor}"
+        );
+        assert!(sandbox.root.join(".overgit/.git").is_dir());
+        assert!(admin_dir.exists());
+    }
+
+    #[test]
+    fn worktree_prune_and_doctor_never_prune_on_non_not_found_target_error() {
+        let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
+        let linked = make_legacy_pair(&sandbox, "not-a-dir-linked");
+        let admin_id = PathBuf::from(
+            fs::read_to_string(linked.join(".overgit/.git"))
+                .unwrap()
+                .trim()
+                .strip_prefix("gitdir: ")
+                .unwrap(),
+        )
+        .file_name()
+        .unwrap()
+        .to_owned();
+        let admin_dir = sandbox.root.join(".overgit/.git/worktrees").join(&admin_id);
+        // Replace the linked worktree directory with a regular file so stat("<linked>/.overgit/.git") returns NotADirectory.
+        fs::remove_dir_all(&linked).unwrap();
+        fs::write(&linked, b"regular file blocking path\n").unwrap();
+
+        let prune_out = sandbox.run("worktree prune").stdout_text().into_owned();
+        assert!(
+            prune_out.contains("no stale overlay worktrees to prune"),
+            "{prune_out}"
+        );
+        assert!(admin_dir.exists());
+
+        let doctor = sandbox.cli("doctor --fix --porcelain", 4).json();
+        assert!(
+            row(
+                &doctor,
+                &serde_json::json!({"code": "legacy-overlay-gitdir", "fixable": false})
+            )
+            .is_some(),
+            "{doctor}"
+        );
+        assert!(sandbox.root.join(".overgit/.git").is_dir());
+        assert!(admin_dir.exists());
+    }
+
+    #[test]
+    fn worktree_prune_keeps_corrupt_broken_external_and_invalid_entries() {
+        let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
+        sandbox.commit_file("owned.txt", b"overlay\n", "own");
+
+        let stale = sandbox.temporary.path().join("stale-only");
+        sandbox.run(&["worktree", "add", stale.to_str().unwrap(), "-b", "stale"]);
+        let stale_admin = read_linked_admin_dir(&stale);
+        fs::remove_dir_all(&stale).unwrap();
+
+        let invalid_wt = sandbox.temporary.path().join("invalid-wt");
+        sandbox.run(&["worktree", "add", invalid_wt.to_str().unwrap(), "-b", "inv"]);
+        let invalid_admin = read_linked_admin_dir(&invalid_wt);
+        fs::write(invalid_wt.join(".overgit/gitdir"), b"not a gitfile\n").unwrap();
+
+        let ext_base = sandbox.temporary.path().join("ext-base");
+        git_ok(
+            &sandbox.root,
+            &["worktree", "add", ext_base.to_str().unwrap(), "-b", "ext"],
+        );
+        let ext_overgit = ext_base.join(".overgit");
+        checked(
+            command("git", &sandbox.root.join(".overgit/gitdir")).args([
+                "worktree",
+                "add",
+                "-b",
+                "ov-ext",
+                ext_overgit.to_str().unwrap(),
+                "HEAD",
+            ]),
+            0,
+        );
+        let ext_raw = fs::read_to_string(ext_base.join(".overgit/.git")).unwrap();
+        let ext_admin = PathBuf::from(ext_raw.trim().strip_prefix("gitdir: ").unwrap());
+
+        let wt_dir = sandbox.root.join(".overgit/gitdir/worktrees");
+        let missing_gitdir = wt_dir.join("missing-gitdir");
+        fs::create_dir(&missing_gitdir).unwrap();
+        let empty_gitdir = wt_dir.join("empty-gitdir");
+        fs::create_dir(&empty_gitdir).unwrap();
+        fs::write(empty_gitdir.join("gitdir"), b"\n").unwrap();
+
+        let out = sandbox.run("worktree prune").stdout_text().into_owned();
+        assert!(out.contains("pruned stale overlay worktree"), "{out}");
+        assert!(!stale_admin.exists());
+        assert!(invalid_admin.exists());
+        assert!(ext_admin.exists());
+        assert!(missing_gitdir.exists());
+        assert!(empty_gitdir.exists());
+    }
+
+    #[test]
+    fn legacy_worktree_with_remaining_overgit_dir_is_never_auto_pruned() {
+        let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
+        let linked = make_legacy_pair(&sandbox, "partial-legacy");
+        let admin_id = PathBuf::from(
+            fs::read_to_string(linked.join(".overgit/.git"))
+                .unwrap()
+                .trim()
+                .strip_prefix("gitdir: ")
+                .unwrap(),
+        )
+        .file_name()
+        .unwrap()
+        .to_owned();
+        let admin_dir = sandbox.root.join(".overgit/.git/worktrees").join(&admin_id);
+        // Delete only the .overgit/.git file while keeping .overgit/ directory and local data intact.
+        fs::remove_file(linked.join(".overgit/.git")).unwrap();
+        fs::write(linked.join(".overgit/keep-me"), b"data\n").unwrap();
+
+        let prune_out = sandbox.run("worktree prune").stdout_text().into_owned();
+        assert!(
+            prune_out.contains("no stale overlay worktrees to prune"),
+            "{prune_out}"
+        );
+        assert!(admin_dir.exists());
+        assert_file(&linked, ".overgit/keep-me", b"data\n");
+
+        let doctor = sandbox.cli("doctor --fix --porcelain", 4).json();
+        assert!(
+            row(
+                &doctor,
+                &serde_json::json!({"code": "legacy-overlay-gitdir", "fixable": false})
+            )
+            .is_some(),
+            "{doctor}"
+        );
+        assert!(sandbox.root.join(".overgit/.git").is_dir());
+        assert!(admin_dir.exists());
+        assert_file(&linked, ".overgit/keep-me", b"data\n");
     }
 
     fn read_linked_admin_dir(linked: &Path) -> PathBuf {

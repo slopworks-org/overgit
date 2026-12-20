@@ -52,14 +52,14 @@ macro_rules! diagnostics {
         const ALL: &[&Problem] = &[$(&$issue),*];
     };
 }
-const FIX: &str = "run doctor --fix";
+const FIX: &str = "run overgit doctor --fix";
 diagnostics! {
     ADD_COLLISION: WARNING, "add-collision",
         "base started tracking an overlay addition",
-        "run sync and choose an explicit ownership decision";
+        "run overgit sync and choose an explicit ownership decision";
     ASSUME_UNCHANGED: WARNING, "assume-unchanged",
         "base has an assume-unchanged flag",
-        "left under your control; clear it with git if unwanted";
+        "left under your control; clear it with git update-index --no-assume-unchanged <path> if unwanted";
     BASE_DETACHED: INFO, "base-detached",
         "base HEAD is detached",
         "this is supported; select a branch before relying on upstream tracking";
@@ -86,46 +86,46 @@ diagnostics! {
         "avoid git clean until the nested overlay repository is restored";
     DELETE_PATTERN: INFO, "delete-pattern",
         "base files matching this pattern are hidden while attached",
-        "use restore --pattern to expose matching base files";
+        "use overgit restore --pattern <pattern> to expose matching base files";
     DETACH_INTERRUPTED: WARNING, "detach-interrupted",
         "detach is incomplete",
-        "run attach to restore saved overlay content; doctor does not silently remount it";
+        "run overgit attach to restore saved overlay content; doctor does not silently remount it";
     DETACH_MARKER_INVALID: WARNING, "detach-marker-invalid",
         "detach marker is unreadable",
-        "inspect saved overlay content and run attach when ready";
+        "inspect saved overlay content and run overgit attach when ready";
     DETACH_MARKER_STALE: WARNING, "detach-marker-stale",
         "detach marker remains although worktree, flags and excludes are mounted",
-        "inspect the marker, then use attach to confirm and clear it";
+        "inspect the marker, then run overgit attach to confirm and clear it";
     EXTERNAL_OVERLAY_WORKTREE: WARNING, "external-overlay-worktree",
         "external Git worktree checked out .overgit/ directly instead of mounting onto the base worktree",
-        "remove the misplaced .overgit/ checkout or recreate the worktree with `overgit worktree add` (or `overgit clone`)";
+        "remove the misplaced .overgit/ checkout or recreate the worktree with overgit worktree add or overgit clone";
     LEGACY_OVERLAY_GITDIR: REPAIR, "legacy-overlay-gitdir",
         "overlay uses legacy .overgit/.git layout that external multi-repo tools may treat as a nested repository",
         FIX;
     MANIFEST_INVALID: REPAIR, "manifest-invalid",
         "working manifest is missing or invalid",
-        "run doctor --fix to try valid index and HEAD copies; --rebuild explicitly infers ownership if no copy survives";
+        "run overgit doctor --fix to try valid index and HEAD copies; add --rebuild to infer ownership if no copy survives";
     MANIFEST_UNTRACKED: REPAIR, "manifest-untracked",
         "manifest is missing from the overlay index",
         FIX;
     MUTATION_INTERRUPTED: REPAIR, "mutation-interrupted",
         "a local mutation has a durable recovery snapshot",
-        "run doctor --fix to restore the original state; changed bytes are rescued first";
+        "run overgit doctor --fix to restore the original state; changed bytes are rescued first";
     OPAQUE_DIRECTORY: INFO, "opaque-directory",
         "base files in this directory are hidden while attached",
-        "use restore on the directory to expose its base files";
+        "use overgit restore <dir> to expose its base files";
     OPAQUE_FILE_VISIBLE: REPAIR, "opaque-file-visible",
         "base file is visible inside an opaque directory",
-        "run sync or doctor --fix to hide it and back up any local edits";
+        "run overgit sync or overgit doctor --fix to hide it and back up any local edits";
     ORPHAN_OVERLAY_FILE: REPAIR, "orphan-overlay-file",
         "overlay index has undeclared content",
-        "run doctor --fix --rebuild to infer ownership and reset unknown fork points against the current base";
+        "run overgit doctor --fix --rebuild to infer ownership and reset unknown fork points against the current base";
     OVERLAY_CONFIG_DRIFT: REPAIR, "overlay-config-drift",
         "",
         FIX;
     OVERLAY_CONTENT_MISSING: REPAIR, "overlay-content-missing",
         "saved overlay content is missing from the index",
-        "run doctor --fix to restore it from HEAD or the existing worktree";
+        "run overgit doctor --fix to restore it from HEAD or the existing worktree";
     OVERLAY_EXCLUDE_DRIFT: REPAIR, "overlay-exclude-drift",
         "overlay metadata exclude patterns need repair",
         FIX;
@@ -155,16 +155,16 @@ diagnostics! {
         "repair the reported path or Git index obstruction before applying content";
     PATTERN_FILE_VISIBLE: REPAIR, "pattern-file-visible",
         "base file matching a pattern is visible",
-        "run sync or doctor --fix to hide it and back up any local edits";
+        "run overgit sync or overgit doctor --fix to hide it and back up any local edits";
     PULL_IN_PROGRESS: INFO, "pull-in-progress",
         "",
-        "use pull --status, pull --git, pull --continue or pull --abort";
+        "use overgit pull --status, overgit pull --git, overgit pull --continue or overgit pull --abort";
     PULL_STATE_INVALID: WARNING, "pull-state-invalid",
         "",
         "preserve .overgit/local/pull before attempting recovery";
     RECOVERY_ENTRIES: INFO, "recovery-entries",
         "",
-        "use recovery list and recovery inspect ID; recovery restore ID --dry-run previews a working-file restore; metadata snapshots require --to PATH; recovery prune deletes unneeded entries";
+        "use overgit recovery list and overgit recovery inspect ID; preview restores with overgit recovery restore ID --dry-run; delete unneeded entries with overgit recovery prune";
     RECOVERY_STORAGE_UNAVAILABLE: WARNING, "recovery-storage-unavailable",
         "",
         "inspect local recovery storage manually without following symlinks; preserve its entries before repairing the obstruction";
@@ -175,14 +175,14 @@ diagnostics! {
         "",
         "commit or unstage the base changes before repairing the mask";
     STALE_MANAGED_HOOKS: REPAIR, "stale-managed-hooks",
-        "installed managed base hooks are outdated (legacy .overgit/.git or removed apply command)",
+        "installed managed base hooks are outdated and reference legacy .overgit/.git or removed apply",
         FIX;
     SYNC_IN_PROGRESS: INFO, "sync-in-progress",
         "",
-        "inspect with sync --dry-run or sync --inspect PATH; resolve and continue, or sync --abort";
+        "inspect with overgit sync --dry-run or overgit sync --inspect PATH; resolve and continue, or run overgit sync --abort";
     SYNC_INTERRUPTED: WARNING, "sync-interrupted",
         "sync stopped before applying its full plan",
-        "run sync --abort before retrying";
+        "run overgit sync --abort before retrying";
     SYNC_STATE_INVALID: WARNING, "sync-state-invalid",
         "",
         "preserve .overgit/local/sync.json and recover its snapshots before removing it";
@@ -191,16 +191,16 @@ diagnostics! {
         "keep local overlay patterns in Git info/exclude; review intentional project rules manually";
     UNOWNED_SKIP: WARNING, "unowned-skip",
         "base has an unowned skip-worktree flag",
-        "clear it explicitly if unwanted; doctor does not adopt it";
+        "clear it with git update-index --no-skip-worktree <path> if unwanted; doctor does not adopt it";
     UPSTREAM_DELETED: WARNING, "upstream-deleted",
         "base HEAD no longer tracks the owned path",
-        "run sync and choose an explicit ownership decision";
+        "run overgit sync and choose an explicit ownership decision";
     WHITEOUT_TRACKED: REPAIR, "whiteout-tracked",
         "whiteout has unexpected saved file content",
-        "run doctor --fix to rescue and remove it from the overlay index";
+        "run overgit doctor --fix to rescue and remove it from the overlay index";
     WORKTREE_DRIFT: REPAIR, "worktree-drift",
         "worktree lost its saved overlay content or mode",
-        "run doctor --fix; unexpected existing bytes are rescued before replacement";
+        "run overgit doctor --fix; unexpected existing bytes are rescued before replacement";
 }
 
 #[cfg(test)]
@@ -212,7 +212,8 @@ mod tests {
         for problem in ALL {
             if !problem.fixable {
                 assert!(
-                    !problem.hint.contains("run doctor --fix"),
+                    !problem.hint.contains("run doctor --fix")
+                        && !problem.hint.contains("run overgit doctor --fix"),
                     "non-fixable finding {:?} has misleading hint: {:?}",
                     problem.code,
                     problem.hint

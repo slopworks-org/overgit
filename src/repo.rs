@@ -230,7 +230,7 @@ impl Repo {
     pub fn assert_no_external_worktree(&self) -> Result<()> {
         ensure!(
             !self.is_broken_external_worktree()?,
-            "external Git worktree checked out .overgit/ directly instead of mounting onto {}; run `overgit doctor` for details",
+            "external Git worktree checked out .overgit/ directly instead of mounting onto {}; run overgit doctor for details",
             self.root.display()
         );
         Ok(())
@@ -244,7 +244,7 @@ impl Repo {
     pub fn require_overlay(&self) -> Result<()> {
         ensure!(
             self.overlay_dir().exists(),
-            "no overlay; run `overgit init` or `overgit clone`"
+            "no overlay; run overgit init or overgit clone"
         );
         self.overlay(["rev-parse", "--git-dir"])?;
         Ok(())
@@ -408,7 +408,7 @@ impl Repo {
     pub fn assert_attached(&self) -> Result<()> {
         ensure!(
             !self.detached(),
-            "overlay is detached; run `overgit attach` first"
+            "overlay is detached; run overgit attach first"
         );
         Ok(())
     }
@@ -416,7 +416,7 @@ impl Repo {
         if self.local("sync.json").exists() {
             ensure!(
                 !crate::sync::is_interrupted(self),
-                "sync was interrupted; run `overgit sync --abort` before retrying"
+                "sync was interrupted; run overgit sync --abort before retrying"
             );
             bail!("sync in progress; resolve and continue, or abort it first");
         }
@@ -429,15 +429,17 @@ impl Repo {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 if self.is_broken_external_worktree().unwrap_or(false) {
                     bail!(
-                        "cannot read {}: an external Git worktree tool appears to have checked out .overgit/ directly instead of mounting onto the base worktree; run `overgit doctor`",
+                        "cannot read {}: an external Git worktree tool appears to have checked out .overgit/ directly instead of mounting onto the base worktree; run overgit doctor",
                         path.display()
                     );
                 }
-                Err(error)
-                    .with_context(|| format!("cannot read {}; run doctor --fix", path.display()))
+                Err(error).with_context(|| {
+                    format!("cannot read {}; run overgit doctor --fix", path.display())
+                })
             }
-            Err(error) => Err(error)
-                .with_context(|| format!("cannot read {}; run doctor --fix", path.display())),
+            Err(error) => Err(error).with_context(|| {
+                format!("cannot read {}; run overgit doctor --fix", path.display())
+            }),
         }
     }
     pub fn save_manifest(&self, manifest: &Manifest) -> Result<()> {

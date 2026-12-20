@@ -9,9 +9,10 @@ use crate::{
 };
 use anyhow::{Context as _, Result, ensure};
 use std::{
-    ffi::OsString,
+    ffi::{OsStr, OsString},
     fmt::Write as _,
     fs,
+    io::Read as _,
     os::unix::{ffi::OsStrExt as _, fs::PermissionsExt as _},
     path::{Path, PathBuf},
 };
@@ -146,9 +147,17 @@ fn clone_origin(repo: &Repo, overlay: bool) -> Result<String> {
     )?)
 }
 
+fn is_remote_url(url: &str) -> bool {
+    !Path::new(url).is_absolute()
+        && url
+            .split('/')
+            .next()
+            .is_some_and(|segment| segment.contains(':'))
+}
+
 fn remote_url(cwd: &Path, url: &str) -> Result<String> {
     ensure!(!url.is_empty(), "remote URL must not be empty");
-    if url.contains(':') || Path::new(url).is_absolute() {
+    if is_remote_url(url) || Path::new(url).is_absolute() {
         return Ok(url.to_owned());
     }
     let cwd = if cwd.is_absolute() {
@@ -163,6 +172,250 @@ fn remote_url(cwd: &Path, url: &str) -> Result<String> {
         .to_owned())
 }
 
+fn resolve_overlay_clone_url(cwd: &Path, url: &str) -> Result<String> {
+    let resolved = remote_url(cwd, url)?;
+    if is_remote_url(&resolved) {
+        return Ok(resolved);
+    }
+    local_clone_source(Path::new(&resolved))?
+        .to_str()
+        .context("non-UTF-8 remote path")
+        .map(str::to_owned)
+}
+
+fn has_gitfile_prefix(path: &Path) -> Result<bool> {
+    const PREFIX: &[u8] = b"gitdir: ";
+    let mut file = fs::File::open(path)?;
+    let mut buf = [0u8; PREFIX.len()];
+    let mut read = 0;
+    while read < PREFIX.len() {
+        match file.read(&mut buf[read..])? {
+            0 => return Ok(false),
+            n => read += n,
+        }
+    }
+    Ok(buf == PREFIX)
+}
+
+fn strip_trailing_eol(mut bytes: &[u8]) -> &[u8] {
+    while let Some(rest) = bytes
+        .strip_suffix(b"\n")
+        .or_else(|| bytes.strip_suffix(b"\r"))
+    {
+        bytes = rest;
+    }
+    bytes
+}
+
+fn gitfile_target_if_valid(path: &Path) -> Result<Option<PathBuf>> {
+    ensure_not_symlink(path)?;
+    if !has_gitfile_prefix(path)? {
+        return Ok(None);
+    }
+    let bytes = fs::read(path)?;
+    let line = strip_trailing_eol(&bytes);
+    let Some(raw) = line.strip_prefix(b"gitdir: ") else {
+        return Ok(None);
+    };
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    let target = Path::new(OsStr::from_bytes(raw));
+    let resolved = if target.is_absolute() {
+        target.to_path_buf()
+    } else {
+        path.parent().context("gitfile has no parent")?.join(target)
+    };
+    ensure_not_symlink(&resolved)?;
+    Ok(Some(resolved))
+}
+
+fn has_git_object_and_ref_dirs(dir: &Path) -> Result<bool> {
+    let Some(meta) = crate::repo::optional(fs::symlink_metadata(dir))? else {
+        return Ok(false);
+    };
+    ensure!(
+        !meta.file_type().is_symlink(),
+        "refusing symlink at {}",
+        dir.display()
+    );
+    if !meta.is_dir() {
+        return Ok(false);
+    }
+    let objects = dir.join("objects");
+    let Some(objects_meta) = crate::repo::optional(fs::symlink_metadata(&objects))? else {
+        return Ok(false);
+    };
+    ensure!(
+        !objects_meta.file_type().is_symlink(),
+        "refusing symlink at {}",
+        objects.display()
+    );
+    if !objects_meta.is_dir() {
+        return Ok(false);
+    }
+    let mut has_refs = false;
+    for name in ["refs", "reftable"] {
+        let entry = dir.join(name);
+        if let Some(entry_meta) = crate::repo::optional(fs::symlink_metadata(&entry))? {
+            ensure!(
+                !entry_meta.file_type().is_symlink(),
+                "refusing symlink at {}",
+                entry.display()
+            );
+            has_refs |= entry_meta.is_dir();
+        }
+    }
+    Ok(has_refs)
+}
+
+fn is_git_dir(path: &Path) -> Result<bool> {
+    let Some(meta) = crate::repo::optional(fs::symlink_metadata(path))? else {
+        return Ok(false);
+    };
+    ensure!(
+        !meta.file_type().is_symlink(),
+        "refusing symlink at {}",
+        path.display()
+    );
+    if !meta.is_dir() {
+        return Ok(false);
+    }
+    let head = path.join("HEAD");
+    let Some(head_meta) = crate::repo::optional(fs::symlink_metadata(&head))? else {
+        return Ok(false);
+    };
+    ensure!(
+        !head_meta.file_type().is_symlink(),
+        "refusing symlink at {}",
+        head.display()
+    );
+    if !head_meta.is_file() {
+        return Ok(false);
+    }
+    let commondir = path.join("commondir");
+    if let Some(commondir_meta) = crate::repo::optional(fs::symlink_metadata(&commondir))? {
+        ensure!(
+            !commondir_meta.file_type().is_symlink(),
+            "refusing symlink at {}",
+            commondir.display()
+        );
+        if commondir_meta.is_file() {
+            let bytes = fs::read(&commondir)?;
+            let raw = bytes.trim_ascii_end();
+            if !raw.is_empty() {
+                let target = Path::new(OsStr::from_bytes(raw));
+                let common = if target.is_absolute() {
+                    target.to_path_buf()
+                } else {
+                    path.join(target)
+                };
+                ensure_not_symlink(&common)?;
+                if has_git_object_and_ref_dirs(&common)? {
+                    return Ok(true);
+                }
+            }
+        }
+    }
+    has_git_object_and_ref_dirs(path)
+}
+
+fn local_clone_source(path: &Path) -> Result<PathBuf> {
+    ensure_not_symlink(path)?;
+    let Some(meta) = crate::repo::optional(fs::symlink_metadata(path))? else {
+        return Ok(path.to_path_buf());
+    };
+    if meta.is_file() {
+        if let Some(target) = gitfile_target_if_valid(path)? {
+            let _ = is_git_dir(&target)?;
+        }
+        return Ok(path.to_path_buf());
+    }
+    if !meta.is_dir() {
+        return Ok(path.to_path_buf());
+    }
+    if is_git_dir(path)? {
+        return Ok(path.to_path_buf());
+    }
+    let candidate = path.join("gitdir");
+    ensure_not_symlink(&candidate)?;
+    if let Some(candidate_meta) = crate::repo::optional(fs::symlink_metadata(&candidate))? {
+        if candidate_meta.is_dir() {
+            if is_git_dir(&candidate)? {
+                return Ok(candidate);
+            }
+        } else if candidate_meta.is_file()
+            && let Some(target) = gitfile_target_if_valid(&candidate)?
+            && is_git_dir(&target)?
+        {
+            return Ok(candidate);
+        }
+    }
+    let legacy = path.join(".git");
+    ensure_not_symlink(&legacy)?;
+    if let Some(legacy_meta) = crate::repo::optional(fs::symlink_metadata(&legacy))? {
+        if legacy_meta.is_dir() {
+            let _ = is_git_dir(&legacy)?;
+        } else if legacy_meta.is_file()
+            && let Some(target) = gitfile_target_if_valid(&legacy)?
+        {
+            let _ = is_git_dir(&target)?;
+        }
+    }
+    Ok(path.to_path_buf())
+}
+
+fn canonical_local_git_source(path: &Path) -> Result<Option<PathBuf>> {
+    let source = local_clone_source(path)?;
+    let Some(meta) = crate::repo::optional(fs::symlink_metadata(&source))? else {
+        return Ok(None);
+    };
+    let mut effective = if meta.is_dir() && !is_git_dir(&source)? {
+        let legacy = source.join(".git");
+        ensure_not_symlink(&legacy)?;
+        if crate::repo::optional(fs::symlink_metadata(&legacy))?.is_some() {
+            legacy
+        } else {
+            source
+        }
+    } else {
+        source
+    };
+    let Some(effective_meta) = crate::repo::optional(fs::symlink_metadata(&effective))? else {
+        return Ok(None);
+    };
+    ensure_not_symlink(&effective)?;
+    if effective_meta.is_file()
+        && let Some(target) = gitfile_target_if_valid(&effective)?
+    {
+        effective = target;
+        ensure_not_symlink(&effective)?;
+        if crate::repo::optional(fs::symlink_metadata(&effective))?.is_none() {
+            return Ok(None);
+        }
+    }
+    Ok(Some(effective.canonicalize()?))
+}
+
+fn clone_origins_match(repo: &Repo, existing_origin: &str, requested_url: &str) -> Result<bool> {
+    if existing_origin == requested_url {
+        return Ok(true);
+    }
+    if is_remote_url(existing_origin) || is_remote_url(requested_url) {
+        return Ok(false);
+    }
+    let existing_resolved = resolve_overlay_clone_url(&repo.root, existing_origin)?;
+    if existing_resolved == requested_url {
+        return Ok(true);
+    }
+    let existing_canonical = canonical_local_git_source(Path::new(&existing_resolved))?;
+    let requested_canonical = canonical_local_git_source(Path::new(requested_url))?;
+    Ok(matches!(
+        (existing_canonical, requested_canonical),
+        (Some(a), Some(b)) if a == b
+    ))
+}
+
 pub fn clone_overlay(
     cwd: &Path,
     url: &str,
@@ -170,7 +423,7 @@ pub fn clone_overlay(
     base: Option<&str>,
     branch: Option<&str>,
 ) -> Result<i32> {
-    let url = remote_url(cwd, url)?;
+    let url = resolve_overlay_clone_url(cwd, url)?;
     let target = dir.map_or_else(|| cwd.to_owned(), |dir| cwd.join(dir));
     if let Some(base) = base {
         let base = remote_url(cwd, base)?;
@@ -197,7 +450,10 @@ pub fn clone_overlay(
     repo.assert_no_external_worktree()?;
     if repo.overlay_dir().exists() {
         let origin = clone_origin(&repo, true)?;
-        ensure!(origin == url, "existing overlay has a different origin");
+        ensure!(
+            clone_origins_match(&repo, &origin, &url)?,
+            "existing overlay has a different origin"
+        );
         if let Some(branch) = branch {
             let current = git::text(repo.overlay(["symbolic-ref", "--short", "HEAD"])?)?;
             ensure!(

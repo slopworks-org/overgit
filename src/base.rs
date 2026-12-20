@@ -355,6 +355,7 @@ fn count_sync_needed(repo: &Repo) -> usize {
             Err(_) => false,
             Ok(current) => match entry.kind {
                 crate::model::Kind::Add => current.is_some(),
+                crate::model::Kind::Replace => current.is_none(),
                 crate::model::Kind::Override | crate::model::Kind::Delete => current != entry.base,
             },
         })

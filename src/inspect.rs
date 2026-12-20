@@ -163,14 +163,30 @@ fn owned_status(repo: &Repo, manifest: &Manifest) -> Result<Vec<Owned>> {
         let work = repo.work(path);
         let blocked = work.is_err();
         let work = work.ok().flatten();
-        let upstream = if entry.kind == Kind::Add {
-            if base.is_some() { "added" } else { "same" }
-        } else if base.is_none() {
-            "deleted"
-        } else if base == entry.base {
-            "same"
-        } else {
-            "changed"
+        let upstream = match entry.kind {
+            Kind::Add => {
+                if base.is_some() {
+                    "added"
+                } else {
+                    "same"
+                }
+            }
+            Kind::Replace => {
+                if base.is_none() {
+                    "deleted"
+                } else {
+                    "same"
+                }
+            }
+            Kind::Override | Kind::Delete => {
+                if base.is_none() {
+                    "deleted"
+                } else if base == entry.base {
+                    "same"
+                } else {
+                    "changed"
+                }
+            }
         };
         files.push(Owned {
             path: path.clone(),

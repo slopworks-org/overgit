@@ -364,7 +364,45 @@ fn walk(
     }
     Ok(())
 }
-pub fn add(repo: &Repo, inputs: &[PathBuf], force: bool) -> Result<i32> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AddMode {
+    Auto,
+    Override,
+    Replace,
+}
+
+fn resolve_add_entry(
+    mode: AddMode,
+    previous: Option<&Entry>,
+    masked: bool,
+    base: Option<Snapshot>,
+) -> Entry {
+    let replace_or_add = || {
+        if base.is_some() {
+            Entry::replace()
+        } else {
+            Entry::owned(None)
+        }
+    };
+    match mode {
+        AddMode::Replace => replace_or_add(),
+        AddMode::Override => match previous {
+            Some(prev) if prev.kind == Kind::Override => Entry::owned(prev.base.clone()),
+            Some(prev) if prev.kind == Kind::Delete => Entry::owned(prev.base.clone().or(base)),
+            _ => Entry::owned(base),
+        },
+        AddMode::Auto => match previous {
+            Some(prev) => match prev.kind {
+                Kind::Delete | Kind::Replace => replace_or_add(),
+                Kind::Override | Kind::Add => Entry::owned(prev.base.clone()),
+            },
+            None if masked && base.is_some() => Entry::replace(),
+            None => Entry::owned(base),
+        },
+    }
+}
+
+pub fn add(repo: &Repo, inputs: &[PathBuf], force: bool, mode: AddMode) -> Result<i32> {
     repo.require_mounted()?;
     let mut paths = BTreeSet::new();
     let gitlinks = repo.gitlinks()?;
@@ -383,8 +421,23 @@ pub fn add(repo: &Repo, inputs: &[PathBuf], force: bool) -> Result<i32> {
             "ambiguous path {path:?}; use the existing overlay index spelling"
         );
         repo.staged_base_safe(&path)?;
-        if manifest.entries.contains_key(&path) && !force {
-            crate::say!("already owned {path:?}; use --force to restage");
+        if let Some(existing) = manifest.entries.get(&path)
+            && existing.kind != Kind::Delete
+            && !force
+        {
+            if mode == AddMode::Replace
+                && existing.kind != Kind::Replace
+                && (existing.kind != Kind::Add || repo.index_file(&path, false)?.is_some())
+            {
+                crate::say!("already owned {path:?}; use --force to restage or switch to replace");
+            } else if mode == AddMode::Override
+                && existing.kind != Kind::Override
+                && (existing.kind != Kind::Add || repo.index_file(&path, false)?.is_some())
+            {
+                crate::say!("already owned {path:?}; use --force to restage or switch to override");
+            } else {
+                crate::say!("already owned {path:?}; use --force to restage");
+            }
             continue;
         }
         let value = repo
@@ -394,9 +447,13 @@ pub fn add(repo: &Repo, inputs: &[PathBuf], force: bool) -> Result<i32> {
         if base.is_none() {
             ignore_pattern(&path)?;
         }
-        let previous = manifest.entries.get(&path);
-        let fork = previous.map_or(base, |entry| entry.base.clone());
-        manifest.entries.insert(path.clone(), Entry::owned(fork));
+        let entry = resolve_add_entry(
+            mode,
+            manifest.entries.get(&path),
+            manifest.is_masked(&path),
+            base,
+        );
+        manifest.entries.insert(path.clone(), entry);
         content.push((path, value));
     }
     manifest.validate()?;

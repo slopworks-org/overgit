@@ -65,11 +65,11 @@ mod tests {
         sandbox.clean_base();
         assert_eq!(
             manifest(root)["entries"][".agents/config"]["kind"],
-            "override"
+            "replace"
         );
         assert_eq!(manifest(root)["entries"][".agents/new/tool"]["kind"], "add");
         let inspect = sandbox.run("inspect --porcelain .agents .agents/old .agents/config");
-        assert_eq!(inspect.stdout, b"overlay\topaque\t.agents\0overlay\topaque\t.agents/old\0overlay\toverride\t.agents/config\0");
+        assert_eq!(inspect.stdout, b"overlay\topaque\t.agents\0overlay\topaque\t.agents/old\0overlay\treplace\t.agents/config\0");
         let status = sandbox.run("status --porcelain").json();
         assert_eq!(status["opaque"], serde_json::json!([".agents"]));
         sandbox.run("commit -m 'replace agents'");
@@ -226,7 +226,8 @@ mod tests {
     fn aborting_sync_restores_an_implicitly_hidden_file_and_its_original_base_flags() {
         let sandbox = Sandbox::new(&[("rules/file", b"original\n")]).initialized();
         sandbox.run("rm rules");
-        sandbox.own_file("rules/file", b"personal\n");
+        sandbox.write("rules/file", b"personal\n");
+        sandbox.run("add --override rules/file");
         sandbox.upstream(&[
             ("rules/new", Some(b"introduced")),
             ("rules/file", Some(b"upstream\n")),

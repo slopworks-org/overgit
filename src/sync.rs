@@ -346,6 +346,17 @@ fn action(
         }
         _ => work,
     };
+    if entry.kind == Kind::Replace {
+        return Ok(if upstream.is_none() {
+            ensure!(
+                !path.contains('\n') && !path.ends_with('\r'),
+                "added path cannot be represented in Git exclude at {path:?}"
+            );
+            Action::Update(Entry::owned(None), Some(ours.clone()))
+        } else {
+            Action::None
+        });
+    }
     let (situation, markers) = match (&entry.base, upstream.as_ref()) {
         (None, None) => return Ok(Action::None),
         (None, Some(_)) => (Situation::Collision, None),
@@ -639,13 +650,16 @@ fn apply_plans_inner(
                 }
                 let action_hint = match pending.situation {
                     Situation::Conflict => format!(
-                        "edit markers, then run overgit resolve {path:?}, or run overgit resolve --keep {path:?} or overgit resolve --take-upstream {path:?}; then run overgit sync --continue"
+                        "edit markers, then run overgit resolve {path:?}, or run overgit resolve --keep {path:?}, overgit resolve --replace {path:?}, or overgit resolve --take-upstream {path:?}; then run overgit sync --continue"
                     ),
-                    Situation::Binary | Situation::Deleted => format!(
+                    Situation::Binary => format!(
+                        "run overgit resolve --keep {path:?} or overgit resolve --take-upstream {path:?} (or --replace to ignore future upstream changes); then run overgit sync --continue"
+                    ),
+                    Situation::Deleted => format!(
                         "run overgit resolve --keep {path:?} or overgit resolve --take-upstream {path:?}; then run overgit sync --continue"
                     ),
                     Situation::Collision => format!(
-                        "run overgit resolve --adopt {path:?} or overgit resolve --take-upstream {path:?}; then run overgit sync --continue"
+                        "run overgit resolve --adopt {path:?} or overgit resolve --take-upstream {path:?} (or --replace to ignore future upstream changes); then run overgit sync --continue"
                     ),
                     Situation::Whiteout => format!(
                         "run overgit resolve --keep {path:?}, or inspect with overgit sync --inspect {path:?}; then run overgit sync --continue"
@@ -752,7 +766,9 @@ fn valid_decision(pending: &Pending, decision: Option<&str>) -> bool {
         None => matches!(pending.situation, Situation::Conflict),
         Some("adopt") => matches!(pending.situation, Situation::Collision),
         Some("keep") => !matches!(pending.situation, Situation::Collision),
-        Some("take-upstream" | "drop") => !matches!(pending.situation, Situation::Whiteout),
+        Some("replace" | "take-upstream" | "drop") => {
+            !matches!(pending.situation, Situation::Whiteout)
+        }
         _ => false,
     }
 }
@@ -774,7 +790,7 @@ fn resolved(
             Ok((Some(work), None))
         }
         Some("keep") if matches!(pending.situation, Situation::Whiteout) => Ok((None, None)),
-        Some("keep") => Ok((Some(pending.ours.clone()), None)),
+        Some("keep" | "replace") => Ok((Some(pending.ours.clone()), None)),
         Some("take-upstream" | "drop") => Ok((pending.upstream.clone(), None)),
         Some("adopt") => match merge(
             repo,
@@ -874,6 +890,12 @@ pub fn resolve(repo: &Repo, paths: &[String], decision: Option<&str>, force: boo
             "base HEAD changed at {path:?} since sync; abort and retry the sync"
         );
         repo.assert_base_unstaged(path)?;
+        if !matches!(decision, Some("drop" | "take-upstream")) && pending.upstream.is_none() {
+            ensure!(
+                !path.contains('\n') && !path.ends_with('\r'),
+                "added path cannot be represented in Git exclude at {path:?}"
+            );
+        }
         values.insert(
             path.clone(),
             resolved(repo, path, pending, decision, force)?,
@@ -897,10 +919,19 @@ pub fn resolve(repo: &Repo, paths: &[String], decision: Option<&str>, force: boo
             repo.unstage_path(&path)?;
             repo.skip(&path, hidden)?;
         } else {
-            let mut entry = Entry::owned(pending.upstream.clone());
-            if matches!(pending.situation, Situation::Whiteout) {
-                entry.kind = Kind::Delete;
-            }
+            let entry = if decision == Some("replace") {
+                if pending.upstream.is_some() {
+                    Entry::replace()
+                } else {
+                    Entry::owned(None)
+                }
+            } else {
+                let mut entry = Entry::owned(pending.upstream.clone());
+                if matches!(pending.situation, Situation::Whiteout) {
+                    entry.kind = Kind::Delete;
+                }
+                entry
+            };
             manifest.entries.insert(path.clone(), entry);
             if let Some(value) = &value {
                 repo.stage(&path, value)?;

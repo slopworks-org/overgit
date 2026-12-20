@@ -11,7 +11,8 @@ mod tests {
             if finding["fixable"] == false {
                 let hint = finding["hint"].as_str().unwrap();
                 assert!(
-                    !hint.contains("run doctor --fix"),
+                    !hint.contains("run doctor --fix")
+                        && !hint.contains("run overgit doctor --fix"),
                     "non-fixable finding {} has misleading hint: {hint:?}",
                     finding["code"]
                 );
@@ -19,7 +20,7 @@ mod tests {
         }
     }
 
-    fn make_legacy_pair_with_broken_worktree(sandbox: &Sandbox) -> PathBuf {
+    fn make_legacy_pair_with_locked_broken_worktree(sandbox: &Sandbox) -> PathBuf {
         sandbox.commit_file("owned.txt", b"overlay content\n", "own");
         let linked = sandbox.temporary.path().join("broken-linked");
         sandbox.run(&["worktree", "add", linked.to_str().unwrap(), "-b", "topic"]);
@@ -46,6 +47,15 @@ mod tests {
             format!("{}\n", child_legacy.canonicalize().unwrap().display()),
         )
         .unwrap();
+        // Lock the overlay linked worktree before deleting its directory so migration is genuinely blocked.
+        sandbox.run(&[
+            "git",
+            "worktree",
+            "lock",
+            "--reason",
+            "keep",
+            linked.join(".overgit").to_str().unwrap(),
+        ]);
         fs::remove_dir_all(&linked).unwrap();
         linked
     }
@@ -76,13 +86,17 @@ mod tests {
     #[test]
     fn blocked_legacy_overlay_gitdir_gives_actionable_hint_and_clear_skip_reason() {
         let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
-        make_legacy_pair_with_broken_worktree(&sandbox);
+        make_legacy_pair_with_locked_broken_worktree(&sandbox);
 
         let human = sandbox.cli("doctor", 4).stdout_text().into_owned();
+        let human_flat = human.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(human.contains("warning: legacy-overlay-gitdir"), "{human}");
-        assert!(!human.contains("run doctor --fix"), "{human}");
+        assert!(!human_flat.contains("run doctor --fix"), "{human}");
+        assert!(!human_flat.contains("run overgit doctor --fix"), "{human}");
         assert!(
-            human.contains("fix the blocker above, then retry overgit doctor --fix"),
+            human_flat.contains("overgit git worktree unlock <path>")
+                && human_flat.contains("overgit worktree prune")
+                && human_flat.contains("then retry overgit doctor --fix"),
             "{human}"
         );
 
@@ -101,10 +115,23 @@ mod tests {
             "{fix_human}"
         );
         assert!(
-            fix_human.contains("skipped: legacy-overlay-gitdir"),
+            fix_human.contains(
+                "skipped: legacy-overlay-gitdir \".overgit/.git\": blocked; see warning below"
+            ),
             "{fix_human}"
         );
-        assert!(!fix_human.contains("run doctor --fix"), "{fix_human}");
+        // Blocker details appear once in warning:, not duplicated in skipped:.
+        assert_eq!(
+            fix_human.matches("is locked and unreachable").count(),
+            1,
+            "{fix_human}"
+        );
+        let fix_flat = fix_human.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(!fix_flat.contains("run doctor --fix"), "{fix_human}");
+        assert!(
+            !fix_flat.contains("run overgit doctor --fix"),
+            "{fix_human}"
+        );
         assert!(sandbox.root.join(".overgit/.git").is_dir());
         assert!(!sandbox.root.join(".overgit/gitdir").exists());
         assert!(!sandbox.root.join(".overgit/local/mutation.json").exists());
@@ -161,11 +188,12 @@ mod tests {
         sandbox.run("commit -m rules");
 
         let human = sandbox.run("doctor").stdout_text().into_owned();
+        let human_flat = human.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(human.contains("healthy"), "{human}");
         assert!(!human.contains("warning:"), "{human}");
         assert!(
-            human.contains(
-                "info: 2 opaque directories, 1 delete pattern active (run overgit list to view)"
+            human_flat.contains(
+                "info: 2 opaque directories, 1 delete pattern active; run overgit list or overgit doctor --verbose to view"
             ),
             "{human}"
         );
@@ -193,14 +221,18 @@ mod tests {
         sandbox.git("checkout --detach HEAD");
         sandbox.git("update-index --skip-worktree -- base.txt");
         let combined = sandbox.cli("doctor", 4).stdout_text().into_owned();
+        let combined_flat = combined.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(!combined.contains("healthy"), "{combined}");
         let warn_pos = combined.find("warning: unowned-skip").unwrap();
         let detached_pos = combined.find("info: base-detached").unwrap();
-        let summary_pos = combined
-            .find("info: 2 opaque directories, 1 delete pattern active (run overgit list to view)")
+        let summary_pos = combined_flat
+            .find("info: 2 opaque directories, 1 delete pattern active; run overgit list or overgit doctor --verbose to view")
             .unwrap();
         assert!(warn_pos < detached_pos, "{combined}");
-        assert!(detached_pos < summary_pos, "{combined}");
+        assert!(
+            combined_flat.find("info: base-detached").unwrap() < summary_pos,
+            "{combined}"
+        );
         assert!(combined.contains("\n\ninfo: "), "{combined}");
     }
 
@@ -221,7 +253,9 @@ mod tests {
         let out = info_only.run("doctor --fix").stdout_text().into_owned();
         assert!(out.contains("fix: nothing to fix\nhealthy\n"), "{out}");
         assert!(
-            out.contains("info: 1 opaque directory active (run overgit list to view)"),
+            out.contains(
+                "info: 1 opaque directory active; run overgit list or overgit doctor --verbose to view"
+            ),
             "{out}"
         );
 
@@ -303,7 +337,7 @@ mod tests {
         assert_eq!(unowned["fixable"], false);
         assert_eq!(
             unowned["hint"],
-            "left under your control; clear it with git if unwanted"
+            "left under your control; clear it with git update-index --no-assume-unchanged <path> if unwanted"
         );
 
         let staged = row(
@@ -320,7 +354,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(clean["fixable"], true);
-        assert_eq!(clean["hint"], "run doctor --fix to clear this flag");
+        assert_eq!(clean["hint"], "run overgit doctor --fix to clear this flag");
         assert_no_misleading_fix_hint(&porcelain);
 
         // Corrupt manifest with no valid index or HEAD copy reports rebuild skip reason.
@@ -332,9 +366,10 @@ mod tests {
             .cli("doctor --fix", 4)
             .stdout_text()
             .into_owned();
+        let out_flat = out.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(out.contains("fix: nothing to fix automatically"), "{out}");
         assert!(
-            out.contains(
+            out_flat.contains(
                 "skipped: manifest-invalid \".overgit/manifest.json\": no valid index or HEAD copy survives; requires --rebuild"
             ),
             "{out}"
@@ -431,5 +466,167 @@ mod tests {
             valid_manifest
         );
         sandbox.assert_backups(&[corrupt_staged]);
+    }
+
+    #[test]
+    fn doctor_verbose_expands_truncated_paths_and_routine_infos() {
+        let sandbox = Sandbox::new(&[
+            ("dir_a/a.txt", b"a\n"),
+            ("dir_b/b.txt", b"b\n"),
+            ("old.bak", b"bak\n"),
+        ])
+        .initialized();
+        let paths = ["f1", "f2", "f3", "f4", "f5", "f6", "f7"];
+        setup_upstream_changes(&sandbox, &paths);
+        sandbox.run("rm dir_a dir_b");
+        sandbox.run("rm --pattern *.bak");
+        sandbox.run("commit -m rules");
+
+        let compact = sandbox.cli("doctor", 4).stdout_text().into_owned();
+        assert!(compact.contains("(+2 more)"), "{compact}");
+        assert!(!compact.contains("opaque-directory"), "{compact}");
+        assert!(!compact.contains("delete-pattern"), "{compact}");
+
+        for flag in ["--verbose", "-v"] {
+            let verbose = sandbox.cli(&["doctor", flag], 4).stdout_text().into_owned();
+            assert!(!verbose.contains("(+2 more)"), "{flag}: {verbose}");
+            for path in paths {
+                assert!(
+                    verbose.contains(&format!("\"{path}\"")),
+                    "{flag}: {verbose}"
+                );
+            }
+            assert!(
+                verbose.contains("info: opaque-directory \"dir_a\""),
+                "{flag}: {verbose}"
+            );
+            assert!(
+                verbose.contains("info: opaque-directory \"dir_b\""),
+                "{flag}: {verbose}"
+            );
+            assert!(
+                verbose.contains("info: delete-pattern \"*.bak\""),
+                "{flag}: {verbose}"
+            );
+            assert!(!verbose.contains('`'), "{flag}: {verbose}");
+        }
+    }
+
+    #[test]
+    fn doctor_color_and_narrow_columns_wrapping_behave_cleanly() {
+        let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
+        make_legacy_pair_with_locked_broken_worktree(&sandbox);
+        sandbox.git("update-index --skip-worktree -- base.txt");
+
+        let plain = sandbox
+            .command(crate::support::OVERGIT)
+            .env("COLUMNS", "72")
+            .env("NO_COLOR", "1")
+            .args(["doctor"])
+            .output()
+            .unwrap();
+        assert_eq!(plain.status.code(), Some(4));
+        let plain_text = plain.stdout_text().into_owned();
+        assert!(!plain_text.contains('\x1b'), "{plain_text:?}");
+        assert!(!plain_text.contains('`'), "{plain_text}");
+        assert!(
+            plain_text.contains("\n\nwarning: unowned-skip"),
+            "{plain_text}"
+        );
+        for line in plain_text.lines() {
+            if !line.is_empty()
+                && !line.starts_with("warning:")
+                && !line.starts_with("info:")
+                && !line.starts_with("  hint:")
+                && !line.starts_with("  paths:")
+            {
+                assert!(
+                    line.starts_with("      "),
+                    "continuation line must stay indented: {line:?}\n{plain_text}"
+                );
+            }
+        }
+
+        let colored = sandbox
+            .command(crate::support::OVERGIT)
+            .env("COLUMNS", "72")
+            .args(["--color=always", "doctor"])
+            .output()
+            .unwrap();
+        assert_eq!(colored.status.code(), Some(4));
+        let color_text = colored.stdout_text().into_owned();
+        assert!(
+            color_text.contains("\x1b[1;33mwarning:\x1b[0m"),
+            "{color_text:?}"
+        );
+        assert!(
+            color_text.contains("\x1b[36mhint:\x1b[0m"),
+            "{color_text:?}"
+        );
+        assert!(
+            color_text.contains("\x1b[1movergit worktree prune\x1b[0m"),
+            "{color_text:?}"
+        );
+
+        let never = sandbox
+            .command(crate::support::OVERGIT)
+            .env("COLUMNS", "72")
+            .args(["--color=never", "doctor"])
+            .output()
+            .unwrap();
+        assert_eq!(never.status.code(), Some(4));
+        assert!(!never.stdout_text().contains('\x1b'));
+    }
+
+    #[test]
+    fn sync_pending_messages_name_exact_resolve_commands_by_situation() {
+        let sandbox = Sandbox::new(&[
+            ("conflict.txt", b"base\n"),
+            ("binary.bin", b"a\0b\n"),
+            ("deleted.txt", b"base\n"),
+            ("whiteout.txt", b"base v1\n"),
+        ])
+        .initialized();
+        sandbox.commit_file("conflict.txt", b"ours\n", "conflict");
+        sandbox.commit_file("binary.bin", b"c\0d\n", "binary");
+        sandbox.commit_file("deleted.txt", b"ours\n", "deleted");
+        sandbox.write("collision.txt", b"ours collision\n");
+        sandbox.run("add collision.txt");
+        sandbox.run("rm whiteout.txt");
+        sandbox.run("commit -m setup");
+
+        sandbox.upstream(&[
+            ("conflict.txt", Some(b"theirs\n")),
+            ("binary.bin", Some(b"e\0f\n")),
+            ("deleted.txt", None),
+            ("collision.txt", Some(b"theirs collision\n")),
+            ("whiteout.txt", Some(b"base v2\n")),
+        ]);
+
+        let out = sandbox.cli("sync", 3);
+        let stderr = out.stderr_text();
+        let flat = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(!stderr.contains('`'), "{stderr}");
+        assert!(
+            flat.contains("edit markers, then run overgit resolve \"conflict.txt\""),
+            "{stderr}"
+        );
+        assert!(
+            flat.contains("run overgit resolve --keep \"binary.bin\" or overgit resolve --take-upstream \"binary.bin\""),
+            "{stderr}"
+        );
+        assert!(
+            flat.contains("run overgit resolve --keep \"deleted.txt\" or overgit resolve --take-upstream \"deleted.txt\""),
+            "{stderr}"
+        );
+        assert!(
+            flat.contains("run overgit resolve --adopt \"collision.txt\" or overgit resolve --take-upstream \"collision.txt\""),
+            "{stderr}"
+        );
+        assert!(flat.contains("overgit sync --continue"), "{stderr}");
+        // Verify whiteout resolve --keep works outside the active sync (since upstream content updates auto-sync whiteouts).
+        sandbox.run("sync --abort");
+        let whiteout_resolve = sandbox.run("resolve --keep whiteout.txt");
+        assert_eq!(whiteout_resolve.status.code(), Some(0));
     }
 }

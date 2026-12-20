@@ -2,6 +2,7 @@ mod base;
 mod bootstrap;
 mod commit;
 mod doctor;
+mod format;
 mod git;
 mod inspect;
 mod inspection;
@@ -13,6 +14,7 @@ mod recovery;
 mod repo;
 mod sync;
 mod update;
+mod worktree;
 
 use anyhow::Result;
 use clap::{Parser, Subcommand};
@@ -44,7 +46,7 @@ struct Cli {
     working_directory: PathBuf,
     #[arg(short, long, help = "Suppress progress and report output")]
     quiet: bool,
-    #[arg(long,  value_parser = ["auto", "always", "never"], default_value = "auto", help = "Accepted for scripts; reports use plain text")]
+    #[arg(long,  value_parser = ["auto", "always", "never"], default_value = "auto", help = "Colorize diagnostic output (auto, always, never)")]
     color: String,
     #[command(subcommand)]
     command: Command,
@@ -212,14 +214,24 @@ commands! {
         let decision = choices.into_iter().find_map(|(set, name)| set.then_some(name));
         sync::resolve(repo, &repo.paths(&paths)?, decision, force)
     };
-    Doctor("Diagnose local state; fix repairs safe drift while retaining normal edits\n\nUse doctor --fix after an interrupted mutation. Safe repairs preserve normal\nlocal edits; attach instead restores saved bytes. Recovery refuses to overwrite\na changed HEAD or unresolved external overlay merge.\n\ndoctor --fix also migrates legacy .overgit/.git overlays to .overgit/gitdir\nand updates already-installed managed base hooks.\n\n--rebuild explicitly reconstructs lost ownership and resets unknown fork\npoints. Recovering whiteouts, opaque directories and pattern rules requires a\nsurviving manifest or a copy from overlay history. Recovery entries are\nreported without reading or validating payloads; inspect them with recovery\ninspect. Warnings exit 4; informational context does not fail the command.") {
+    Doctor("Diagnose local state; fix repairs safe drift while retaining normal edits\n\nUse doctor --fix after an interrupted mutation. Safe repairs preserve normal\nlocal edits; attach instead restores saved bytes. Recovery refuses to overwrite\na changed HEAD or unresolved external overlay merge.\n\ndoctor --fix also prunes stale unlocked overlay worktrees when migrating legacy\n.overgit/.git overlays to .overgit/gitdir and updates already-installed managed\nbase hooks.\n\n--rebuild explicitly reconstructs lost ownership and resets unknown fork\npoints. Recovering whiteouts, opaque directories and pattern rules requires a\nsurviving manifest or a copy from overlay history. Recovery entries are\nreported without reading or validating payloads; inspect them with recovery\ninspect. Warnings exit 4; informational context does not fail the command.") {
         fix: bool [long] "Repair safe drift and recover interrupted mutations",
         rebuild: bool [long, requires = "fix"]
             "Infer lost ownership from overlay files and reset unknown fork points against the current base",
         porcelain: bool [long] "Emit a JSON array of diagnostics with severity and recovery hints",
+        verbose: bool [short, long, conflicts_with = "porcelain"]
+            "Expand truncated path lists and routine info summaries",
     } Discover(repo) => {
         let _lock = fix.then(|| repo.lock()).transpose()?;
-        doctor::run(repo, fix, rebuild, porcelain)
+        doctor::run(
+            repo,
+            doctor::Options {
+                fix,
+                rebuild,
+                porcelain,
+                verbose,
+            },
+        )
     };
     Recovery("Browse saved recovery data and restore selected working files\n\nSaved data is local to this worktree in .overgit/local/backups.\n\n  overgit recovery list\n  overgit recovery inspect <id>\n  overgit recovery restore <id> --dry-run\n  overgit recovery restore <id>\n  overgit recovery prune --older-than 30d --dry-run\n\nUse the exact ID from list. Directory rescues and aborted pulls require --path\nto select a leaf. Inspection remains available during pending operations or a\ndamaged overlay index. Whole-directory restoration and archived-session\nresumption are not provided.") {
         #[command(subcommand)]
@@ -298,6 +310,10 @@ commands! {
         path: PathBuf [],
         force: bool [short, long] "Allow removal with dirty files, pending operations or backups; data can be lost",
     } worktree_write(repo) => bootstrap::worktree_remove(repo, &path, force);
+    /// Prune stale unlocked overlay worktree entries
+    Prune {
+        dry_run: bool [short = 'n', long] "Preview stale worktrees without pruning; exit 4 if any would be pruned",
+    } direct(repo) => worktree::prune(repo, dry_run);
 }
 fn print_json(value: &impl serde::Serialize) -> Result<()> {
     use std::io::Write as _;
@@ -310,6 +326,7 @@ fn print_json(value: &impl serde::Serialize) -> Result<()> {
 fn run() -> Result<i32> {
     let cli = Cli::parse();
     QUIET.store(cli.quiet, Ordering::Relaxed);
+    format::set_color_str(&cli.color);
     cli.command.run(&cli.working_directory.canonicalize()?)
 }
 
@@ -317,7 +334,7 @@ fn main() {
     match commit::hook_invocation().unwrap_or_else(run) {
         Ok(code) => std::process::exit(code),
         Err(error) => {
-            eprintln!("overgit: {error:#}");
+            format::eprintln_error(&format!("{error:#}"));
             std::process::exit(1);
         }
     }

@@ -1,4 +1,5 @@
 use crate::{
+    format::{RenderConfig, Style, write_labeled, write_path_list},
     git,
     model::{Entry, Kind, MANIFEST, Manifest, Snapshot},
     mutation, ops,
@@ -6,31 +7,46 @@ use crate::{
         LEGACY_OVERLAY_GIT_DIR, OVERLAY_GIT_DIR, Repo, atomic_write, ensure_not_symlink, optional,
         read_admin_gitdir, read_gitfile_target, same_existing_path,
     },
+    worktree::{
+        OverlayWorktreeStatus, StaleWorktree, inspect_overlay_worktrees, prune_stale_unlocked,
+    },
 };
-use anyhow::{Context as _, Result, bail, ensure};
+use anyhow::{Context as _, Result, ensure};
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::{OsStr, OsString},
     fs, io,
     os::unix::ffi::OsStrExt as _,
-    path::{Path, PathBuf},
+    path::PathBuf,
 };
 
 mod findings;
 pub use findings::{Problem, Severity};
 
-pub fn run(repo: &Repo, fix: bool, rebuild: bool, porcelain: bool) -> Result<i32> {
-    let (problems, fix_report) = if fix {
-        let (problems, report) = run_fix(repo, rebuild)?;
+#[derive(Clone, Copy)]
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "mirrors the independent CLI flags for overgit doctor"
+)]
+pub struct Options {
+    pub fix: bool,
+    pub rebuild: bool,
+    pub porcelain: bool,
+    pub verbose: bool,
+}
+
+pub fn run(repo: &Repo, options: Options) -> Result<i32> {
+    let (problems, fix_report) = if options.fix {
+        let (problems, report) = run_fix(repo, options.rebuild)?;
         (problems, Some(report))
     } else {
         (diagnose(repo)?, None)
     };
-    if porcelain {
+    if options.porcelain {
         crate::print_json(&problems)?;
     } else if !crate::QUIET.load(std::sync::atomic::Ordering::Relaxed) {
         let mut out = io::stdout().lock();
-        render_human(&mut out, &problems, fix_report.as_ref())?;
+        render_human(&mut out, &problems, fix_report.as_ref(), options.verbose)?;
     }
     let warnings = problems.iter().any(|p| p.severity == Severity::Warning);
     Ok(if warnings { 4 } else { 0 })
@@ -77,7 +93,7 @@ fn run_fix(repo: &Repo, rebuild: bool) -> Result<(Vec<Problem>, FixReport)> {
                 .iter()
                 .any(|p| is_actionable_in_mutation(p, rebuild, has_valid_manifest_candidate));
         if actions.migrated_legacy {
-            migrate_legacy_overlay(repo)?;
+            actions.pruned_worktrees = migrate_legacy_overlay(repo)?;
         }
         if actions.refreshed_hooks {
             crate::bootstrap::refresh_managed_hooks(repo)?;
@@ -137,6 +153,7 @@ fn run_mutation_repair(repo: &Repo, rebuild: bool) -> Result<()> {
 struct FixActions {
     recovered_mutation: bool,
     migrated_legacy: bool,
+    pruned_worktrees: Vec<OsString>,
     refreshed_hooks: bool,
 }
 
@@ -199,6 +216,23 @@ fn build_fix_report(
             .iter()
             .any(|p| p.code == "legacy-overlay-gitdir")
     {
+        if actions.pruned_worktrees.len() == 1 {
+            report.fixed.push(format!(
+                "pruned 1 stale overlay worktree ({:?})",
+                actions.pruned_worktrees[0].to_string_lossy()
+            ));
+        } else if actions.pruned_worktrees.len() > 1 {
+            let ids = actions
+                .pruned_worktrees
+                .iter()
+                .map(|id| format!("{:?}", id.to_string_lossy()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            report.fixed.push(format!(
+                "pruned {} stale overlay worktrees ({ids})",
+                actions.pruned_worktrees.len()
+            ));
+        }
         report
             .fixed
             .push("migrated .overgit/.git to .overgit/gitdir".to_owned());
@@ -320,14 +354,11 @@ fn record_skipped_blockers(
     for problem in final_problems {
         match problem.code {
             "legacy-overlay-gitdir" if !problem.fixable => {
-                let reason = problem
-                    .message
-                    .split_once(" (")
-                    .and_then(|(_, rest)| rest.strip_suffix(')'))
-                    .unwrap_or(problem.message.as_ref());
-                report
-                    .skipped
-                    .push(format!("{}{}: {reason}", problem.code, problem.location()));
+                report.skipped.push(format!(
+                    "{}{}: blocked; see warning below",
+                    problem.code,
+                    problem.location()
+                ));
             }
             "orphan-overlay-file" if can_mutate && !rebuild => {
                 orphan_count += 1;
@@ -389,24 +420,21 @@ fn record_skipped_blockers(
     }
 }
 
-fn format_paths(paths: &[&str]) -> String {
-    let shown = paths
-        .iter()
-        .take(5)
-        .map(|p| format!("{p:?}"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    if paths.len() > 5 {
-        format!("{shown} (+{} more)", paths.len() - 5)
-    } else {
-        shown
-    }
-}
-
 fn render_human(
     out: &mut impl io::Write,
     problems: &[Problem],
     fix_report: Option<&FixReport>,
+    verbose: bool,
+) -> io::Result<()> {
+    render_human_with(out, problems, fix_report, verbose, RenderConfig::stdout())
+}
+
+fn render_human_with(
+    out: &mut impl io::Write,
+    problems: &[Problem],
+    fix_report: Option<&FixReport>,
+    verbose: bool,
+    cfg: RenderConfig,
 ) -> io::Result<()> {
     let mut warnings = Vec::new();
     let mut other_infos = Vec::new();
@@ -415,46 +443,51 @@ fn render_human(
     for finding in problems {
         match finding.severity {
             Severity::Warning => warnings.push(finding),
-            Severity::Info => match finding.code {
-                "opaque-directory" => opaque_count += 1,
-                "delete-pattern" => pattern_count += 1,
-                _ => other_infos.push(finding),
-            },
+            Severity::Info => {
+                if !verbose && finding.code == "opaque-directory" {
+                    opaque_count += 1;
+                } else if !verbose && finding.code == "delete-pattern" {
+                    pattern_count += 1;
+                } else {
+                    other_infos.push(finding);
+                }
+            }
         }
     }
     if let Some(report) = fix_report {
-        render_fix_summary(out, report, !warnings.is_empty())?;
+        render_fix_summary(out, report, !warnings.is_empty(), cfg)?;
     }
     if warnings.is_empty() {
-        writeln!(out, "healthy")?;
+        write_labeled(out, cfg, "", "healthy", Style::Success, "")?;
     } else {
-        render_warnings(out, &warnings)?;
+        render_warnings(out, &warnings, verbose, cfg)?;
     }
     let has_info = !other_infos.is_empty() || opaque_count > 0 || pattern_count > 0;
     if !warnings.is_empty() && has_info {
         writeln!(out)?;
     }
-    render_infos(out, &other_infos, opaque_count, pattern_count)
+    render_infos(out, &other_infos, opaque_count, pattern_count, cfg)
 }
 
 fn render_fix_summary(
     out: &mut impl io::Write,
     report: &FixReport,
     has_warnings: bool,
+    cfg: RenderConfig,
 ) -> io::Result<()> {
     for item in &report.fixed {
-        writeln!(out, "fixed: {item}")?;
+        write_labeled(out, cfg, "", "fixed:", Style::Success, item)?;
     }
     if report.fixed.is_empty() {
         let message = if has_warnings {
-            "fix: nothing to fix automatically"
+            "nothing to fix automatically"
         } else {
-            "fix: nothing to fix"
+            "nothing to fix"
         };
-        writeln!(out, "{message}")?;
+        write_labeled(out, cfg, "", "fix:", Style::Info, message)?;
     }
     for item in &report.skipped {
-        writeln!(out, "skipped: {item}")?;
+        write_labeled(out, cfg, "", "skipped:", Style::Warning, item)?;
     }
     if has_warnings {
         writeln!(out)?;
@@ -462,7 +495,12 @@ fn render_fix_summary(
     Ok(())
 }
 
-fn render_warnings(out: &mut impl io::Write, warnings: &[&Problem]) -> io::Result<()> {
+fn render_warnings(
+    out: &mut impl io::Write,
+    warnings: &[&Problem],
+    verbose: bool,
+    cfg: RenderConfig,
+) -> io::Result<()> {
     let mut groups: Vec<(&Problem, Vec<&Problem>)> = Vec::new();
     let mut group_index: BTreeMap<(&str, &str, &str, bool), usize> = BTreeMap::new();
     for &finding in warnings {
@@ -480,33 +518,33 @@ fn render_warnings(out: &mut impl io::Write, warnings: &[&Problem]) -> io::Resul
             groups.push((finding, vec![finding]));
         }
     }
-    for (first, items) in groups {
+    for (idx, (first, items)) in groups.into_iter().enumerate() {
+        if idx > 0 {
+            writeln!(out)?;
+        }
         if items.len() == 1 {
-            writeln!(
-                out,
-                "warning: {}{}  {}",
-                first.code,
-                first.location(),
-                first.message
-            )?;
-            writeln!(out, "  hint: {}", first.hint)?;
+            let body = format!("{}{}  {}", first.code, first.location(), first.message);
+            write_labeled(out, cfg, "", "warning:", Style::Warning, &body)?;
+            write_labeled(out, cfg, "  ", "hint:", Style::Hint, first.hint)?;
             continue;
         }
         let paths: Vec<_> = items.iter().filter_map(|p| p.path.as_deref()).collect();
         let count = items.len();
-        if paths.len() == count {
-            writeln!(
-                out,
-                "warning: {} ({count} paths)  {}",
-                first.code, first.message
-            )?;
+        let body = if paths.len() == count {
+            format!("{} ({count} paths)  {}", first.code, first.message)
         } else {
-            writeln!(out, "warning: {} ({count})  {}", first.code, first.message)?;
-        }
+            format!("{} ({count})  {}", first.code, first.message)
+        };
+        write_labeled(out, cfg, "", "warning:", Style::Warning, &body)?;
         if !paths.is_empty() {
-            writeln!(out, "  paths: {}", format_paths(&paths))?;
+            let (shown, remaining) = if verbose || paths.len() <= 5 {
+                (&paths[..], 0)
+            } else {
+                (&paths[..5], paths.len() - 5)
+            };
+            write_path_list(out, cfg, "  ", "paths:", shown, remaining)?;
         }
-        writeln!(out, "  hint: {}", first.hint)?;
+        write_labeled(out, cfg, "  ", "hint:", Style::Hint, first.hint)?;
     }
     Ok(())
 }
@@ -516,16 +554,20 @@ fn render_infos(
     other_infos: &[&Problem],
     opaque_count: usize,
     pattern_count: usize,
+    cfg: RenderConfig,
 ) -> io::Result<()> {
-    for finding in other_infos {
-        writeln!(
-            out,
-            "info: {}{}  {}",
+    for (idx, finding) in other_infos.iter().enumerate() {
+        if idx > 0 {
+            writeln!(out)?;
+        }
+        let body = format!(
+            "{}{}  {}",
             finding.code,
             finding.location(),
             finding.message
-        )?;
-        writeln!(out, "  hint: {}", finding.hint)?;
+        );
+        write_labeled(out, cfg, "", "info:", Style::Info, &body)?;
+        write_labeled(out, cfg, "  ", "hint:", Style::Hint, finding.hint)?;
     }
     let mut routine = Vec::new();
     if opaque_count > 0 {
@@ -545,11 +587,14 @@ fn render_infos(
         routine.push(format!("{pattern_count} {noun}"));
     }
     if !routine.is_empty() {
-        writeln!(
-            out,
-            "info: {} active (run overgit list to view)",
+        if !other_infos.is_empty() {
+            writeln!(out)?;
+        }
+        let body = format!(
+            "{} active; run overgit list or overgit doctor --verbose to view",
             routine.join(", ")
-        )?;
+        );
+        write_labeled(out, cfg, "", "info:", Style::Info, &body)?;
     }
     Ok(())
 }
@@ -581,18 +626,7 @@ fn examine(repo: &Repo, fix: bool, rebuild: bool) -> Result<Vec<Problem>> {
         return Ok(audit.problems);
     }
     if repo.uses_legacy_overlay_dir() {
-        match legacy_migration_plan(repo) {
-            Ok(_) => audit.report(findings::LEGACY_OVERLAY_GITDIR.at(LEGACY_OVERLAY_GIT_DIR)),
-            Err(reason) => audit.report(
-                findings::LEGACY_OVERLAY_GITDIR
-                    .at(LEGACY_OVERLAY_GIT_DIR)
-                    .fixable(false)
-                    .with_hint("fix the blocker above, then retry overgit doctor --fix")
-                    .because(format!(
-                        "overlay uses legacy .overgit/.git layout, but automatic migration was skipped ({reason:#})"
-                    )),
-            ),
-        }
+        report_legacy_overlay_gitdir(&mut audit, repo);
     }
     if crate::bootstrap::has_stale_managed_hooks(repo)? {
         audit.report(findings::STALE_MANAGED_HOOKS);
@@ -655,6 +689,70 @@ fn examine(repo: &Repo, fix: bool, rebuild: bool) -> Result<Vec<Problem>> {
     }
     audit.check_excludes(&manifest)?;
     Ok(audit.problems)
+}
+
+fn report_legacy_overlay_gitdir(audit: &mut Audit<'_>, repo: &Repo) {
+    match legacy_migration_plan(repo) {
+        Ok(MigrationPlan::Main { stale_unlocked, .. }) if !stale_unlocked.is_empty() => {
+            let message = if stale_unlocked.len() == 1 {
+                format!(
+                    "overlay uses legacy .overgit/.git layout with 1 stale unlocked worktree ({:?})",
+                    stale_unlocked[0].id.to_string_lossy()
+                )
+            } else {
+                format!(
+                    "overlay uses legacy .overgit/.git layout with {} stale unlocked worktrees",
+                    stale_unlocked.len()
+                )
+            };
+            audit.report(
+                findings::LEGACY_OVERLAY_GITDIR
+                    .at(LEGACY_OVERLAY_GIT_DIR)
+                    .fixable(true)
+                    .with_hint(
+                        "run overgit doctor --fix to prune stale unlocked worktrees and migrate, or run overgit worktree prune first",
+                    )
+                    .because(message),
+            );
+        }
+        Ok(_) => audit.report(findings::LEGACY_OVERLAY_GITDIR.at(LEGACY_OVERLAY_GIT_DIR)),
+        Err(LegacyBlocker::LockedWorktree { id }) => audit.report(
+            findings::LEGACY_OVERLAY_GITDIR
+                .at(LEGACY_OVERLAY_GIT_DIR)
+                .fixable(false)
+                .with_hint(
+                    "unlock the worktree with overgit git worktree unlock <path> or remove its lock file, run overgit worktree prune, then retry overgit doctor --fix",
+                )
+                .because(format!(
+                    "legacy .overgit/.git migration blocked: linked worktree {} is locked and unreachable",
+                    id.display()
+                )),
+        ),
+        Err(LegacyBlocker::BrokenExternal { id, overgit_dir }) => audit.report(
+            findings::LEGACY_OVERLAY_GITDIR
+                .at(LEGACY_OVERLAY_GIT_DIR)
+                .fixable(false)
+                .with_hint(
+                    "remove the broken checkout, run overgit worktree prune, then retry overgit doctor --fix",
+                )
+                .because(format!(
+                    "legacy .overgit/.git migration blocked: linked worktree {} is a broken external checkout at {}",
+                    id.display(),
+                    overgit_dir.display()
+                )),
+        ),
+        Err(LegacyBlocker::Other(reason)) => audit.report(
+            findings::LEGACY_OVERLAY_GITDIR
+                .at(LEGACY_OVERLAY_GIT_DIR)
+                .fixable(false)
+                .with_hint(
+                    "repair the worktree or run overgit worktree prune, then retry overgit doctor --fix",
+                )
+                .because(format!(
+                    "legacy .overgit/.git migration blocked: {reason}"
+                )),
+        ),
+    }
 }
 
 struct Audit<'a> {
@@ -843,11 +941,11 @@ impl Audit<'_> {
             if flags.assume {
                 let can_fix = owned && !staged.contains(path) && self.repo.work(path).is_ok();
                 let hint = if can_fix {
-                    "run doctor --fix to clear this flag"
+                    "run overgit doctor --fix to clear this flag"
                 } else if owned {
                     "fix the staged change or path error first"
                 } else {
-                    "left under your control; clear it with git if unwanted"
+                    "left under your control; clear it with git update-index --no-assume-unchanged <path> if unwanted"
                 };
                 self.report(
                     findings::ASSUME_UNCHANGED
@@ -1159,6 +1257,18 @@ fn protect_and_save_manifest(repo: &Repo, manifest: &Manifest, reconstructed: bo
     Ok(())
 }
 
+enum LegacyBlocker {
+    LockedWorktree { id: OsString },
+    BrokenExternal { id: OsString, overgit_dir: PathBuf },
+    Other(String),
+}
+
+impl From<anyhow::Error> for LegacyBlocker {
+    fn from(error: anyhow::Error) -> Self {
+        Self::Other(format!("{error:#}"))
+    }
+}
+
 enum MigrationPlan {
     Linked {
         legacy_gitfile: PathBuf,
@@ -1169,6 +1279,7 @@ enum MigrationPlan {
         legacy_dir: PathBuf,
         preferred_dir: PathBuf,
         worktrees: Vec<LinkedWorktreeMigration>,
+        stale_unlocked: Vec<StaleWorktree>,
     },
 }
 
@@ -1178,25 +1289,29 @@ struct LinkedWorktreeMigration {
     sibling_gitdir: Option<PathBuf>,
 }
 
-fn legacy_migration_plan(repo: &Repo) -> Result<MigrationPlan> {
+fn legacy_migration_plan(repo: &Repo) -> std::result::Result<MigrationPlan, LegacyBlocker> {
     let legacy = repo.root.join(LEGACY_OVERLAY_GIT_DIR);
     let preferred = repo.root.join(OVERLAY_GIT_DIR);
     ensure_not_symlink(&legacy)?;
     ensure_not_symlink(&preferred)?;
-    ensure!(
-        !preferred.try_exists()?,
-        "conflicting {} already exists",
-        preferred.display()
-    );
+    if preferred.try_exists().map_err(anyhow::Error::from)? {
+        return Err(LegacyBlocker::Other(format!(
+            "conflicting {} already exists",
+            preferred.display()
+        )));
+    }
     let meta = optional(fs::symlink_metadata(&legacy))?
         .with_context(|| format!("missing legacy overlay at {}", legacy.display()))?;
     if meta.is_file() {
-        return plan_linked_legacy_migration(legacy, preferred);
+        return plan_linked_legacy_migration(legacy, preferred).map_err(LegacyBlocker::from);
     }
     if meta.is_dir() {
         return plan_main_legacy_migration(legacy, preferred);
     }
-    bail!("unsupported overlay metadata type at {}", legacy.display())
+    Err(LegacyBlocker::Other(format!(
+        "unsupported overlay metadata type at {}",
+        legacy.display()
+    )))
 }
 
 fn plan_linked_legacy_migration(legacy: PathBuf, preferred: PathBuf) -> Result<MigrationPlan> {
@@ -1226,62 +1341,66 @@ fn plan_linked_legacy_migration(legacy: PathBuf, preferred: PathBuf) -> Result<M
     })
 }
 
-fn plan_main_legacy_migration(legacy: PathBuf, preferred: PathBuf) -> Result<MigrationPlan> {
+fn plan_main_legacy_migration(
+    legacy: PathBuf,
+    preferred: PathBuf,
+) -> std::result::Result<MigrationPlan, LegacyBlocker> {
     let mut worktrees = Vec::new();
-    let worktrees_dir = legacy.join("worktrees");
-    if let Some(wt_meta) = optional(fs::symlink_metadata(&worktrees_dir))? {
-        ensure!(
-            !wt_meta.file_type().is_symlink() && wt_meta.is_dir(),
-            "invalid worktrees directory {}",
-            worktrees_dir.display()
-        );
-        for entry in fs::read_dir(&worktrees_dir)? {
-            worktrees.push(plan_linked_worktree_entry(&entry?)?);
+    let mut stale_unlocked = Vec::new();
+    for status in inspect_overlay_worktrees(&legacy)? {
+        match status {
+            OverlayWorktreeStatus::ReachableValid { id, gitfile } => {
+                let sibling_gitdir = plan_sibling_gitdir(&gitfile)?;
+                worktrees.push(LinkedWorktreeMigration {
+                    id,
+                    linked_gitfile: gitfile,
+                    sibling_gitdir,
+                });
+            }
+            OverlayWorktreeStatus::UnreachableUnlocked {
+                id,
+                admin_dir,
+                target,
+            } => {
+                stale_unlocked.push(StaleWorktree {
+                    id,
+                    admin_dir,
+                    target,
+                });
+            }
+            OverlayWorktreeStatus::UnreachableLocked { id, .. } => {
+                return Err(LegacyBlocker::LockedWorktree { id });
+            }
+            OverlayWorktreeStatus::ReachableBrokenExternal { id, overgit_dir } => {
+                return Err(LegacyBlocker::BrokenExternal { id, overgit_dir });
+            }
+            OverlayWorktreeStatus::ReachableInvalid { id, reason } => {
+                return Err(LegacyBlocker::Other(format!(
+                    "linked worktree {} is invalid: {reason}",
+                    id.display()
+                )));
+            }
+            OverlayWorktreeStatus::InvalidAdminEntry { id, reason } => {
+                return Err(LegacyBlocker::Other(format!(
+                    "worktree admin entry {} is invalid: {reason}",
+                    id.display()
+                )));
+            }
         }
     }
     Ok(MigrationPlan::Main {
         legacy_dir: legacy,
         preferred_dir: preferred,
         worktrees,
+        stale_unlocked,
     })
 }
 
-fn plan_linked_worktree_entry(entry: &fs::DirEntry) -> Result<LinkedWorktreeMigration> {
-    let id = entry.file_name();
-    let id_dir = entry.path();
-    ensure_not_symlink(&id_dir)?;
-    ensure!(
-        entry.file_type()?.is_dir(),
-        "invalid worktree admin entry {}",
-        id_dir.display()
-    );
-    let admin_gitdir_file = id_dir.join("gitdir");
-    let linked_gitfile = read_admin_gitdir(&admin_gitdir_file).with_context(|| {
-        format!(
-            "linked worktree {} is unreachable; prune stale worktrees before migrating",
-            id.display()
-        )
-    })?;
-    let linked_target = read_gitfile_target(&linked_gitfile).with_context(|| {
-        format!(
-            "linked worktree {} gitfile {} is missing or invalid; prune stale worktrees before migrating",
-            id.display(),
-            linked_gitfile.display()
-        )
-    })?;
-    ensure!(
-        same_existing_path(&linked_target, &id_dir)?,
-        "linked worktree {} does not point back to {}",
-        id.display(),
-        id_dir.display()
-    );
+fn plan_sibling_gitdir(linked_gitfile: &std::path::Path) -> Result<Option<PathBuf>> {
     let overgit_dir = linked_gitfile
         .parent()
         .filter(|parent| parent.file_name() == Some(OsStr::new(".overgit")));
-    if let Some(overgit_dir) = overgit_dir {
-        ensure_not_broken_external_worktree(&id, &id_dir, overgit_dir)?;
-    }
-    let sibling_gitdir = if linked_gitfile.file_name() == Some(OsStr::new(".git"))
+    if linked_gitfile.file_name() == Some(OsStr::new(".git"))
         && let Some(parent) = overgit_dir
     {
         let candidate = parent.join("gitdir");
@@ -1291,66 +1410,20 @@ fn plan_linked_worktree_entry(entry: &fs::DirEntry) -> Result<LinkedWorktreeMigr
             "linked worktree already has {}",
             candidate.display()
         );
-        Some(candidate)
-    } else {
-        None
-    };
-    Ok(LinkedWorktreeMigration {
-        id,
-        linked_gitfile,
-        sibling_gitdir,
-    })
-}
-
-fn ensure_not_broken_external_worktree(
-    id: &OsStr,
-    id_dir: &Path,
-    overgit_dir: &Path,
-) -> Result<()> {
-    let manifest = overgit_dir.join("manifest.json");
-    ensure_not_symlink(&manifest)?;
-    if manifest.try_exists()? {
-        return Ok(());
+        return Ok(Some(candidate));
     }
-    let nested_dir = overgit_dir.join(".overgit");
-    let nested_manifest = nested_dir.join("manifest.json");
-    let has_nested_manifest = matches!(
-        optional(fs::symlink_metadata(&nested_dir))?,
-        Some(meta) if meta.is_dir() && !meta.file_type().is_symlink()
-    ) && matches!(
-        optional(fs::symlink_metadata(&nested_manifest))?,
-        Some(meta) if !meta.file_type().is_symlink()
-    );
-    let mut cmd = git::command(overgit_dir);
-    cmd.env("GIT_DIR", id_dir)
-        .args(["config", "--get", "core.worktree"]);
-    let output = git::output(&mut cmd, None)?;
-    let worktree_points_to_overgit = if output.status.code() == Some(1) {
-        true
-    } else {
-        git::check(&output)?;
-        let configured = git::text(output.stdout)?;
-        id_dir.join(configured).canonicalize().ok().as_ref()
-            == overgit_dir.canonicalize().ok().as_ref()
-    };
-    ensure!(
-        !has_nested_manifest && !worktree_points_to_overgit,
-        "linked worktree {} is a broken external checkout at {}; remove or prune the broken external worktree before migrating",
-        id.display(),
-        overgit_dir.display()
-    );
-    Ok(())
+    Ok(None)
 }
 
-fn migrate_legacy_overlay(repo: &Repo) -> Result<()> {
+fn migrate_legacy_overlay(repo: &Repo) -> Result<Vec<OsString>> {
     if !repo.uses_legacy_overlay_dir()
         || repo.has_conflicting_overlay_dirs()
         || repo.is_broken_external_worktree()?
     {
-        return Ok(());
+        return Ok(Vec::new());
     }
     let Ok(plan) = legacy_migration_plan(repo) else {
-        return Ok(());
+        return Ok(Vec::new());
     };
     match plan {
         MigrationPlan::Linked {
@@ -1362,12 +1435,15 @@ fn migrate_legacy_overlay(repo: &Repo) -> Result<()> {
             let mut admin_bytes = preferred_gitfile.as_os_str().as_bytes().to_vec();
             admin_bytes.push(b'\n');
             atomic_write(&worktree_git_dir.join("gitdir"), &admin_bytes)?;
+            Ok(Vec::new())
         }
         MigrationPlan::Main {
             legacy_dir,
             preferred_dir,
             worktrees,
+            stale_unlocked,
         } => {
+            let pruned = prune_stale_unlocked(&legacy_dir, &stale_unlocked)?;
             fs::rename(&legacy_dir, &preferred_dir)?;
             for worktree in worktrees {
                 let new_id_dir = preferred_dir.join("worktrees").join(&worktree.id);
@@ -1382,7 +1458,118 @@ fn migrate_legacy_overlay(repo: &Repo) -> Result<()> {
                     atomic_write(&new_id_dir.join("gitdir"), &admin_bytes)?;
                 }
             }
+            Ok(pruned)
         }
     }
-    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::borrow::Cow;
+
+    fn sample_problem(
+        severity: Severity,
+        code: &'static str,
+        path: Option<&str>,
+        message: &'static str,
+        hint: &'static str,
+    ) -> Problem {
+        Problem {
+            severity,
+            code,
+            path: path.map(str::to_owned),
+            fixable: false,
+            message: Cow::Borrowed(message),
+            hint,
+        }
+    }
+
+    #[test]
+    fn render_human_separates_warning_blocks_and_expands_in_verbose_mode() {
+        let mut problems = vec![
+            sample_problem(
+                Severity::Warning,
+                "legacy-overlay-gitdir",
+                Some(".overgit/.git"),
+                "legacy .overgit/.git migration blocked: linked worktree old is locked and unreachable",
+                "unlock the worktree with overgit git worktree unlock <path> or remove its lock file, run overgit worktree prune, then retry overgit doctor --fix",
+            ),
+            sample_problem(
+                Severity::Warning,
+                "unowned-skip",
+                Some("file.txt"),
+                "base has an unowned skip-worktree flag",
+                "clear it explicitly if unwanted; doctor does not adopt it",
+            ),
+        ];
+        for i in 1..=6 {
+            problems.push(sample_problem(
+                Severity::Warning,
+                "base-pull-owned",
+                Some(&format!("f{i}")),
+                "fetched upstream changes an owned path",
+                "run overgit base pull, then overgit sync",
+            ));
+        }
+        problems.push(sample_problem(
+            Severity::Info,
+            "opaque-directory",
+            Some("dir_a"),
+            "base files in this directory are hidden while attached",
+            "use overgit restore <dir> to expose its base files",
+        ));
+        problems.push(sample_problem(
+            Severity::Info,
+            "delete-pattern",
+            Some("*.bak"),
+            "base files matching this pattern are hidden while attached",
+            "use overgit restore --pattern <pattern> to expose matching base files",
+        ));
+
+        let cfg = RenderConfig {
+            width: 72,
+            color: false,
+        };
+        let mut compact_out = Vec::new();
+        render_human_with(&mut compact_out, &problems, None, false, cfg).unwrap();
+        let compact = String::from_utf8(compact_out).unwrap();
+        let compact_flat = compact.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(compact.contains("\n\nwarning: unowned-skip"), "{compact}");
+        assert!(compact.contains("(+1 more)"), "{compact}");
+        assert!(
+            compact_flat.contains(
+                "info: 1 opaque directory, 1 delete pattern active; run overgit list or overgit doctor --verbose to view"
+            ),
+            "{compact}"
+        );
+        for line in compact.lines() {
+            if !line.is_empty()
+                && !line.starts_with("warning:")
+                && !line.starts_with("info:")
+                && !line.starts_with("  hint:")
+                && !line.starts_with("  paths:")
+            {
+                assert!(
+                    line.starts_with("      "),
+                    "unindented wrap: {line:?}\n{compact}"
+                );
+            }
+        }
+
+        let mut verbose_out = Vec::new();
+        render_human_with(&mut verbose_out, &problems, None, true, cfg).unwrap();
+        let verbose = String::from_utf8(verbose_out).unwrap();
+        assert!(verbose.contains("\"f6\""), "{verbose}");
+        assert!(!verbose.contains("(+1 more)"), "{verbose}");
+        assert!(
+            verbose.contains("info: opaque-directory \"dir_a\""),
+            "{verbose}"
+        );
+        assert!(
+            verbose.contains("info: delete-pattern \"*.bak\""),
+            "{verbose}"
+        );
+        assert!(verbose.contains("\n\ninfo: delete-pattern"), "{verbose}");
+    }
 }

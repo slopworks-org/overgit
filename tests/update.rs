@@ -173,7 +173,9 @@ impl Installation {
     fn rejected(&self, routes: HashMap<String, Vec<u8>>, args: &str, error: &str) -> Result<()> {
         let server = TestServer::start(routes)?;
         let out = self.update(&server, args, 1);
-        assert!(out.stderr_text().contains(error), "{}", out.stderr_text());
+        let stderr = out.stderr_text();
+        let flat = stderr.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(flat.contains(error), "{stderr}");
         Ok(())
     }
 }

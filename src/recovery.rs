@@ -471,7 +471,7 @@ fn plan(repo: &Repo, selected: &Selected, destination: Option<&Path>) -> Result<
     };
     ensure!(
         !whiteout,
-        "destination is an overlay whiteout; decide its ownership with existing restore/add commands first, or select another --to path"
+        "destination is an overlay whiteout; decide its ownership with overgit restore or overgit add first, or select another --to path"
     );
     if !owned {
         let mut proposed = manifest.clone();
@@ -872,7 +872,7 @@ fn selected_report(id: &str, relative: Option<&str>, selected: &Selected) -> Val
     json!({"version":1,"id":id,"path":relative,"format":selected.format,"original_path":selected.original,"requires_destination":selected.metadata_only,"metadata":selected.details,"saved":snapshot_report(&selected.snapshot)})
 }
 fn plan_report(plan: &Plan) -> Value {
-    json!({"eligible":true,"destination":plan.destination,"would_change":plan.changed,"would_rescue_current":plan.would_rescue_current,"current":plan.current.as_ref().map(snapshot_report),"owned":plan.owned,"base_staged_matches_saved":plan.base_staged_matches,"overlay_staged_matches_saved":plan.overlay_staged_matches,"effect":"working file only; both indexes and ownership remain unchanged","next":if plan.owned{"use add --force and commit if you want to save the restored work in the overlay"}else{"destination is not overlay-owned; base Git may include it until you explicitly choose ownership"}})
+    json!({"eligible":true,"destination":plan.destination,"would_change":plan.changed,"would_rescue_current":plan.would_rescue_current,"current":plan.current.as_ref().map(snapshot_report),"owned":plan.owned,"base_staged_matches_saved":plan.base_staged_matches,"overlay_staged_matches_saved":plan.overlay_staged_matches,"effect":"working file only; both indexes and ownership remain unchanged","next":if plan.owned{"use overgit add --force and overgit commit if you want to save the restored work in the overlay"}else{"destination is not overlay-owned; base Git may include it until you explicitly choose ownership"}})
 }
 fn escaped(text: &str) -> String {
     text.escape_default().to_string()

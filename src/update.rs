@@ -71,7 +71,7 @@ fn read_channel() -> Result<Channel> {
         Ok(text) if text.trim() == "main" => Ok(Channel::Main),
         Ok(text) => {
             let (val, p) = (text.trim(), path.display());
-            bail!("unsupported update channel {val:?} in {p}; run `overgit update --channel main`")
+            bail!("unsupported update channel {val:?} in {p}; run overgit update --channel main")
         }
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(Channel::default()),
         Err(err) => Err(err).with_context(|| format!("cannot read {}", path.display())),

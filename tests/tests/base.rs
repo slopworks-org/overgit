@@ -243,12 +243,13 @@ fn destructive_clean_saves_unsaved_overlay_additions_and_preserves_metadata() {
     ] {
         let out = sandbox.reject(args);
         let message = out.stderr_text();
+        let flat = message.split_whitespace().collect::<Vec<_>>().join(" ");
         for fragment in [
             "could delete .overgit",
             "single -f",
             "overgit base -c clean.requireForce=true clean -f",
         ] {
-            assert!(message.contains(fragment), "{message}");
+            assert!(flat.contains(fragment), "{message}");
         }
         assert!(out.stdout.is_empty(), "{args:?}");
         assert_file(root, "junk", b"still here\n");
@@ -353,7 +354,7 @@ fn pull_preserves_all_ownership_and_prints_only_git_output() {
     assert!(
         output
             .stderr_text()
-            .contains("overgit: upstream changed 2 owned paths; run `overgit sync` to merge them."),
+            .contains("overgit: upstream changed 2 owned paths; run overgit sync to merge them."),
         "{}",
         output.stderr_text()
     );

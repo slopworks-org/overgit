@@ -463,8 +463,9 @@ pub fn run(repo: &Repo, only: &[String], style: &str, dry_run: bool) -> Result<i
             let mut state = original_state(repo, WorkingFiles::new())?;
             state.unapplied = true;
             save_state(repo, &state)?;
-            return Err(error
-                .context("sync could not acquire the overlay index; run sync --abort and retry"));
+            return Err(error.context(
+                "sync could not acquire the overlay index; run overgit sync --abort and retry",
+            ));
         }
         Err(error) => return Err(error),
     };
@@ -481,7 +482,7 @@ pub fn run(repo: &Repo, only: &[String], style: &str, dry_run: bool) -> Result<i
         Err(error) if repo.local("sync.json").exists() => match abort(repo) {
             Ok(_) => Err(error.context("sync failed and was rolled back")),
             Err(rollback) => Err(error.context(format!(
-                "sync failed and rollback was incomplete ({rollback:#}); run `overgit sync --abort` after removing the obstruction"
+                "sync failed and rollback was incomplete ({rollback:#}); run overgit sync --abort after removing the obstruction"
             ))),
         },
         other => other,
@@ -499,7 +500,12 @@ fn execute(repo: &Repo, only: &[String], style: &str, index: Option<&IndexEdit>)
             Action::Missing => {
                 missing = true;
                 if !dry_run {
-                    eprintln!("missing {path:?}; run `overgit attach` before syncing it");
+                    crate::format::eprintln_labeled(
+                        "",
+                        "warning:",
+                        crate::format::Style::Warning,
+                        &format!("missing {path:?}; run overgit attach before syncing it"),
+                    );
                 }
                 "missing"
             }
@@ -540,7 +546,7 @@ fn preview_pending(state: &State, only: &[String]) -> Result<i32> {
         );
     }
     if !state.completed {
-        crate::say!("sync was interrupted; abort it before retrying");
+        crate::say!("sync was interrupted; run overgit sync --abort before retrying");
         return Ok(4);
     }
     let mut pending = false;
@@ -549,7 +555,9 @@ fn preview_pending(state: &State, only: &[String]) -> Result<i32> {
         .keys()
         .filter(|path| selected(&manifest, only, path))
     {
-        crate::say!("pending\t{path:?}; inspect it, then resolve or abort");
+        crate::say!(
+            "pending\t{path:?}; run overgit sync --inspect {path:?}, then overgit resolve or overgit sync --abort"
+        );
         pending = true;
     }
     Ok(if pending { 4 } else { 0 })
@@ -623,14 +631,31 @@ fn apply_plans_inner(
                 manifest.entries.insert(path.clone(), entry);
                 crate::say!("synced {path:?}");
             }
-            Action::Pending(_, markers) => {
+            Action::Pending(pending, markers) => {
                 repo.skip(&path, true)?;
                 if let Some(markers) = markers {
                     let staged = repo.indexed(&path, true)?;
                     repo.replace(&path, Some(&markers), staged.as_ref(), false)?;
                 }
-                eprintln!(
-                    "decision pending {path:?}; edit and resolve, or use --keep / --take-upstream"
+                let action_hint = match pending.situation {
+                    Situation::Conflict => format!(
+                        "edit markers, then run overgit resolve {path:?}, or run overgit resolve --keep {path:?} or overgit resolve --take-upstream {path:?}; then run overgit sync --continue"
+                    ),
+                    Situation::Binary | Situation::Deleted => format!(
+                        "run overgit resolve --keep {path:?} or overgit resolve --take-upstream {path:?}; then run overgit sync --continue"
+                    ),
+                    Situation::Collision => format!(
+                        "run overgit resolve --adopt {path:?} or overgit resolve --take-upstream {path:?}; then run overgit sync --continue"
+                    ),
+                    Situation::Whiteout => format!(
+                        "run overgit resolve --keep {path:?}, or inspect with overgit sync --inspect {path:?}; then run overgit sync --continue"
+                    ),
+                };
+                crate::format::eprintln_labeled(
+                    "",
+                    "warning:",
+                    crate::format::Style::Warning,
+                    &format!("decision pending {path:?}  {action_hint}"),
                 );
             }
         }
@@ -659,7 +684,7 @@ pub fn continue_sync(repo: &Repo) -> Result<i32> {
     state.check_checkout(repo)?;
     ensure!(
         state.completed,
-        "sync was interrupted before applying every path; use `overgit sync --abort` and retry"
+        "sync was interrupted before applying every path; run overgit sync --abort and retry"
     );
     if !state.pending.is_empty() {
         for path in state.pending.keys() {
@@ -822,7 +847,7 @@ fn resolution_state(repo: &Repo, paths: &[String], decision: Option<&str>) -> Re
     };
     ensure!(
         state.completed || !repo.local("sync.json").exists(),
-        "sync was interrupted before applying every path; use `overgit sync --abort` and retry"
+        "sync was interrupted before applying every path; run overgit sync --abort and retry"
     );
     Ok(state)
 }

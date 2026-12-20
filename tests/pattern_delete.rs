@@ -249,7 +249,7 @@ mod tests {
         sandbox.run("commit -m 'hide specs with one replacement'");
         assert_eq!(
             cli_code(root, "which --porcelain a/SPEC.md", 0).stdout,
-            b"overlay\toverride\ta/SPEC.md\0"
+            b"overlay\treplace\ta/SPEC.md\0"
         );
 
         sandbox.run("detach");

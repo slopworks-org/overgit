@@ -562,7 +562,8 @@ fn preflight(repo: &Repo, previous: &Manifest, incoming: &Manifest) -> Result<(M
         }
         // An obstruction must fail before any original refs, indexes or files change.
         repo.work(path)?;
-        if *kind == Kind::Add {
+        if *kind == Kind::Add || (*kind == Kind::Replace && repo.index_file(path, false)?.is_none())
+        {
             ensure!(
                 !path.contains('\n') && !path.ends_with('\r'),
                 "added path cannot be represented in Git exclude at {path:?}"

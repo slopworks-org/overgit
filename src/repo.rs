@@ -1418,7 +1418,12 @@ impl Repo {
         ])?;
         Ok(git::records(&bytes)
             .filter_map(|p| str::from_utf8(p).ok())
-            .filter(|path| manifest.manages_tracked(path))
+            .filter(|path| {
+                manifest.entries.get(*path).map_or_else(
+                    || manifest.is_masked(path),
+                    |entry| entry.kind != Kind::Replace,
+                )
+            })
             .map(str::to_owned)
             .collect())
     }

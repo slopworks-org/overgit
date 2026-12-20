@@ -33,6 +33,7 @@ mod bytes {
 pub enum Kind {
     Add,
     Override,
+    Replace,
     Delete,
 }
 impl Kind {
@@ -40,6 +41,7 @@ impl Kind {
         match self {
             Self::Add => "add",
             Self::Override => "override",
+            Self::Replace => "replace",
             Self::Delete => "delete",
         }
     }
@@ -61,6 +63,13 @@ impl Entry {
                 Kind::Add
             },
             base,
+        }
+    }
+
+    pub fn replace() -> Self {
+        Self {
+            kind: Kind::Replace,
+            base: None,
         }
     }
 }
@@ -162,7 +171,7 @@ impl Manifest {
                 "canonically or case-colliding manifest path {path:?}"
             );
             ensure!(
-                (entry.kind == Kind::Add) == entry.base.is_none(),
+                matches!(entry.kind, Kind::Add | Kind::Replace) == entry.base.is_none(),
                 "invalid fork snapshot for {path:?}"
             );
             if let Some(base) = &entry.base {

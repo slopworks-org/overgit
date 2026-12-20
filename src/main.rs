@@ -100,10 +100,21 @@ commands! {
         base: Option<String> [long] "Clone this base repository first",
         branch: Option<String> [long] "Select the overlay branch",
     } direct(cwd) => bootstrap::clone_overlay(cwd, &url, directory.as_deref(), base.as_deref(), branch.as_deref());
-    Add("Own files or recursive directories and immediately stage their content\n\nPaths are relative to the invocation directory. Directories are recursive;\nregular files, executable files and symlink leaves are supported. Existing\nownership is skipped unless --force is given. Base-tracked files become\noverrides, other files become additions. After rm DIR, create your replacement\nfiles and add them here. Other base files under DIR stay hidden.\n\nStaged base changes at target paths must be resolved first. Symlink parents,\nnested repositories, non-UTF-8 ownership and case/Unicode-equivalent aliases\nare rejected. Added paths cannot contain newline or end in CR. Reserved aliases\nare ignored by base Git, including in sibling worktrees.") {
+    Add("Own files or recursive directories and immediately stage their content\n\nPaths are relative to the invocation directory. Directories are recursive;\nregular files, executable files and symlink leaves are supported. Existing\nownership is skipped unless --force is given, except adding over a single-file\nwhiteout replaces it automatically without --force or --replace.\n\nBy default, base-tracked files become overrides (three-way merged on sync),\nand untracked files become additions. Adding a file over a single-file whiteout\n(rm FILE), inside an opaque directory (rm DIR), or matching a delete pattern\n(rm --pattern) automatically records it as replace (ours-only, ignoring upstream\nchanges on sync and storing no base snapshot in overlay history); other base\nfiles under DIR stay hidden. Pass --replace to mark any base-tracked file as\nreplace directly (or --replace --force to switch an existing override). Pass\n--override to force three-way merge ownership (inside an opaque directory or\npattern, over a whiteout, or --override --force to switch an existing replace\nback to override against the current base).\n\nStaged base changes at target paths must be resolved first. Symlink parents,\nnested repositories, non-UTF-8 ownership and case/Unicode-equivalent aliases\nare rejected. Added paths cannot contain newline or end in CR. Reserved aliases\nare ignored by base Git, including in sibling worktrees.") {
         force: bool [short, long] "Restage already owned paths from current working files",
+        replace: bool [long, conflicts_with = "override_mode"] "Own base-tracked files as full replacements that ignore upstream changes on sync",
+        override_mode: bool [long = "override"] "Own base-tracked files as overrides that three-way merge upstream changes on sync",
         paths: Vec<PathBuf> [required = true],
-    } Write(repo) => ops::add(repo, &paths, force);
+    } Write(repo) => {
+        let mode = if replace {
+            ops::AddMode::Replace
+        } else if override_mode {
+            ops::AddMode::Override
+        } else {
+            ops::AddMode::Auto
+        };
+        ops::add(repo, &paths, force, mode)
+    };
     Rm("Hide base files, make directories opaque, add pattern masks, or remove overlay additions\n\nA base file becomes a whiteout. Removing a directory makes it opaque. --pattern\nrecords a gitignore-style glob rule (patterns without '/' match filenames at any\ndepth, e.g. SPEC.md; patterns with '/' match repository-relative paths, with\n'**', '*', '?' and '[...]' supported). Attach and sync hide matching\nbase files, including new files from upstream. Untracked files are preserved.\n\nTo replace a project directory with your own files:\n  overgit rm .agents\n  # Create your replacement files in .agents/\n  overgit add .agents\n  overgit commit -m \"replace project agents\"\n\nTo hide every SPEC.md tracked by the base anywhere in the repository:\n  overgit rm --pattern SPEC.md\n  overgit commit -m \"hide spec files\"\n\nRemoving a replacement hides the base file again. Use overgit restore .agents\nor overgit restore --pattern SPEC.md to remove a rule and restore base files.") {
         force: bool [short, long] "Back up uncommitted content before removing it",
         patterns: Vec<String> [short = 'p', long = "pattern", value_name = "PATTERN"]
@@ -120,7 +131,7 @@ commands! {
     } Write(repo) => ops::remove(repo, &paths, &patterns, force, ops::Removal::Restore { all, keep_file });
     /// List paths and rules owned by the overlay
     List {
-        kind: Option<String> [long, value_parser = ["add", "override", "delete", "opaque", "pattern"]]
+        kind: Option<String> [long, value_parser = ["add", "override", "replace", "delete", "opaque", "pattern"]]
             "Filter by ownership kind",
         porcelain: bool [long] "Emit tab-separated, NUL-terminated records with the path last",
     } Read(repo) => inspect::list(repo, kind.as_deref(), porcelain);
@@ -178,7 +189,7 @@ commands! {
     Detach("Save current overlay content and restore pristine base files\n\nSaves current overlay edits, then restores base index content so base Git can\nupdate normally. Known pristine base drift does not replace saved overlay\ncontent; use add --force to make that replacement intentional. Unrelated base\nedits are preserved.\n\novergit base <cmd> handles detach and reattach automatically. For manual\nupdates, run detach -> base Git operation -> attach (restore overlay) -> sync\n(merge upstream changes). Hooks do not detach for you. Finish or abort base\nmerge/rebase/cherry-pick/revert/bisect operations before mutating the overlay.") {
         force: bool [short, long] "Rescue unexpected whiteout content and directory obstructions",
     } Write(repo) => ops::detach(repo, force, false);
-    Sync("Three-way merge current base revisions into the overlay\n\nAfter updating the base (overgit base pull, or manual detach -> update ->\nattach), sync three-way merges new upstream base HEAD changes into owned files\n(unlike attach, which only restores saved overlay files). Sync hides new\nbase files under opaque directories or delete patterns and merges changes to\nexplicit replacements. Text conflicts get markers; binary, symlink, deletion\nand addition collisions require explicit decisions.\n\n  overgit sync --dry-run\n  overgit sync\n  overgit resolve <path>          After editing conflict markers\n  overgit resolve --keep <path>   Keep your version\n  overgit sync --continue\n\nUse resolve --help for other decisions. --abort restores pre-sync state and\nrescues edits made during resolution. Exit 3 means pending decisions; exit 4\ncan mean missing local inputs, requiring attach first. Finish or abort sync\nbefore commit, detach, attach or pull.") {
+    Sync("Three-way merge current base revisions into the overlay\n\nAfter updating the base (overgit base pull, or manual detach -> update ->\nattach), sync three-way merges new upstream base HEAD changes into owned files\n(unlike attach, which only restores saved overlay files). Replace entries\nignore upstream edits and transition cleanly to add if upstream deletes the base\nfile. Sync hides new base files under opaque directories or delete patterns and\nmerges changes to explicit override replacements. Text conflicts get markers;\nbinary, symlink, deletion and addition collisions require explicit decisions.\n\n  overgit sync --dry-run\n  overgit sync\n  overgit resolve <path>          After editing conflict markers\n  overgit resolve --keep <path>   Keep your version\n  overgit resolve --replace <path> Keep your version and ignore future upstream edits\n  overgit sync --continue\n\nUse resolve --help for other decisions. --abort restores pre-sync state and\nrescues edits made during resolution. Exit 3 means pending decisions; exit 4\ncan mean missing local inputs, requiring attach first. Finish or abort sync\nbefore commit, detach, attach or pull.") {
         dry_run: bool [short = 'n', long, conflicts_with_all = ["cont", "abort"]]
             "Preview merge decisions without writing",
         cont: bool [long = "continue", conflicts_with = "abort"] "Finish a sync after all paths have been resolved",
@@ -201,8 +212,9 @@ commands! {
             sync::run(repo, &repo.paths(&only)?, &style, dry_run)
         }
     };
-    Resolve("Resolve sync conflicts or explicitly choose an ownership decision\n\nWithout a decision flag, accept your edited text after removing conflict\nmarkers. --adopt handles a newly base-tracked overlay addition and may itself\nproduce conflicts. --keep turns an upstream-deleted override into an addition.\n--drop and --take-upstream relinquish ownership, rescuing discarded content.\n\nAfter resolving all paths, run overgit sync --continue. Exit 3 means other\ndecisions remain pending.") {
-        keep: bool [long, conflicts_with_all = ["drop", "adopt", "take_upstream"]] "Keep overlay content",
+    Resolve("Resolve sync conflicts or explicitly choose an ownership decision\n\nWithout a decision flag, accept your edited text after removing conflict\nmarkers. --adopt handles a newly base-tracked overlay addition and may itself\nproduce conflicts. --keep turns an upstream-deleted override into an addition.\n--replace keeps overlay content and switches ownership to replace (or add if\nupstream deleted the base file), ignoring future upstream edits on sync.\n--drop and --take-upstream relinquish ownership, rescuing discarded content.\n\nAfter resolving all paths, run overgit sync --continue. Exit 3 means other\ndecisions remain pending.") {
+        keep: bool [long, conflicts_with_all = ["replace", "drop", "adopt", "take_upstream"]] "Keep overlay content",
+        replace: bool [long, conflicts_with_all = ["drop", "adopt", "take_upstream"]] "Keep overlay content and switch ownership to replace",
         drop: bool [long, conflicts_with_all = ["adopt", "take_upstream"]] "Relinquish ownership",
         adopt: bool [long, conflicts_with = "take_upstream"] "Merge an addition collision against an empty fork",
         take_upstream: bool [long] "Relinquish ownership and take the base version",
@@ -210,7 +222,7 @@ commands! {
         paths: Vec<PathBuf> [required = true],
     } Write(repo) => {
         repo.assert_attached()?;
-        let choices = [(keep, "keep"), (drop, "drop"), (adopt, "adopt"), (take_upstream, "take-upstream")];
+        let choices = [(keep, "keep"), (replace, "replace"), (drop, "drop"), (adopt, "adopt"), (take_upstream, "take-upstream")];
         let decision = choices.into_iter().find_map(|(set, name)| set.then_some(name));
         sync::resolve(repo, &repo.paths(&paths)?, decision, force)
     };

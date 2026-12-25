@@ -6,7 +6,6 @@ use crate::{
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use once_cell::unsync::OnceCell;
-use sha2::{Digest as _, Sha256};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     ffi::OsStr,
@@ -105,18 +104,6 @@ impl Repo {
             inspection: None,
         };
         repo.metadata_safe()?;
-        Ok(repo)
-    }
-    pub fn isolated(root: &Path) -> Result<Self> {
-        ensure_not_symlink(root)?;
-        let root = root.canonicalize()?;
-        ensure!(
-            root.join(".git").is_dir(),
-            "isolated checkout requires its own base Git directory"
-        );
-        let git_dir = root.join(".git");
-        let repo = Self::from_paths(root.clone(), root, git_dir.clone(), git_dir)?;
-        repo.require_overlay()?;
         Ok(repo)
     }
     pub fn metadata_safe(&self) -> Result<()> {
@@ -403,7 +390,8 @@ impl Repo {
     }
     pub fn require_mounted(&self) -> Result<()> {
         self.assert_attached()?;
-        self.assert_no_sync()
+        self.assert_no_sync()?;
+        self.assert_no_pull()
     }
     pub fn assert_attached(&self) -> Result<()> {
         ensure!(
@@ -418,8 +406,21 @@ impl Repo {
                 !crate::sync::is_interrupted(self),
                 "sync was interrupted; run overgit sync --abort before retrying"
             );
-            bail!("sync in progress; resolve and continue, or abort it first");
+            bail!(
+                "sync in progress; resolve pending paths with overgit resolve, or run overgit sync --abort"
+            );
         }
+        Ok(())
+    }
+    pub fn assert_no_pull(&self) -> Result<()> {
+        let state = self.local(crate::pull::PULL_STATE);
+        let install = self.local(crate::pull::INSTALL_JOURNAL);
+        ensure_not_symlink(&state)?;
+        ensure_not_symlink(&install)?;
+        ensure!(
+            !state.try_exists()? && !install.try_exists()?,
+            "pull in progress; resolve conflicts and run overgit pull --continue, or run overgit pull --abort"
+        );
         Ok(())
     }
     pub fn manifest(&self) -> Result<Manifest> {
@@ -447,7 +448,6 @@ impl Repo {
         let mut bytes = serde_json::to_vec_pretty(manifest)?;
         bytes.push(b'\n');
         let snapshot = Snapshot::regular(bytes);
-        self.rescue_staged(MANIFEST, Some(&snapshot))?;
         atomic_write(&self.root.join(MANIFEST), &snapshot.data)?;
         self.stage(MANIFEST, &snapshot)
     }
@@ -459,16 +459,6 @@ impl Repo {
             }
         }
         Ok(())
-    }
-
-    pub fn working_files(&self, paths: impl IntoIterator<Item = String>) -> Result<WorkingFiles> {
-        paths
-            .into_iter()
-            .map(|path| {
-                let value = self.work(&path)?;
-                Ok((path, value))
-            })
-            .collect()
     }
 
     pub fn excludes_match(&self, expected: &[u8]) -> bool {
@@ -875,19 +865,33 @@ impl Repo {
         self.head_tree_snapshot(path, overlay, true)
     }
     pub fn is_committed(&self, path: &str, value: &Snapshot) -> Result<bool> {
-        self.is_committed_with_overlay(path, value, true)
-    }
-    fn is_committed_with_overlay(
-        &self,
-        path: &str,
-        value: &Snapshot,
-        trust_overlay_head: bool,
-    ) -> Result<bool> {
         Ok(
             self.committed_snapshot(path, false)?.as_ref() == Some(value)
-                || (trust_overlay_head
-                    && self.committed_snapshot(path, true)?.as_ref() == Some(value)),
+                || self.committed_snapshot(path, true)?.as_ref() == Some(value),
         )
+    }
+    pub fn is_clean_work(
+        &self,
+        path: &str,
+        current: &Snapshot,
+        saved: Option<&Snapshot>,
+        trust_overlay_head: bool,
+    ) -> Result<bool> {
+        if saved == Some(current) {
+            return Ok(true);
+        }
+        if self.indexed(path, false)?.as_ref() == Some(current)
+            || self.committed_snapshot(path, false)?.as_ref() == Some(current)
+        {
+            return Ok(true);
+        }
+        if trust_overlay_head
+            && (self.indexed(path, true)?.as_ref() == Some(current)
+                || self.committed_snapshot(path, true)?.as_ref() == Some(current))
+        {
+            return Ok(true);
+        }
+        Ok(false)
     }
     fn head_tree_snapshot(
         &self,
@@ -948,30 +952,6 @@ impl Repo {
         let absolute = self.safe_path(path)?;
         read_snapshot(&absolute)
     }
-    pub fn validate_destination_components(&self, path: &str) -> Result<()> {
-        self.safe_path(path)?;
-        let mut prefix = self.root.clone();
-        let mut existing_parent = self.root.clone();
-        let mut missing = false;
-        for component in Path::new(path).components() {
-            prefix.push(component.as_os_str());
-            match optional(fs::symlink_metadata(&prefix))? {
-                Some(metadata) if !missing && metadata.is_dir() => {
-                    existing_parent.clone_from(&prefix);
-                }
-                Some(_) => {}
-                None => missing = true,
-            }
-            if missing {
-                // A missing ancestor can mask an invalid later filename. Probe the
-                // same component on its filesystem without creating any directories.
-                optional(fs::symlink_metadata(
-                    existing_parent.join(component.as_os_str()),
-                ))?;
-            }
-        }
-        Ok(())
-    }
     pub fn overlay_snapshots(
         &self,
         validate: bool,
@@ -981,17 +961,7 @@ impl Repo {
         let index = self.index(true)?;
         Ok(crate::inspection::BlobStream::new(self, index, validate))
     }
-    pub fn restore_objects(
-        &self,
-        original: &BTreeMap<String, Snapshot>,
-        current: impl Iterator<Item = Result<(String, Snapshot)>>,
-    ) -> Result<()> {
-        for item in current {
-            let (path, value) = item?;
-            if original.get(&path) != Some(&value) {
-                self.rescue(&path, &value)?;
-            }
-        }
+    pub fn restore_objects(&self, original: &BTreeMap<String, Snapshot>) -> Result<()> {
         let payloads: Vec<&[u8]> = original
             .values()
             .map(|value| value.data.as_slice())
@@ -1127,22 +1097,8 @@ impl Repo {
             .map(|i| unique_oids[i].clone())
             .collect())
     }
-    pub fn rescue_staged(
-        &self,
-        path: &str,
-        replacement: Option<&Snapshot>,
-    ) -> Result<Option<Snapshot>> {
-        let saved = self.indexed(path, true)?;
-        if let Some(saved) = &saved
-            && replacement != Some(saved)
-            && !self.is_committed(path, saved)?
-        {
-            self.rescue(path, saved)?;
-        }
-        Ok(saved)
-    }
     pub fn restage(&self, path: &str, replacement: Option<&Snapshot>) -> Result<Option<Snapshot>> {
-        let saved = self.rescue_staged(path, replacement)?;
+        let saved = self.indexed(path, true)?;
         match replacement {
             Some(value) => self.stage(path, value)?,
             None => self.unstage_path(path)?,
@@ -1218,12 +1174,6 @@ impl Repo {
                     Some((mode, oid)) => Some(reader.blob(path, true, mode.clone(), oid)?),
                     None => None,
                 };
-                if let Some(saved) = &saved
-                    && *replacement != Some(saved)
-                    && !reader.is_committed(path, saved)?
-                {
-                    self.rescue(path, saved)?;
-                }
                 if let Some(value) = *replacement {
                     value.validate()?;
                 }
@@ -1519,6 +1469,22 @@ impl Repo {
     ) -> Result<()> {
         self.replace_with_head_policy(path, value, saved, force, true)
     }
+    pub(crate) fn restore_rollback_leaf(&self, path: &str, value: Option<&Snapshot>) -> Result<()> {
+        if value.is_none() && self.masked_leaf(path)? {
+            return Ok(());
+        }
+        let absolute = self.safe_path(path)?;
+        if let Some(meta) = optional(fs::symlink_metadata(&absolute))? {
+            if meta.is_dir() && self.file_or_directory(path) {
+                fs::remove_dir(&absolute).with_context(|| {
+                    format!("cannot replace directory {path:?}; move any remaining files first")
+                })?;
+            } else if meta.is_dir() || (!meta.is_file() && !meta.file_type().is_symlink()) {
+                bail!("non-file obstruction at {path:?}; remove it and retry");
+            }
+        }
+        self.write_or_remove_leaf(path, &absolute, value)
+    }
     fn replace_with_head_policy(
         &self,
         path: &str,
@@ -1539,36 +1505,28 @@ impl Repo {
             } else if meta.is_dir() || (!meta.is_file() && !meta.file_type().is_symlink()) {
                 ensure!(
                     force,
-                    "non-file obstruction at {path:?}; use --force to rescue and replace it"
+                    "directory obstruction at {path:?}; remove it or use --force to overwrite"
                 );
-                let directory = self.backup_dir()?;
-                let destination = directory.join("content");
-                atomic_write(&directory.join("path"), path.as_bytes())?;
-                recovery_metadata(
-                    &directory,
-                    path,
-                    "replaced directory obstruction",
-                    if meta.is_dir() {
-                        "directory"
-                    } else {
-                        "special"
-                    },
-                    &format!("{:06o}", meta.permissions().mode()),
-                    None,
-                )?;
-                fs::rename(&absolute, &destination)?;
-                eprintln!("rescued {path:?} to {}", destination.display());
+                remove_obstruction(&absolute, meta.is_dir())?;
             } else if let Some(current) = read_snapshot(&absolute)?
                 && Some(&current) != value
-                && Some(&current) != saved
-                && !self.is_committed_with_overlay(path, &current, trust_overlay_head)?
+                && !force
+                && !self.is_clean_work(path, &current, saved, trust_overlay_head)?
             {
-                self.rescue(path, &current)?;
+                bail!("uncommitted changes at {path:?}; commit them or use --force to overwrite");
             }
         }
+        self.write_or_remove_leaf(path, &absolute, value)
+    }
+    fn write_or_remove_leaf(
+        &self,
+        path: &str,
+        absolute: &Path,
+        value: Option<&Snapshot>,
+    ) -> Result<()> {
         match value {
-            Some(value) => write_snapshot(&absolute, value)?,
-            None => match fs::remove_file(&absolute) {
+            Some(value) => write_snapshot(absolute, value)?,
+            None => match fs::remove_file(absolute) {
                 Ok(()) => {
                     if let Some(root) = parents(path).find(|p| self.file_or_directory(p)) {
                         self.prune_parents(path, root)?;
@@ -1580,69 +1538,42 @@ impl Repo {
         }
         Ok(())
     }
-    fn backup_dir(&self) -> Result<PathBuf> {
-        let parent = self.local("backups");
-        ensure_not_symlink(&parent)?;
-        fs::create_dir_all(&parent)?;
-        Ok(tempfile::Builder::new()
-            .prefix("rescue-")
-            .tempdir_in(parent)?
-            .keep())
-    }
-    pub fn rescue(&self, path: &str, value: &Snapshot) -> Result<()> {
-        let directory = self.backup_dir()?;
-        atomic_write(&directory.join("path"), path.as_bytes())?;
-        // Store links as bytes, never as a live symlink into a user's tree.
-        atomic_write(&directory.join("content"), &value.data)?;
-        recovery_metadata(
-            &directory,
-            path,
-            "replaced local content",
-            value.file_type(),
-            &value.mode,
-            Some(&value.data),
-        )?;
-        eprintln!("backed up {path:?} to {}", directory.display());
-        Ok(())
-    }
 }
 
-pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
-    format!("{:x}", Sha256::digest(bytes))
+fn check_no_nested_git(dir: &Path) -> Result<()> {
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        ensure!(
+            name != OsStr::new(".git") && !name.eq_ignore_ascii_case(".git"),
+            "refusing to remove nested Git repository inside {}",
+            dir.display()
+        );
+        let path = entry.path();
+        let meta = fs::symlink_metadata(&path)?;
+        if meta.is_dir() && !meta.file_type().is_symlink() {
+            check_no_nested_git(&path)?;
+        }
+    }
+    Ok(())
 }
+
+pub(crate) fn remove_obstruction(path: &Path, is_dir: bool) -> Result<()> {
+    ensure_not_symlink(path)?;
+    if is_dir {
+        check_no_nested_git(path)?;
+        fs::remove_dir_all(path)?;
+    } else {
+        fs::remove_file(path)?;
+    }
+    Ok(())
+}
+
 pub fn unix_seconds() -> Result<u64> {
     Ok(SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .context("system clock precedes Unix epoch")?
         .as_secs())
-}
-fn recovery_metadata(
-    directory: &Path,
-    original_path: &str,
-    reason: &str,
-    original_type: &str,
-    original_mode: &str,
-    content: Option<&[u8]>,
-) -> Result<()> {
-    let timestamp = unix_seconds()?;
-    let mut recovery = serde_json::json!({
-        "timestamp_unix": timestamp,
-        "original_path": original_path,
-        "reason": reason,
-        "original_type": original_type,
-        "original_mode": original_mode,
-        "content_location": "content",
-    });
-    if let Some(bytes) = content
-        && let Some(object) = recovery.as_object_mut()
-    {
-        object.insert("content_bytes".into(), (bytes.len() as u64).into());
-        object.insert("content_sha256".into(), sha256_hex(bytes).into());
-    }
-    atomic_write(
-        &directory.join("recovery.json"),
-        &serde_json::to_vec_pretty(&recovery)?,
-    )
 }
 
 pub fn leaf_metadata(root: &Path, path: &str) -> Result<Option<fs::Metadata>> {

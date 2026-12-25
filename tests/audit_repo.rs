@@ -143,33 +143,21 @@ mod tests {
         );
     }
     #[test]
-    fn file_and_directory_rescues_include_named_recovery_metadata() {
+    fn attach_refuses_dirty_file_and_directory_obstruction_unless_forced() {
         let sandbox = Sandbox::new(&[("tracked.txt", b"base\n")]).initialized();
         sandbox.own();
         sandbox.write("tracked.txt", b"unexpected edit\n");
-        sandbox.run("attach");
+        sandbox.cli("attach", 1);
+        sandbox.assert_file("tracked.txt", b"unexpected edit\n");
+        sandbox.run("attach --force");
+        sandbox.assert_file("tracked.txt", b"overlay\n");
         fs::remove_file(sandbox.root.join("tracked.txt")).unwrap();
         fs::create_dir(sandbox.root.join("tracked.txt")).unwrap();
         sandbox.write("tracked.txt/child", b"directory edit\n");
+        sandbox.cli("attach", 1);
+        sandbox.assert_file("tracked.txt/child", b"directory edit\n");
         sandbox.run("attach --force");
-        let mut types = Vec::new();
-        for entry in fs::read_dir(sandbox.root.join(".overgit/local/backups")).unwrap() {
-            let directory = entry.unwrap().path();
-            let metadata: serde_json::Value =
-                serde_json::from_slice(&fs::read(directory.join("recovery.json")).unwrap())
-                    .unwrap();
-            assert_eq!(metadata["original_path"], "tracked.txt");
-            assert!(metadata["timestamp_unix"].as_u64().unwrap() > 0);
-            assert!(!metadata["reason"].as_str().unwrap().is_empty());
-            assert!(!metadata["original_mode"].as_str().unwrap().is_empty());
-            assert_eq!(metadata["content_location"], "content");
-            assert_file(&directory, "path", b"tracked.txt");
-            types.push(metadata["original_type"].as_str().unwrap().to_owned());
-            if metadata["original_type"] == "directory" {
-                assert_file(&directory, "content/child", b"directory edit\n");
-            }
-        }
-        types.sort();
-        assert_eq!(types, ["directory", "file"]);
+        sandbox.assert_file("tracked.txt", b"overlay\n");
+        assert!(!sandbox.root.join(".overgit/local/backups").exists());
     }
 }

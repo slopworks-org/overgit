@@ -77,7 +77,7 @@ diagnostics! {
         "finish or abort the base operation, or disable sparse checkout, before mutating the overlay";
     BASE_PULL_OWNED: WARNING, "base-pull-owned",
         "fetched upstream changes an owned path",
-        "run overgit base pull, then overgit sync";
+        "run overgit base pull";
     BASE_SPARSE_CHECKOUT: WARNING, "base-sparse-checkout",
         "",
         "finish or abort the base operation, or disable sparse checkout, before mutating the overlay";
@@ -86,7 +86,7 @@ diagnostics! {
         "avoid git clean until the nested overlay repository is restored";
     DELETE_PATTERN: INFO, "delete-pattern",
         "base files matching this pattern are hidden while attached",
-        "use overgit restore --pattern <pattern> to expose matching base files";
+        "use overgit untrack --pattern <pattern> to expose matching base files";
     DETACH_INTERRUPTED: WARNING, "detach-interrupted",
         "detach is incomplete",
         "run overgit attach to restore saved overlay content; doctor does not silently remount it";
@@ -109,14 +109,14 @@ diagnostics! {
         "manifest is missing from the overlay index",
         FIX;
     MUTATION_INTERRUPTED: REPAIR, "mutation-interrupted",
-        "a local mutation has a durable recovery snapshot",
-        "run overgit doctor --fix to restore the original state; changed bytes are rescued first";
+        "a local mutation has a durable rollback journal",
+        "run overgit doctor --fix to roll back to the pre-mutation state";
     OPAQUE_DIRECTORY: INFO, "opaque-directory",
         "base files in this directory are hidden while attached",
-        "use overgit restore <dir> to expose its base files";
+        "use overgit untrack <dir> to expose its base files";
     OPAQUE_FILE_VISIBLE: REPAIR, "opaque-file-visible",
         "base file is visible inside an opaque directory",
-        "run overgit sync or overgit doctor --fix to hide it and back up any local edits";
+        "run overgit sync or overgit doctor --fix to hide it";
     ORPHAN_OVERLAY_FILE: REPAIR, "orphan-overlay-file",
         "overlay index has undeclared content",
         "run overgit doctor --fix --rebuild to infer ownership and reset unknown fork points against the current base";
@@ -155,22 +155,13 @@ diagnostics! {
         "repair the reported path or Git index obstruction before applying content";
     PATTERN_FILE_VISIBLE: REPAIR, "pattern-file-visible",
         "base file matching a pattern is visible",
-        "run overgit sync or overgit doctor --fix to hide it and back up any local edits";
+        "run overgit sync or overgit doctor --fix to hide it";
     PULL_IN_PROGRESS: INFO, "pull-in-progress",
         "",
-        "use overgit pull --status, overgit pull --git, overgit pull --continue or overgit pull --abort";
+        "resolve conflicted files and run overgit pull --continue, or run overgit pull --abort";
     PULL_STATE_INVALID: WARNING, "pull-state-invalid",
         "",
-        "preserve .overgit/local/pull before attempting recovery";
-    RECOVERY_ENTRIES: INFO, "recovery-entries",
-        "",
-        "use overgit recovery list and overgit recovery inspect ID; preview restores with overgit recovery restore ID --dry-run; delete unneeded entries with overgit recovery prune";
-    RECOVERY_STORAGE_UNAVAILABLE: WARNING, "recovery-storage-unavailable",
-        "",
-        "inspect local recovery storage manually without following symlinks; preserve its entries before repairing the obstruction";
-    RECOVERY_STORAGE_UNSAFE: WARNING, "recovery-storage-unsafe",
-        "",
-        "inspect local recovery storage manually without following symlinks; preserve its entries before repairing the obstruction";
+        "inspect .overgit/local/pull.json before attempting manual recovery";
     STAGED_MASKED_FILE: WARNING, "base-index-divergence",
         "",
         "commit or unstage the base changes before repairing the mask";
@@ -179,13 +170,13 @@ diagnostics! {
         FIX;
     SYNC_IN_PROGRESS: INFO, "sync-in-progress",
         "",
-        "inspect with overgit sync --dry-run or overgit sync --inspect PATH; resolve and continue, or run overgit sync --abort";
+        "inspect with overgit sync --dry-run or overgit sync --inspect PATH; resolve with overgit resolve, or run overgit sync --abort";
     SYNC_INTERRUPTED: WARNING, "sync-interrupted",
         "sync stopped before applying its full plan",
         "run overgit sync --abort before retrying";
     SYNC_STATE_INVALID: WARNING, "sync-state-invalid",
         "",
-        "preserve .overgit/local/sync.json and recover its snapshots before removing it";
+        "preserve .overgit/local/sync.json and inspect its snapshots before removing it";
     TRACKED_IGNORE_OVERGIT: WARNING, "tracked-ignore-overgit",
         "tracked ignore file contains an overgit managed marker",
         "keep local overlay patterns in Git info/exclude; review intentional project rules manually";
@@ -197,10 +188,10 @@ diagnostics! {
         "run overgit sync and choose an explicit ownership decision";
     WHITEOUT_TRACKED: REPAIR, "whiteout-tracked",
         "whiteout has unexpected saved file content",
-        "run overgit doctor --fix to rescue and remove it from the overlay index";
+        "run overgit doctor --fix to remove it from the overlay index";
     WORKTREE_DRIFT: REPAIR, "worktree-drift",
         "worktree lost its saved overlay content or mode",
-        "run overgit doctor --fix; unexpected existing bytes are rescued before replacement";
+        "run overgit doctor --fix to restore saved overlay content";
 }
 
 #[cfg(test)]

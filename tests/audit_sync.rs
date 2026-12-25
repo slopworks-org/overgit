@@ -1,7 +1,6 @@
 mod support;
 #[cfg(test)]
 mod tests {
-    use crate::support::assert_file;
     use crate::support::{OutputExt as _, Sandbox};
     use std::fs;
     impl Sandbox {
@@ -43,7 +42,7 @@ mod tests {
     }
 
     #[test]
-    fn abort_rescues_unstaged_manifest_fork_and_whiteout_bytes() {
+    fn abort_restores_manifest_cleanly_without_backups() {
         let sandbox = Sandbox::new(&[("f", b"fork\n")]).initialized();
         sandbox.conflict();
         let path = sandbox.root.join(".overgit/manifest.json");
@@ -60,13 +59,7 @@ mod tests {
         sandbox.run("sync --abort");
         assert_eq!(fs::read(&path).unwrap(), original);
         assert!(!sandbox.root.join(".overgit/local/sync.json").exists());
-        sandbox.overlay("gc --prune=now");
-        let rescued = fs::read_dir(sandbox.root.join(".overgit/local/backups"))
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|directory| fs::read(directory.join("content")).unwrap() == edited)
-            .unwrap();
-        assert_file(&rescued, "path", b".overgit/manifest.json");
+        assert!(!sandbox.root.join(".overgit/local/backups").exists());
     }
 
     #[test]
@@ -82,7 +75,7 @@ mod tests {
     }
 
     #[test]
-    fn collision_drop_rescues_each_private_version_and_releases_the_base_file() {
+    fn collision_drop_releases_the_base_file_without_backups() {
         for edit in [None, Some(&b"unstaged private edit\n"[..])] {
             let sandbox = Sandbox::new(&[("f", b"fork\n")]).initialized();
             sandbox.collision();
@@ -91,10 +84,7 @@ mod tests {
             }
             sandbox.cli("sync", 3);
             sandbox.run("resolve --drop x");
-            sandbox.assert_backups(&[b"saved private overlay\n"]);
-            if let Some(edit) = edit {
-                sandbox.assert_backups(&[edit]);
-            }
+            assert!(!sandbox.root.join(".overgit/local/backups").exists());
             sandbox.assert_file("x", b"upstream addition\n");
         }
     }
@@ -233,7 +223,7 @@ mod tests {
     }
 
     #[test]
-    fn abort_rescues_new_and_replaced_staged_only_versions_from_external_git() {
+    fn abort_restores_overlay_index_without_creating_backups() {
         let sandbox = Sandbox::new(&[("f", b"fork\n")]).initialized();
         sandbox.conflict();
         sandbox.cli("sync", 3);
@@ -243,7 +233,7 @@ mod tests {
         fs::remove_file(sandbox.root.join("f")).unwrap();
         fs::remove_file(sandbox.root.join("fresh")).unwrap();
         sandbox.run("sync --abort");
-        sandbox.assert_backups(&[b"new staged resolution\n", b"new staged-only path\n"]);
+        assert!(!sandbox.root.join(".overgit/local/backups").exists());
         assert_eq!(sandbox.overlay("show :f"), b"private overlay\n");
     }
 
@@ -349,7 +339,7 @@ esac"#,
     }
 
     #[test]
-    fn sync_conflict_markers_do_not_redundantly_rescue_staged_only_content() {
+    fn sync_conflict_markers_never_create_backups() {
         let sandbox = Sandbox::new(&[("f", b"fork\n")]).initialized();
         sandbox.conflict();
         assert!(!sandbox.root.join(".overgit/local/backups").exists());
@@ -364,10 +354,7 @@ esac"#,
         edited.cli("sync", 3);
         let markers = fs::read_to_string(edited.root.join("f")).unwrap();
         assert!(markers.contains("<<<<<<<"));
-        let backups: Vec<_> = fs::read_dir(edited.root.join(".overgit/local/backups"))
-            .unwrap()
-            .map(|entry| fs::read(entry.unwrap().path().join("content")).unwrap())
-            .collect();
-        assert_eq!(backups, vec![b"unstaged edit\n".to_vec()]);
+        assert!(markers.contains("unstaged edit"));
+        assert!(!edited.root.join(".overgit/local/backups").exists());
     }
 }

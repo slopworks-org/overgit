@@ -84,76 +84,31 @@ esac"#,
     }
 
     #[test]
-    fn replacing_manifest_rescues_staged_only_fork_and_whiteout_after_gc() {
+    fn replacing_manifest_updates_index_without_creating_backups() {
         let sandbox = interrupted_repo();
         let path = sandbox.root.join(".overgit/manifest.json");
         let original = fs::read(&path).unwrap();
         let staged = br#"{"version":2,"entries":{"lost-whiteout":{"kind":"delete","base":{"mode":"100644","data":"dW5pcXVlIGZvcmsgYnl0ZXM="}}}}"#;
         fs::write(&path, staged).unwrap();
         sandbox.overlay("add .overgit/manifest.json");
-        let oid = String::from_utf8(sandbox.overlay("rev-parse :.overgit/manifest.json")).unwrap();
         fs::write(&path, original).unwrap();
         sandbox.own_file("new", b"new\n");
         assert!(!sandbox.root.join(".overgit/local/mutation.json").exists());
-        sandbox.overlay("gc --prune=now");
-        sandbox.cli(&["git", "cat-file", "-e", oid.trim()], 1);
-        let rescued = fs::read_dir(sandbox.root.join(".overgit/local/backups"))
-            .unwrap()
-            .map(|entry| entry.unwrap().path())
-            .find(|directory| {
-                fs::read(directory.join("path")).unwrap() == b".overgit/manifest.json"
-            })
-            .expect("staged manifest must remain recoverable after garbage collection");
-        assert_eq!(fs::read(rescued.join("content")).unwrap(), staged);
-        let recovery: serde_json::Value =
-            serde_json::from_slice(&fs::read(rescued.join("recovery.json")).unwrap()).unwrap();
-        assert_eq!(recovery["original_mode"], "100644");
-        assert!(!rescued.join("snapshot.json").exists());
+        assert!(!sandbox.root.join(".overgit/local/backups").exists());
     }
 
     #[test]
-    fn recovery_rescues_staged_only_content_added_after_an_interrupted_mutation() {
+    fn recovery_restores_pre_mutation_state_cleanly_without_backups() {
         let sandbox = interrupted_repo();
         sandbox.write("private", b"original unstaged bytes\n");
         let failure = sandbox.injected(&["add", "private"], "fail");
         assert_eq!(failure.status.code(), Some(1));
         assert!(sandbox.root.join(".overgit/local/mutation.json").is_file());
-        // Clear the interrupted Git process's lock, then stage a new version that
-        // exists only in the index, without creating its worktree file.
         fs::remove_file(sandbox.root.join(".overgit/gitdir/index.lock")).unwrap();
-        let staged = b"external staged-only after failure\n";
-        let oid = String::from_utf8(sandbox.git_input(
-            &["--git-dir=.overgit/gitdir"],
-            &["hash-object", "-w", "--stdin"],
-            staged,
-        ))
-        .unwrap();
-        sandbox.git(&[
-            "--git-dir=.overgit/gitdir",
-            "update-index",
-            "--add",
-            "--cacheinfo",
-            "100644",
-            oid.trim(),
-            "later-staged",
-        ]);
-        assert!(!sandbox.root.join("later-staged").exists());
         sandbox.run("doctor --fix");
-        sandbox.git("--git-dir=.overgit/gitdir gc --prune=now");
-        let mut rescued = false;
-        for entry in fs::read_dir(sandbox.root.join(".overgit/local/backups")).unwrap() {
-            let directory = entry.unwrap().path();
-            if fs::read(directory.join("path")).unwrap() == b"later-staged" {
-                assert_eq!(fs::read(directory.join("content")).unwrap(), staged);
-                rescued = true;
-            }
-        }
-        assert!(
-            rescued,
-            "rollback must preserve staged bytes, not only raw index references"
-        );
         sandbox.assert_file("private", b"original unstaged bytes\n");
         assert!(!sandbox.root.join(".overgit/local/mutation.json").exists());
+        assert!(!sandbox.root.join(".overgit/local/backups").exists());
     }
 
     #[test]

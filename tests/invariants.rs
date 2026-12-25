@@ -69,7 +69,7 @@ esac"#,
     repo.git("reset -- p");
     replay_while_native_git_stages(&repo, &["doctor", "--fix"], "p");
     repo.assert_file("p", b"before interrupted add");
-    repo.assert_backups(&[b"new base work"]);
+    assert!(!repo.root.join(".overgit/local/backups").exists());
 }
 
 #[test]
@@ -89,7 +89,7 @@ fn aborting_sync_checks_new_base_membership_before_restoring_private_work() {
     repo.git("reset HEAD -- extra");
     replay_while_native_git_stages(&repo, &["sync", "--abort"], "extra");
     repo.assert_file("extra", b"private");
-    repo.assert_backups(&[b"new base work"]);
+    assert!(!repo.root.join(".overgit/local/backups").exists());
 }
 
 #[test]
@@ -281,7 +281,7 @@ fn malformed_exclude_delimiters_preserve_the_entire_file() {
 }
 
 #[test]
-fn apply_rescues_a_file_created_after_planning_its_replacement() {
+fn attach_refuses_file_created_after_planning_its_replacement() {
     let repo = Sandbox::new(&[]).initialized();
     repo.commit_file("note", b"saved", "own");
     fs::remove_file(repo.root.join("note")).unwrap();
@@ -291,10 +291,12 @@ fn apply_rescues_a_file_created_after_planning_its_replacement() {
 case " $* " in *" worktree list --porcelain -z "*) printf late > note ;; esac"#,
         )
         .arg("attach"),
-        0,
+        1,
     );
+    repo.assert_file("note", b"late");
+    assert!(!repo.root.join(".overgit/local/backups").exists());
+    repo.run("attach --force");
     repo.assert_file("note", b"saved");
-    repo.assert_backups(&[b"late"]);
 }
 
 #[test]

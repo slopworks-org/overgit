@@ -147,6 +147,23 @@ impl Style {
 const ANSI_BOLD: &str = "\x1b[1m";
 const ANSI_RESET: &str = "\x1b[0m";
 
+pub fn display_path(path: &str) -> std::borrow::Cow<'_, str> {
+    let needs_quoting = path.is_empty()
+        || path.chars().any(|ch| {
+            ch.is_control()
+                || ch.is_whitespace()
+                || matches!(
+                    ch,
+                    '"' | '\'' | '\\' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+                )
+        });
+    if needs_quoting {
+        std::borrow::Cow::Owned(format!("{path:?}"))
+    } else {
+        std::borrow::Cow::Borrowed(path)
+    }
+}
+
 pub fn write_styled(out: &mut impl Write, color: bool, style: Style, text: &str) -> io::Result<()> {
     if color && !text.is_empty() {
         write!(out, "{}{text}{ANSI_RESET}", style.ansi_code())
@@ -515,7 +532,6 @@ fn nested_parent_for(is_overgit: bool, subcommand: &str) -> Option<&'static str>
         match subcommand {
             "base" => Some("base"),
             "worktree" => Some("worktree"),
-            "recovery" => Some("recovery"),
             "hooks" => Some("hooks"),
             "git" => Some("git"),
             _ => None,
@@ -531,7 +547,6 @@ fn is_valid_nested_subcommand(parent: &str, token: &str) -> bool {
     match parent {
         "base" | "git" => is_git_subcommand(token),
         "worktree" | "git-worktree" => is_worktree_subcommand(token),
-        "recovery" => is_recovery_subcommand(token),
         "hooks" => matches!(token, "install" | "uninstall"),
         _ => false,
     }
@@ -612,11 +627,7 @@ fn consume_command_span(
             }
         } else if is_flag(trimmed) {
             last_end = token_end;
-            if trimmed == "--git" {
-                nested_parent = Some("git");
-            } else {
-                prev_took_value = option_takes_value(trimmed);
-            }
+            prev_took_value = option_takes_value(trimmed);
         } else if is_command_arg(trimmed) {
             last_end = token_end;
         } else {
@@ -661,11 +672,6 @@ fn option_takes_value(token: &str) -> bool {
             | "-p"
             | "--pattern"
             | "--channel"
-            | "--older-than"
-            | "--keep-last"
-            | "--id"
-            | "--path"
-            | "--to"
             | "--style"
             | "--only"
             | "--inspect"
@@ -684,7 +690,7 @@ fn is_overgit_subcommand(word: &str) -> bool {
             | "clone"
             | "add"
             | "rm"
-            | "restore"
+            | "untrack"
             | "list"
             | "which"
             | "inspect"
@@ -702,7 +708,6 @@ fn is_overgit_subcommand(word: &str) -> bool {
             | "sync"
             | "resolve"
             | "doctor"
-            | "recovery"
             | "hooks"
             | "worktree"
             | "update"
@@ -750,10 +755,6 @@ fn is_worktree_subcommand(word: &str) -> bool {
         word,
         "add" | "list" | "remove" | "prune" | "lock" | "unlock" | "repair" | "move"
     )
-}
-
-fn is_recovery_subcommand(word: &str) -> bool {
-    matches!(word, "list" | "inspect" | "restore" | "prune")
 }
 
 fn is_connector(word: &str) -> bool {

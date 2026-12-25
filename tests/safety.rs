@@ -4,16 +4,6 @@ mod tests {
     use crate::support::Sandbox;
     use crate::support::assert_file;
     use std::{fs, os::unix::fs::symlink, path::PathBuf};
-    impl Sandbox {
-        fn backups(&self, path: &[u8]) -> Vec<Vec<u8>> {
-            fs::read_dir(self.root.join(".overgit/local/backups"))
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .filter(|directory| fs::read(directory.join("path")).unwrap() == path)
-                .map(|directory| fs::read(directory.join("content")).unwrap())
-                .collect()
-        }
-    }
 
     #[test]
     fn root_pointing_leaf_symlink_is_owned_and_removed_as_one_file() {
@@ -55,33 +45,33 @@ mod tests {
     }
 
     #[test]
-    fn removing_an_uncommitted_add_rescues_its_only_copy() {
+    fn removing_an_uncommitted_add_refuses_dirty_edits_and_force_removes_without_backups() {
         for (command, missing) in [
             ("rm secret", false),
             ("rm secret", true),
-            ("restore secret", true),
+            ("untrack secret", true),
         ] {
             let sandbox = Sandbox::new(&[("victim", b"pristine base\n")])
                 .without_transports()
                 .initialized();
-            sandbox.own_file("secret", b"never committed\n");
+            sandbox.own_file("secret", b"staged content\n");
             if missing {
                 fs::remove_file(sandbox.root.join("secret")).unwrap();
+                sandbox.run(command);
+            } else {
+                sandbox.write("secret", b"unsaved dirty edit\n");
+                sandbox.cli(command, 1);
+                sandbox.assert_file("secret", b"unsaved dirty edit\n");
+                sandbox.run(format!("{command} --force").as_str());
             }
-            sandbox.run(command);
             assert!(!sandbox.root.join("secret").exists());
-            assert!(
-                sandbox
-                    .backups(b"secret")
-                    .iter()
-                    .any(|bytes| bytes == b"never committed\n")
-            );
+            assert!(!sandbox.root.join(".overgit/local/backups").exists());
             assert!(sandbox.run("list --porcelain").stdout.is_empty());
         }
     }
 
     #[test]
-    fn taking_upstream_rescues_uncommitted_pre_sync_bytes_after_a_hand_edit() {
+    fn taking_upstream_overwrites_without_backups_and_keeps_base_clean() {
         let sandbox = Sandbox::new(&[("victim", b"pristine base\n")])
             .without_transports()
             .initialized();
@@ -94,11 +84,7 @@ mod tests {
         sandbox.cli("sync", 3);
         sandbox.write("victim", b"upstream\n");
         sandbox.run("resolve --take-upstream victim");
-        assert!(
-            sandbox
-                .backups(b"victim")
-                .contains(&b"uncommitted pre-sync\n".to_vec())
-        );
+        assert!(!sandbox.root.join(".overgit/local/backups").exists());
         sandbox.assert_file("victim", b"upstream\n");
         assert!(
             sandbox

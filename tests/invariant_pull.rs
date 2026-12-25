@@ -1,19 +1,19 @@
 mod support;
 
-use std::{fs, os::unix::process::ExitStatusExt as _};
+use std::os::unix::process::ExitStatusExt as _;
 use support::{
     OVERGIT, OutputExt as _, Pair, Sandbox, cli_code, command, git_ok, with_git_wrapper,
 };
 
 #[test]
-fn interrupted_pull_setup_can_be_retried_without_a_partial_session() {
+fn interrupted_pull_fetch_can_be_retried_cleanly() {
     let pair = Pair::new();
     Pair::commit(&pair.source, b"incoming\n", "incoming");
     let killed = with_git_wrapper(
         command(OVERGIT, &pair.destination),
         pair.temporary.path(),
         r#"
-case " $* " in *" clone --shared --no-checkout "*) kill -KILL "$PPID"; exit 0 ;; esac"#,
+case " $* " in *" fetch "*) kill -KILL "$PPID"; exit 0 ;; esac"#,
     )
     .args(["pull", "--ff-only"])
     .output()
@@ -24,7 +24,7 @@ case " $* " in *" clone --shared --no-checkout "*) kill -KILL "$PPID"; exit 0 ;;
 }
 
 #[test]
-fn pull_detects_original_overlay_staging_during_object_import() {
+fn pull_detects_original_overlay_staging_during_install() {
     let pair = Pair::new();
     Pair::commit(&pair.source, b"incoming\n", "incoming");
     let dest = &pair.destination;
@@ -33,11 +33,13 @@ fn pull_detects_original_overlay_staging_during_object_import() {
         command(OVERGIT, dest),
         pair.temporary.path(),
         r#"
-case " $* " in *" fetch --quiet --no-tags --no-write-fetch-head "*)
+case " $* " in *" read-tree "*)
     if [ ! -e "$MARK" ]; then
         touch "$MARK"
+        "$REAL_GIT" "$@" || exit $?
         oid=$(printf 'native staging' | "$REAL_GIT" hash-object -w --stdin) || exit $?
         "$REAL_GIT" update-index --cacheinfo "100644,$oid,f" || exit $?
+        exit 0
     fi ;;
 esac"#,
     )
@@ -49,7 +51,6 @@ esac"#,
     assert_eq!(out.status.code(), Some(1), "{}", out.stderr_text());
     assert_eq!(cli_code(dest, "git rev-parse HEAD", 0).stdout, head);
     assert_eq!(cli_code(dest, "git show :f", 0).stdout, b"native staging");
-    cli_code(dest, "pull --abort", 0);
     support::assert_file(dest, "f", b"common overlay\n");
 }
 
@@ -95,65 +96,29 @@ case " $* " in *" commit -m overgit: initialise overlay "*) kill -KILL "$PPID"; 
 }
 
 #[test]
-fn pull_publishes_changes_to_symbolic_references_or_refuses_before_installing() {
+fn pull_refuses_dirty_uncommitted_base_file_unless_forced() {
     let pair = Pair::new();
-    Pair::commit(&pair.source, b"incoming\n", "incoming");
-    Pair::commit(&pair.destination, b"local\n", "local");
-    let dest = &pair.destination;
-    let head = cli_code(dest, "git rev-parse HEAD", 0).stdout;
-    cli_code(dest, "pull --no-rebase", 3);
-    fs::write(dest.join(".overgit/local/pull/tree/f"), b"resolved\n").unwrap();
-    cli_code(dest, "pull --git add f", 0);
-    cli_code(
-        dest,
-        "pull --git symbolic-ref refs/remotes/archive/primary refs/heads/main",
-        0,
+    std::fs::write(pair.source.join("unrelated"), b"overlay override\n").unwrap();
+    cli_code(&pair.source, "add unrelated", 0);
+    cli_code(&pair.source, "commit -m 'override unrelated'", 0);
+
+    // Dirty uncommitted base edit on destination blocks pull without --force.
+    std::fs::write(pair.destination.join("unrelated"), b"dirty local edit\n").unwrap();
+    let head = cli_code(&pair.destination, "git rev-parse HEAD", 0).stdout;
+    let refused = cli_code(&pair.destination, "pull --ff-only", 1);
+    assert!(
+        refused.stderr_text().contains("uncommitted changes"),
+        "{}",
+        refused.stderr_text()
     );
-    cli_code(
-        dest,
-        "pull --git symbolic-ref refs/remotes/archive/HEAD refs/remotes/archive/primary",
-        0,
-    );
-    cli_code(
-        dest,
-        "pull --git symbolic-ref refs/remotes/future/HEAD refs/remotes/future/main",
-        0,
-    );
-    cli_code(dest, "pull --continue", 1);
-    assert_eq!(cli_code(dest, "git rev-parse HEAD", 0).stdout, head);
     assert_eq!(
-        cli_code(
-            dest,
-            "pull --git symbolic-ref --no-recurse refs/remotes/future/HEAD",
-            0
-        )
-        .stdout,
-        b"refs/remotes/future/main\n"
+        cli_code(&pair.destination, "git rev-parse HEAD", 0).stdout,
+        head
     );
-    cli_code(
-        dest,
-        "pull --git symbolic-ref --delete refs/remotes/future/HEAD",
-        0,
-    );
-    let installed = support::cli(dest, "pull --continue");
-    if installed.status.success() {
-        assert_eq!(
-            cli_code(
-                dest,
-                "git symbolic-ref --no-recurse refs/remotes/archive/HEAD",
-                0
-            )
-            .stdout,
-            b"refs/remotes/archive/primary\n"
-        );
-    } else {
-        assert!(
-            installed.stderr_text().contains("symbolic"),
-            "{}",
-            installed.stderr_text()
-        );
-        assert_eq!(cli_code(dest, "git rev-parse HEAD", 0).stdout, head);
-        support::assert_file(dest, "f", b"local\n");
-        cli_code(dest, "pull --abort", 0);
-    }
+    support::assert_file(&pair.destination, "unrelated", b"dirty local edit\n");
+
+    // With --force, pull overwrites directly with zero backups.
+    cli_code(&pair.destination, "pull --ff-only --force", 0);
+    support::assert_file(&pair.destination, "unrelated", b"overlay override\n");
+    assert!(!pair.destination.join(".overgit/local/backups").exists());
 }

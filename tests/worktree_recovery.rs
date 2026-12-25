@@ -1,12 +1,11 @@
 mod support;
 #[cfg(test)]
 mod tests {
-    use crate::support::contains_bytes;
     use crate::support::{Pair, cli_code as cli};
     use std::fs;
 
     #[test]
-    fn removal_preserves_pending_pull_and_aborted_recovery_backups() {
+    fn removal_refuses_pending_pull_and_ignores_legacy_backups() {
         let pair = Pair::new();
         let child = pair.temporary.path().join("child");
         cli(
@@ -26,22 +25,20 @@ mod tests {
             ],
             3,
         );
-        let unique = b"unique pending pull resolution\n";
-        let file = child.join(".overgit/local/pull/tree/only-copy");
-        fs::write(&file, unique).unwrap();
+        assert!(child.join(".overgit/local/pull.json").exists());
         let remove = ["worktree", "remove", child.to_str().unwrap()];
         cli(&pair.destination, &remove, 1);
-        assert_eq!(fs::read(&file).unwrap(), unique);
+        assert!(child.exists());
         cli(&child, "pull --abort", 0);
-        let backups = child.join(".overgit/local/backups");
-        assert!(contains_bytes(&backups, unique));
-        cli(&pair.destination, &remove, 1);
-        assert!(contains_bytes(&backups, unique));
-        cli(
-            &pair.destination,
-            &["worktree", "remove", "--force", child.to_str().unwrap()],
-            0,
-        );
+        assert!(!child.join(".overgit/local/backups").exists());
+        // Legacy backups directories never block worktree removal.
+        fs::create_dir_all(child.join(".overgit/local/backups/old")).unwrap();
+        fs::write(
+            child.join(".overgit/local/backups/old/content"),
+            b"legacy\n",
+        )
+        .unwrap();
+        cli(&pair.destination, &remove, 0);
         assert!(!child.exists());
     }
     #[test]

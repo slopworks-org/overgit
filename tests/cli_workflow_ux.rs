@@ -38,15 +38,20 @@ fn assert_no_overgit_hint(output: &Output, label: &str) {
 }
 
 #[test]
-fn base_pull_hints_singular_and_respects_quiet() {
-    let sandbox = Sandbox::new(&[("owned", b"base\n"), ("other", b"base other\n")]).initialized();
+fn base_pull_auto_syncs_clean_and_conflicted_and_respects_quiet() {
+    let sandbox = Sandbox::new(&[
+        ("owned", b"line 1\nline 2\nline 3\n"),
+        ("other", b"base other\n"),
+    ])
+    .initialized();
     let writer = attach_upstream(&sandbox);
     let control = sandbox.temporary.path().join("plain");
     git_ok(&writer, &["clone", ".", control.to_str().unwrap()]);
-    sandbox.commit_file("owned", b"overlay\n", "overlay");
+    sandbox.commit_file("owned", b"overlay 1\nline 2\nline 3\n", "overlay");
 
-    write(&writer, "owned", b"upstream 1\n");
-    commit_all(&writer, "upstream change");
+    // Clean 3-way merge auto-syncs and preserves exact Git stdout.
+    write(&writer, "owned", b"line 1\nline 2\nupstream 3\n");
+    commit_all(&writer, "clean upstream change");
     let expected = git_ok(&control, "pull");
 
     let output = sandbox.run("base pull");
@@ -54,16 +59,39 @@ fn base_pull_hints_singular_and_respects_quiet() {
     assert!(
         output
             .stderr_text()
-            .contains("overgit: upstream changed 1 owned path; run overgit sync to merge it."),
+            .contains("overgit: synced 1 owned path."),
         "{}",
         output.stderr_text()
     );
+    sandbox.assert_file("owned", b"overlay 1\nline 2\nupstream 3\n");
 
-    // A second owned path moving while quiet suppresses the hint entirely.
-    write(&writer, "owned", b"upstream 2\n");
-    commit_all(&writer, "upstream change 2");
+    // Quiet mode auto-syncs silently.
+    write(&writer, "owned", b"line 1\nline 2\nupstream 3b\n");
+    commit_all(&writer, "clean upstream change 2");
     let quiet = sandbox.run("-q base pull");
     assert_no_overgit_hint(&quiet, "-q base pull");
+    sandbox.assert_file("owned", b"overlay 1\nline 2\nupstream 3b\n");
+
+    // Conflicted upstream change exits 3 with resolve guidance on stderr.
+    write(
+        &writer,
+        "owned",
+        b"upstream conflict 1\nline 2\nupstream 3b\n",
+    );
+    commit_all(&writer, "conflicting upstream change");
+    let conflict = cli_code(&sandbox.root, "base pull", 3);
+    assert!(
+        conflict.stderr_text().contains("overgit resolve"),
+        "{}",
+        conflict.stderr_text()
+    );
+    assert!(
+        !conflict.stdout_text().contains("synced")
+            && !conflict.stdout_text().contains("sync aborted"),
+        "base pull must not leak overgit stdout: {}",
+        conflict.stdout_text()
+    );
+    sandbox.run("sync --abort");
 }
 
 #[test]
@@ -152,21 +180,20 @@ fn base_switch_reset_and_merge_hint_including_add_collision_and_quiet_on_return(
         reset_forward.stderr_text()
     );
 
-    // Merging topic into main emits the hint as well.
+    // Merging topic into main is an integration command and auto-syncs (exiting 3 on conflict/collision).
     sandbox.run("base switch main");
     sandbox.run(&["base", "reset", "--hard", &base_commit]);
-    let merged = sandbox.run("base merge --ff-only topic");
+    let merged = cli_code(root, "base merge --ff-only topic", 3);
     assert!(
-        merged
-            .stderr_text()
-            .contains("overgit: upstream changed 2 owned paths; run overgit sync to merge them."),
+        merged.stderr_text().contains("overgit resolve"),
         "{}",
         merged.stderr_text()
     );
+    sandbox.run("sync --abort");
 }
 
 #[test]
-fn base_rebase_continue_hints_after_conflict_resolution() {
+fn base_rebase_continue_auto_syncs_after_conflict_resolution() {
     let sandbox = Sandbox::new(&[("owned", b"base\n"), ("shared", b"line 1\n")]).initialized();
     let root = &sandbox.root;
     sandbox.commit_file("owned", b"overlay\n", "overlay");
@@ -196,15 +223,14 @@ fn base_rebase_continue_hints_after_conflict_resolution() {
 
     write(root, "shared", b"resolved shared\n");
     git_ok(root, "add shared");
-    let finished = sandbox.run("base -c core.editor=true rebase --continue");
+    let finished = cli_code(root, "base -c core.editor=true rebase --continue", 3);
     assert!(
-        finished
-            .stderr_text()
-            .contains("overgit: upstream changed 1 owned path; run overgit sync to merge it."),
+        finished.stderr_text().contains("overgit resolve"),
         "{}",
         finished.stderr_text()
     );
     assert!(!finished.stderr_text().contains("remains detached"));
+    sandbox.run("sync --abort");
 }
 
 #[test]
@@ -305,4 +331,161 @@ fn doctor_fix_upgrades_managed_hook_with_removed_apply_command() {
     assert!(refreshed.contains("attach >/dev/null"), "{refreshed}");
     assert!(!refreshed.contains("apply >/dev/null"), "{refreshed}");
     assert!(refreshed.contains("echo user-body"), "{refreshed}");
+}
+
+#[test]
+fn untrack_idempotent_add_post_subcommand_quiet_and_removed_sync_continue() {
+    let sandbox = Sandbox::new(&[("config.txt", b"base\n")]).initialized();
+
+    // `overgit restore` is removed and exits 2.
+    cli_code(&sandbox.root, "restore config.txt", 2);
+
+    // `overgit add` is idempotent without --force.
+    sandbox.write("config.txt", b"v1\n");
+    sandbox.run("add -q config.txt");
+    sandbox.write("config.txt", b"v2\n");
+    let restaged = sandbox.run("add config.txt");
+    assert!(
+        restaged.stdout_text().contains("owned \"config.txt\""),
+        "{}",
+        restaged.stdout_text()
+    );
+    assert_eq!(sandbox.overlay("show :config.txt"), b"v2\n");
+
+    // `overgit commit -qm` works cleanly with quiet output.
+    let commit = sandbox.run(&["commit", "-qm", "save v2"]);
+    assert!(commit.stdout.is_empty(), "{}", commit.stdout_text());
+
+    // `overgit diff --quiet` still forwards --quiet to Git (exit 1 on dirty diff, no stdout).
+    sandbox.write("config.txt", b"v3\n");
+    let diff = cli_code(&sandbox.root, "diff --quiet", 1);
+    assert!(diff.stdout.is_empty());
+
+    // Clean `overgit untrack` refuses dirty edits and succeeds with --force emitting "untracked".
+    cli_code(&sandbox.root, "untrack config.txt", 1);
+    let untracked = sandbox.run("untrack --force config.txt");
+    assert!(
+        untracked.stdout_text().contains("untracked \"config.txt\""),
+        "{}",
+        untracked.stdout_text()
+    );
+    sandbox.assert_file("config.txt", b"base\n");
+    assert!(!sandbox.root.join(".overgit/local/backups").exists());
+
+    // `overgit sync --continue` is removed and exits 2.
+    cli_code(&sandbox.root, "sync --continue", 2);
+}
+
+#[test]
+fn resolve_feedback_covers_adopt_conflict_remaining_count_and_completion() {
+    let sandbox = Sandbox::new(&[("a.txt", b"base\n")]).initialized();
+    sandbox.commit_file("a.txt", b"ours a\n", "a");
+    sandbox.commit_file("b.txt", b"ours b\n", "b");
+
+    sandbox.upstream(&[
+        ("a.txt", Some(b"theirs a\n")),
+        ("b.txt", Some(b"theirs b\n")),
+    ]);
+
+    cli_code(&sandbox.root, "sync", 3);
+
+    // `--adopt` conflict prints explicit guidance rather than staying silent.
+    let adopt = cli_code(&sandbox.root, "resolve --adopt b.txt", 3);
+    assert!(
+        adopt.stdout_text().contains("conflict in b.txt"),
+        "{}",
+        adopt.stdout_text()
+    );
+
+    // Resolving one path while another remains prints the remaining count (singular).
+    let partial = cli_code(&sandbox.root, "resolve --keep a.txt", 3);
+    assert!(
+        partial
+            .stdout_text()
+            .contains("resolved a.txt (1 pending path remaining)"),
+        "{}",
+        partial.stdout_text()
+    );
+
+    // Resolving the final path prints sync complete and exits 0.
+    sandbox.write("b.txt", b"merged b\n");
+    let done = sandbox.run("resolve b.txt");
+    assert!(
+        done.stdout_text().contains("resolved b.txt; sync complete"),
+        "{}",
+        done.stdout_text()
+    );
+    assert!(!sandbox.root.join(".overgit/local/sync.json").exists());
+}
+
+#[test]
+fn sync_force_overwrites_dirty_masked_file_without_backups() {
+    let sandbox = Sandbox::new(&[("rules/old.txt", b"old\n")]).initialized();
+    sandbox.run("rm rules");
+    sandbox.run("commit -m opaque");
+
+    sandbox.upstream(&[("rules/new.txt", Some(b"upstream\n"))]);
+    git_ok(
+        &sandbox.root,
+        "update-index --no-skip-worktree rules/new.txt",
+    );
+    sandbox.write("rules/new.txt", b"dirty local edit\n");
+
+    // Without --force, sync refuses to delete dirty file.
+    let refused = cli_code(&sandbox.root, "sync", 1);
+    assert!(
+        refused.stderr_text().contains("uncommitted changes"),
+        "{}",
+        refused.stderr_text()
+    );
+    sandbox.assert_file("rules/new.txt", b"dirty local edit\n");
+
+    // With --force, sync hides it directly with zero backups.
+    sandbox.run("sync --force");
+    assert!(!sandbox.root.join("rules/new.txt").exists());
+    assert!(!sandbox.root.join(".overgit/local/backups").exists());
+}
+
+#[test]
+fn status_is_compact_pluralized_hides_masks_without_all_and_avoids_duplicate_notices() {
+    let sandbox = Sandbox::new(&[
+        ("config.txt", b"base\n"),
+        ("rules/item.txt", b"rule\n"),
+        ("docs/SPEC.md", b"spec\n"),
+    ])
+    .initialized();
+    sandbox.commit_file("config.txt", b"mine\n", "own");
+    sandbox.run("rm rules");
+    sandbox.run("rm --pattern SPEC.md");
+    sandbox.run("commit -m masks");
+
+    // Clean status is 3 lines, hides opaque/pattern entries, and uses singular "1 base worktree".
+    let clean = sandbox.run("status").stdout_text().into_owned();
+    let lines: Vec<_> = clean.lines().collect();
+    assert_eq!(lines.len(), 3, "{clean}");
+    assert!(clean.contains("3 owned paths; 1 base worktree"), "{clean}");
+    assert!(!clean.contains("opaque"), "{clean}");
+    assert!(!clean.contains("pattern"), "{clean}");
+
+    // `--all` reveals opaque dirs, patterns, and unchanged files with readable labels.
+    let all = sandbox.run("status --all").stdout_text().into_owned();
+    assert!(all.contains("opaque   rules"), "{all}");
+    assert!(all.contains("pattern  SPEC.md"), "{all}");
+    assert!(all.contains("unchanged"), "{all}");
+    assert!(all.contains("config.txt"), "{all}");
+
+    // Modified file shows readable "modified" label, not cryptic ". M same".
+    sandbox.write("config.txt", b"edited\n");
+    let dirty = sandbox.run("status").stdout_text().into_owned();
+    assert!(dirty.contains("modified"), "{dirty}");
+    assert!(!dirty.contains(". M"), "{dirty}");
+
+    // During pending sync, status shows sync notice once (never duplicated from doctor).
+    sandbox.upstream(&[("config.txt", Some(b"upstream\n"))]);
+    cli_code(&sandbox.root, "sync", 3);
+    let pending = sandbox.run("status").stdout_text().into_owned();
+    assert_eq!(pending.matches("sync in progress").count(), 1, "{pending}");
+    assert!(!pending.contains("sync-in-progress"), "{pending}");
+    assert!(!pending.contains("sync --continue"), "{pending}");
+    sandbox.run("sync --abort");
 }

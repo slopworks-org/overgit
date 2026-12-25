@@ -101,7 +101,7 @@ fn all_single_leaf_ownership_layouts_round_trip_through_detach_and_release() {
                         repo.cli("attach --dry-run", 4);
                     }
                 }
-                repo.run("restore --all");
+                repo.run("untrack --all");
                 assert_eq!(manifest(&repo.root), json!({"version":2, "entries":{}}));
                 assert_eq!(repo.git("write-tree"), base_tree);
                 repo.assert_file("dir/anchor", b"anchor");

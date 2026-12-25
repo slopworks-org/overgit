@@ -75,34 +75,15 @@ fn files(dir: &Path) -> Vec<(std::path::PathBuf, u32, Vec<u8>)> {
     result
 }
 
-fn snapshot(repo: &Sandbox, out: &mut Observation) -> Vec<(std::path::PathBuf, u32, Vec<u8>)> {
+fn snapshot(repo: &Sandbox) -> Vec<(std::path::PathBuf, u32, Vec<u8>)> {
     let mut result = files(&repo.root);
-    let backups = repo.root.join(".overgit/local/backups");
-    if let Ok(entries) = fs::read_dir(backups) {
-        for entry in entries {
-            let path = entry.unwrap().path();
-            let id = path.file_name().unwrap().to_str().unwrap();
-            assert!(id.starts_with("rescue-"));
-            let label = format!("rescue({})", fs::read_to_string(path.join("path")).unwrap());
-            let stderr = String::from_utf8(std::mem::take(&mut out.stderr)).unwrap();
-            out.stderr = stderr.replace(id, &label).into_bytes();
-            for (p, _, _) in &mut result {
-                if let Ok(rest) = p.strip_prefix(&path) {
-                    *p = path.with_file_name(&label).join(rest);
-                }
-            }
-        }
-    }
     for (p, _, data) in &mut result {
-        let field = match p.file_name().and_then(|v| v.to_str()) {
-            Some("detached.json") => "started_unix_secs",
-            Some("recovery.json") => "timestamp_unix",
-            _ => continue,
-        };
-        let mut value: serde_json::Value = serde_json::from_slice(data).unwrap();
-        assert!(value[field].is_u64());
-        value[field] = 0.into();
-        *data = serde_json::to_vec(&value).unwrap();
+        if p.file_name().and_then(|v| v.to_str()) == Some("detached.json") {
+            let mut value: serde_json::Value = serde_json::from_slice(data).unwrap();
+            assert!(value["started_unix_secs"].is_u64());
+            value["started_unix_secs"] = 0.into();
+            *data = serde_json::to_vec(&value).unwrap();
+        }
     }
     result.sort();
     result
@@ -156,11 +137,11 @@ fn replay_workflow() {
             (&["status", "--porcelain"], 0),
             (&["doctor", "--porcelain"], 0),
             (&["add", ".git/config"], 1),
-            (&["restore", "--keep-file", "private"], 0),
+            (&["untrack", "--keep-file", "private"], 0),
         ] {
-            let mut out = observe(&repo, cli, args);
+            let out = observe(&repo, cli, args);
             assert_eq!(out.code, Some(code), "{args:?}: {out:?}");
-            let state = snapshot(&repo, &mut out);
+            let state = snapshot(&repo);
             outcomes.push((
                 out,
                 state,
@@ -400,13 +381,13 @@ fn apply_repairs_and_rescues_after_a_clean_prefix() {
                 .arg(&repo.root),
             0,
         );
-        let mut out = observe(&repo, cli, &["attach"]);
+        let out = observe(&repo, cli, &["attach", "--force"]);
         assert_eq!(out.code, Some(0), "{out:?}");
         for i in 17..20 {
             repo.assert_file(&format!("owned/f{i:02}"), format!("saved {i}\n").as_bytes());
         }
-        repo.assert_backups(&[b"private edit\0\xff"]);
-        let state = snapshot(&repo, &mut out);
+        assert!(!repo.root.join(".overgit/local/backups").exists());
+        let state = snapshot(&repo);
         let observed = (
             out,
             state,

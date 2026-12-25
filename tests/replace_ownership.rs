@@ -144,37 +144,24 @@ fn force_switching_and_preserving_replace_across_override_whiteout_and_opaque_di
         "override"
     );
 
-    // Without --force, add --replace skips and hints to switch with --force.
-    let skipped = sandbox
-        .run("add --replace ov.txt")
-        .stdout_text()
-        .into_owned();
-    assert!(
-        skipped.contains("already owned") && skipped.contains("replace"),
-        "{skipped}"
-    );
-    assert_eq!(
-        manifest(&sandbox.root)["entries"]["ov.txt"]["kind"],
-        "override"
-    );
-
-    // With --force --replace, switch override -> replace and drop base bytes.
-    sandbox.run("add --replace --force ov.txt");
+    // add --replace switches override -> replace idempotently without --force.
+    sandbox.run("add --replace ov.txt");
     let mf = manifest(&sandbox.root);
     assert_eq!(mf["entries"]["ov.txt"]["kind"], "replace");
     assert!(mf["entries"]["ov.txt"]["base"].is_null());
 
-    // add --force WITHOUT --replace preserves replace mode.
+    // Plain add WITHOUT --replace preserves replace mode and restages.
     sandbox.write("ov.txt", b"ov overlay v2\n");
-    sandbox.run("add --force ov.txt");
+    sandbox.run("add ov.txt");
     let mf = manifest(&sandbox.root);
     assert_eq!(mf["entries"]["ov.txt"]["kind"], "replace");
     assert!(mf["entries"]["ov.txt"]["base"].is_null());
+    assert_eq!(sandbox.overlay("show :ov.txt"), b"ov overlay v2\n");
 
-    // Single-file whiteout -> recreate -> add --replace --force -> replace.
+    // Single-file whiteout -> recreate -> add --replace -> replace.
     sandbox.run("rm wo.txt");
     sandbox.write("wo.txt", b"wo replaced\n");
-    sandbox.run("add --replace --force wo.txt");
+    sandbox.run("add --replace wo.txt");
     let mf = manifest(&sandbox.root);
     assert_eq!(mf["entries"]["wo.txt"]["kind"], "replace");
     assert!(mf["entries"]["wo.txt"]["base"].is_null());
@@ -430,19 +417,19 @@ fn doctor_status_and_base_pull_exclude_replace_entries() {
     sandbox.assert_file("rules/masked.txt", b"masked mine\n");
     sandbox.assert_file("docs/SPEC.md", b"my spec\n");
 
-    // Upstream modifies BOTH rep.txt and ov.txt -> hint counts only ov.txt (1 owned path).
+    // Upstream modifies BOTH rep.txt and ov.txt -> base pull auto-syncs ov.txt (conflict -> exit 3),
+    // leaving rep.txt untouched.
     write(&writer, "rep.txt", b"rep upstream 2\n");
     write(&writer, "ov.txt", b"ov upstream 1\n");
     commit_all(&writer, "upstream both");
-    let pull_both = sandbox.run("base pull");
+    let pull_both = cli_code(&sandbox.root, "base pull", 3);
     assert!(
-        pull_both
-            .stderr_text()
-            .contains("overgit: upstream changed 1 owned path; run overgit sync to merge it."),
+        pull_both.stderr_text().contains("overgit resolve"),
         "{}",
         pull_both.stderr_text()
     );
     sandbox.assert_file("rep.txt", b"rep mine\n");
+    sandbox.run("sync --abort");
 }
 
 #[test]
@@ -464,8 +451,10 @@ fn data_safety_detach_restore_recovery_pull_and_manifest_validation() {
     sandbox.assert_file("rep.txt", b"replace v1 dirty\n");
     sandbox.clean_base();
 
-    // restore --force backs up uncommitted edits and returns file to base.
-    sandbox.run("restore --force rep.txt");
+    // untrack refuses unstaged edits without --force and returns file to base with --force without backups.
+    sandbox.write("rep.txt", b"replace v1 unstaged\n");
+    sandbox.cli("untrack rep.txt", 1);
+    sandbox.run("untrack --force rep.txt");
     sandbox.assert_file("rep.txt", b"base v1\n");
     assert!(
         !manifest(&sandbox.root)["entries"]
@@ -475,7 +464,7 @@ fn data_safety_detach_restore_recovery_pull_and_manifest_validation() {
     );
     let flags = String::from_utf8(sandbox.git("ls-files -v -- rep.txt")).unwrap();
     assert!(!flags.starts_with('S'), "{flags}");
-    sandbox.assert_backups(&[b"replace v1 dirty\n"]);
+    assert!(!sandbox.root.join(".overgit/local/backups").exists());
 
     // Clone into a second checkout and pull a new replace entry cleanly.
     let other = sandbox.clone_overlay(&remote);
@@ -510,15 +499,9 @@ fn data_safety_detach_restore_recovery_pull_and_manifest_validation() {
     assert!(q_entry["base"].is_object());
     pull_sb.run("doctor");
 
-    // recovery restore works onto a replace path.
-    let list = sandbox.run("recovery list --porcelain").json();
-    let backup_id = list["entries"][0]["id"].as_str().unwrap().to_owned();
+    // Re-add rep.txt as replace and verify corrupted manifest with kind: "replace" and non-null base is rejected by doctor.
     cli_code(&sandbox.root, &["add", "--replace", "rep.txt"], 0);
     sandbox.run(&["commit", "-m", "re-add replace"]);
-    sandbox.run(&["recovery", "restore", &backup_id]);
-    sandbox.assert_file("rep.txt", b"replace v1 dirty\n");
-
-    // Corrupted manifest with kind: "replace" and non-null base is rejected by doctor.
     let mut bad = manifest(&sandbox.root);
     bad["entries"]["rep.txt"]["base"] = serde_json::json!({
         "mode": "100644",
@@ -549,8 +532,7 @@ fn base_pull_deletion_of_replace_hints_excludes_and_syncs_to_add() {
 
     let pull = sandbox.run("base pull");
     assert!(
-        pull.stderr_text()
-            .contains("overgit: upstream changed 1 owned path; run overgit sync to merge it."),
+        pull.stderr_text().contains("overgit: synced 1 owned path."),
         "{}",
         pull.stderr_text()
     );
@@ -563,8 +545,6 @@ fn base_pull_deletion_of_replace_hints_excludes_and_syncs_to_add() {
         doc.as_array().unwrap().is_empty(),
         "expected no doctor warnings: {doc}"
     );
-
-    sandbox.run("sync");
     let mf = manifest(&sandbox.root);
     assert_eq!(mf["entries"]["rep.txt"]["kind"], "add");
     assert!(mf["entries"]["rep.txt"]["base"].is_null());
@@ -651,14 +631,15 @@ fn upstream_deleted_replace_preserves_edits_and_supports_rm_and_restore() {
     rm_sb.run("doctor");
     rm_sb.run("sync");
 
-    // 3. restore --force on an upstream-deleted replace file before sync.
+    // 3. untrack --force on an upstream-deleted replace file before sync.
     let res_sb = Sandbox::new(&[("res.txt", b"base\n")]).initialized();
     res_sb.write("res.txt", b"replace res\n");
     res_sb.run("add --replace res.txt");
     res_sb.run(&["commit", "-m", "replace res"]);
-    res_sb.write("res.txt", b"dirty res\n");
     res_sb.upstream(&[("res.txt", None)]);
-    res_sb.run("restore --force res.txt");
+    res_sb.write("res.txt", b"dirty res\n");
+    res_sb.cli("untrack res.txt", 1);
+    res_sb.run("untrack --force res.txt");
     assert!(!res_sb.root.join("res.txt").exists());
     assert!(
         !manifest(&res_sb.root)["entries"]
@@ -666,7 +647,7 @@ fn upstream_deleted_replace_preserves_edits_and_supports_rm_and_restore() {
             .unwrap()
             .contains_key("res.txt")
     );
-    res_sb.assert_backups(&[b"dirty res\n"]);
+    assert!(!res_sb.root.join(".overgit/local/backups").exists());
     res_sb.clean_base();
     res_sb.run("doctor");
     res_sb.run("sync");
@@ -907,24 +888,16 @@ fn switch_replace_to_override_flag_conflicts_and_untracked_add_hint() {
     // Mutual exclusion of --replace and --override is rejected by CLI (clap exit code 2).
     sandbox.cli("add --replace --override rep.txt", 2);
 
-    // Existing untracked Add with --replace without --force prints normal restage hint.
-    let untracked_replace = sandbox
-        .run("add --replace notes.txt")
-        .stdout_text()
-        .into_owned();
-    assert!(
-        untracked_replace.contains("already owned \"notes.txt\"; use --force to restage")
-            && !untracked_replace.contains("switch to replace"),
-        "{untracked_replace}"
+    // Existing untracked Add with --replace / --override restages idempotently without --force.
+    sandbox.run("add --replace notes.txt");
+    assert_eq!(
+        manifest(&sandbox.root)["entries"]["notes.txt"]["kind"],
+        "add"
     );
-    let untracked_override = sandbox
-        .run("add --override notes.txt")
-        .stdout_text()
-        .into_owned();
-    assert!(
-        untracked_override.contains("already owned \"notes.txt\"; use --force to restage")
-            && !untracked_override.contains("switch to override"),
-        "{untracked_override}"
+    sandbox.run("add --override notes.txt");
+    assert_eq!(
+        manifest(&sandbox.root)["entries"]["notes.txt"]["kind"],
+        "add"
     );
 
     // Upstream advances while rep.txt is still replace.
@@ -936,22 +909,8 @@ fn switch_replace_to_override_flag_conflicts_and_untracked_add_hint() {
         "replace"
     );
 
-    // Without --force, add --override skips and hints to switch to override.
-    let skipped = sandbox
-        .run("add --override rep.txt")
-        .stdout_text()
-        .into_owned();
-    assert!(
-        skipped.contains("already owned \"rep.txt\"; use --force to restage or switch to override"),
-        "{skipped}"
-    );
-    assert_eq!(
-        manifest(&sandbox.root)["entries"]["rep.txt"]["kind"],
-        "replace"
-    );
-
-    // With --override --force, switch back to override against the CURRENT base (v2).
-    sandbox.run("add --override --force rep.txt");
+    // add --override switches back to override against the CURRENT base (v2) without requiring --force.
+    sandbox.run("add --override rep.txt");
     sandbox.run(&["commit", "-m", "switch back to override"]);
     let mf = manifest(&sandbox.root);
     assert_eq!(mf["entries"]["rep.txt"]["kind"], "override");

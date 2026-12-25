@@ -442,6 +442,7 @@ pub fn clone_overlay(
     let _lock = repo.lock()?;
     repo.assert_idle()?;
     repo.assert_no_sync()?;
+    repo.assert_no_pull()?;
     crate::mutation::assert_clear(&repo)?;
     ensure!(
         !repo.detached(),
@@ -829,7 +830,11 @@ pub fn worktree_list(repo: &Repo) -> Result<i32> {
                 .unwrap_or_else(|error| format!("unavailable ({error})"));
             let owned = child.manifest().map_or_else(
                 |_| "invalid manifest".into(),
-                |manifest| format!("{} paths", manifest.entries.len()),
+                |manifest| {
+                    let count = manifest.entries.len();
+                    let noun = if count == 1 { "path" } else { "paths" };
+                    format!("{count} {noun}")
+                },
             );
             format!(
                 "overlay {overlay_branch}, {owned}{}",
@@ -867,17 +872,13 @@ pub fn worktree_remove(repo: &Repo, path: &Path, force: bool) -> Result<i32> {
     let child = Repo::discover(&target)?;
     if !force {
         crate::mutation::assert_clear(&child)?;
-        let pull = child.local("pull");
+        let pull = child.local("pull.json");
+        let pull_install = child.local("pull-install.json");
         ensure_not_symlink(&pull)?;
+        ensure_not_symlink(&pull_install)?;
         ensure!(
-            !pull.try_exists()?,
-            "target has a pending pull; complete it or preserve its isolated work before removal"
-        );
-        let backups = child.local("backups");
-        ensure_not_symlink(&backups)?;
-        ensure!(
-            !backups.try_exists()? || fs::read_dir(&backups)?.next().transpose()?.is_none(),
-            "target has recovery backups; move them outside the worktree before removal or use --force to discard them"
+            !pull.try_exists()? && !pull_install.try_exists()?,
+            "target has a pending pull; continue or abort it before removal, or use --force"
         );
     }
     if child.overlay_dir().exists() {

@@ -253,10 +253,6 @@ impl Sandbox {
         assert!(!out.status.success(), "unexpected success for {cmd:?}");
         out
     }
-    pub fn recovery(&self, action: &str, id: &str, options: impl Arguments, code: i32) -> Output {
-        let mut command = self.command(OVERGIT);
-        checked(options.append(command.args(["recovery", action, id])), code)
-    }
     pub fn write(&self, path: &str, data: &[u8]) {
         write(&self.root, path, data);
     }
@@ -316,16 +312,6 @@ impl Sandbox {
             self.git("ls-files -v -z"),
             self.overlay("ls-files --stage -z"),
         ]
-    }
-    #[track_caller]
-    pub fn assert_backups(&self, expected: &[&[u8]]) {
-        let contents = backup_contents(&self.root.join(".overgit/local/backups"), Some("content"));
-        for bytes in expected {
-            assert!(
-                contents.iter().any(|value| value == bytes),
-                "missing saved bytes {bytes:?}"
-            );
-        }
     }
     pub fn clean_base(&self) {
         assert!(
@@ -409,33 +395,6 @@ pub fn assert_file(root: &Path, name: &str, expected: &[u8]) {
         root.display()
     );
 }
-pub fn backup_contents(directory: &Path, file_name: Option<&str>) -> Vec<Vec<u8>> {
-    if !directory.exists() {
-        return Vec::new();
-    }
-    let mut output = Vec::new();
-    for entry in fs::read_dir(directory).unwrap() {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            output.extend(backup_contents(&path, file_name));
-        } else if file_name.is_none_or(|name| path.file_name().is_some_and(|file| file == name)) {
-            output.push(fs::read(path).unwrap());
-        }
-    }
-    output
-}
-
-pub fn contains_bytes(directory: &Path, expected: &[u8]) -> bool {
-    fs::read_dir(directory).unwrap().any(|entry| {
-        let path = entry.unwrap().path();
-        if path.is_dir() {
-            contains_bytes(&path, expected)
-        } else {
-            fs::read(path).unwrap() == expected
-        }
-    })
-}
-
 pub fn manifest(root: &Path) -> serde_json::Value {
     serde_json::from_slice(&content(root, ".overgit/manifest.json")).unwrap()
 }

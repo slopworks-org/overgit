@@ -122,15 +122,16 @@ fi"#;
         sandbox.run("attach");
         assert!(!sandbox.root.join("f").exists());
 
-        // Unexpected modified content still requires --force and is rescued.
+        // Unexpected modified content still requires --force and creates no backups.
         sandbox.write("f", b"unsaved draft\n");
         let rejected = sandbox.cli("detach", 1);
         assert!(
-            rejected.stderr_text().contains("unexpected content"),
+            rejected.stderr_text().contains("uncommitted changes"),
             "stderr: {}",
             rejected.stderr_text()
         );
         sandbox.run("detach --force");
         sandbox.assert_file("f", b"base\n");
+        assert!(!sandbox.root.join(".overgit/local/backups").exists());
     }
 }

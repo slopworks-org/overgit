@@ -217,11 +217,6 @@ fn restore_shared_index(repo: &Repo, shared: Option<&SharedIndex>) -> Result<()>
         .context("index has no parent")?
         .join(&shared.name);
     crate::repo::ensure_not_symlink(&path)?;
-    if let Ok(bytes) = fs::read(&path)
-        && bytes != shared.snapshot.data
-    {
-        repo.rescue(&shared.name, &Snapshot::regular(bytes))?;
-    }
     atomic_write(&path, &shared.snapshot.data)
 }
 
@@ -459,13 +454,55 @@ impl IndexEdit {
     }
 }
 
-pub fn run(repo: &Repo, only: &[String], style: &str, dry_run: bool) -> Result<i32> {
+#[derive(Clone, Copy)]
+enum OutputMode {
+    Normal,
+    BaseAuto { quiet: bool },
+}
+
+impl OutputMode {
+    fn is_base_auto(self) -> bool {
+        matches!(self, Self::BaseAuto { .. })
+    }
+
+    fn emit_stderr(self) -> bool {
+        match self {
+            Self::Normal => true,
+            Self::BaseAuto { quiet } => !quiet,
+        }
+    }
+}
+
+pub fn run(repo: &Repo, only: &[String], style: &str, dry_run: bool, force: bool) -> Result<i32> {
+    run_with_mode(repo, only, style, dry_run, force, OutputMode::Normal)
+}
+
+pub fn run_auto(repo: &Repo, quiet: bool) -> Result<i32> {
+    run_with_mode(
+        repo,
+        &[],
+        "merge",
+        false,
+        false,
+        OutputMode::BaseAuto { quiet },
+    )
+}
+
+fn run_with_mode(
+    repo: &Repo,
+    only: &[String],
+    style: &str,
+    dry_run: bool,
+    force: bool,
+    mode: OutputMode,
+) -> Result<i32> {
+    repo.assert_no_pull()?;
     if dry_run && let Some(state) = read_state(repo)? {
         return preview_pending(&state, only);
     }
     repo.assert_no_sync()?;
     if dry_run {
-        return execute(repo, only, style, None);
+        return execute(repo, only, style, None, force, mode);
     }
     let index = repo.index_path(true)?;
     let edit = match IndexEdit::new(&index) {
@@ -486,11 +523,13 @@ pub fn run(repo: &Repo, only: &[String], style: &str, dry_run: bool) -> Result<i
         only,
         style,
         Some(&edit),
+        force,
+        mode,
     );
     drop(refs);
     drop(edit);
     match result {
-        Err(error) if repo.local("sync.json").exists() => match abort(repo) {
+        Err(error) if repo.local("sync.json").exists() => match abort_inner(repo, false) {
             Ok(_) => Err(error.context("sync failed and was rolled back")),
             Err(rollback) => Err(error.context(format!(
                 "sync failed and rollback was incomplete ({rollback:#}); run overgit sync --abort after removing the obstruction"
@@ -500,7 +539,14 @@ pub fn run(repo: &Repo, only: &[String], style: &str, dry_run: bool) -> Result<i
     }
 }
 
-fn execute(repo: &Repo, only: &[String], style: &str, index: Option<&IndexEdit>) -> Result<i32> {
+fn execute(
+    repo: &Repo,
+    only: &[String],
+    style: &str,
+    index: Option<&IndexEdit>,
+    force: bool,
+    mode: OutputMode,
+) -> Result<i32> {
     let dry_run = index.is_none();
     let plans = plans(repo, only, style)?;
     let mut changed = false;
@@ -510,7 +556,7 @@ fn execute(repo: &Repo, only: &[String], style: &str, index: Option<&IndexEdit>)
             Action::None => continue,
             Action::Missing => {
                 missing = true;
-                if !dry_run {
+                if !dry_run && mode.emit_stderr() {
                     crate::format::eprintln_labeled(
                         "",
                         "warning:",
@@ -536,10 +582,12 @@ fn execute(repo: &Repo, only: &[String], style: &str, index: Option<&IndexEdit>)
         if missing {
             return Ok(4);
         }
-        crate::say!("already up to date");
+        if !mode.is_base_auto() {
+            crate::say!("already up to date");
+        }
         return Ok(0);
     }
-    let code = apply_plans(repo, plans, index)?;
+    let code = apply_plans(repo, plans, index, force, mode)?;
     Ok(if code == 0 && missing { 4 } else { code })
 }
 
@@ -580,9 +628,33 @@ pub(crate) fn is_interrupted(repo: &Repo) -> bool {
         .is_some_and(|state| state["completed"] == false)
 }
 
-fn apply_plans(repo: &Repo, plan: Plan, index: &IndexEdit) -> Result<i32> {
+fn apply_plans(
+    repo: &Repo,
+    plan: Plan,
+    index: &IndexEdit,
+    force: bool,
+    mode: OutputMode,
+) -> Result<i32> {
     let manifest = repo.manifest()?;
     let repo = &repo.with_layout(plan.work.keys().chain(manifest.entries.keys()));
+    // Check dirty uncommitted content before writing sync state or touching disk.
+    for (path, action) in &plan.actions {
+        let before = plan.work.get(path).and_then(Option::as_ref);
+        let check_unmerged_delete = matches!(
+            action,
+            Action::Hide | Action::Drop | Action::Update(_, None)
+        );
+        if check_unmerged_delete
+            && let Some(current) = before
+            && !force
+        {
+            let base = repo.indexed(path, false)?;
+            ensure!(
+                repo.is_clean_work(path, current, base.as_ref(), false)?,
+                "uncommitted changes at {path:?}; commit them or use --force to overwrite"
+            );
+        }
+    }
     let mut state = original_state(repo, plan.work)?;
     for (path, action) in &plan.actions {
         if let Action::Pending(pending, _) = action {
@@ -590,7 +662,27 @@ fn apply_plans(repo: &Repo, plan: Plan, index: &IndexEdit) -> Result<i32> {
         }
     }
     save_state(repo, &state)?;
-    apply_plans_inner(repo, plan.actions, &mut state, index)
+    apply_plans_inner(repo, plan.actions, &mut state, index, force, mode)
+}
+
+fn pending_hint(path: &str, situation: &Situation) -> String {
+    match situation {
+        Situation::Conflict => format!(
+            "edit markers, then run overgit resolve {path:?}, or run overgit resolve --keep {path:?}, overgit resolve --replace {path:?}, or overgit resolve --take-upstream {path:?}"
+        ),
+        Situation::Binary => format!(
+            "run overgit resolve --keep {path:?} or overgit resolve --take-upstream {path:?} (or --replace to ignore future upstream changes)"
+        ),
+        Situation::Deleted => format!(
+            "run overgit resolve --keep {path:?} or overgit resolve --take-upstream {path:?}"
+        ),
+        Situation::Collision => format!(
+            "run overgit resolve --adopt {path:?} or overgit resolve --take-upstream {path:?} (or --replace to ignore future upstream changes)"
+        ),
+        Situation::Whiteout => format!(
+            "run overgit resolve --keep {path:?}, or inspect with overgit sync --inspect {path:?}"
+        ),
+    }
 }
 
 fn apply_plans_inner(
@@ -598,6 +690,8 @@ fn apply_plans_inner(
     actions: Vec<(String, Action)>,
     state: &mut State,
     index: &IndexEdit,
+    force: bool,
+    mode: OutputMode,
 ) -> Result<i32> {
     let mut manifest = repo.manifest()?;
     let update_manifest = actions.iter().any(|(_, action)| {
@@ -612,6 +706,7 @@ fn apply_plans_inner(
             .filter_map(|(path, action)| matches!(action, Action::Hide).then_some(path.as_str())),
         true,
     )?;
+    let mut synced_explicit = 0usize;
     for (path, action) in actions {
         let before = &state.work[&path];
         match action {
@@ -619,58 +714,48 @@ fn apply_plans_inner(
             Action::Hide => {
                 if before.is_some() {
                     let base = repo.indexed(&path, false)?;
-                    repo.replace_managed(&manifest, &path, None, base.as_ref(), false)?;
+                    repo.replace_managed(&manifest, &path, None, base.as_ref(), force)?;
                 }
-                crate::say!("hid {path:?}");
+                if !mode.is_base_auto() {
+                    crate::say!("hid {path:?}");
+                }
             }
             Action::Drop => {
-                let staged = repo.rescue_staged(&path, None)?;
                 manifest.entries.remove(&path);
                 repo.unstage_path(&path)?;
                 repo.skip(&path, false)?;
-                repo.replace(&path, None, staged.as_ref(), false)?;
+                repo.replace(&path, None, None, force)?;
+                synced_explicit += 1;
             }
             Action::Update(entry, value) => {
-                let staged = repo.rescue_staged(&path, value.as_ref())?;
                 repo.skip(&path, true)?;
                 if let Some(value) = &value {
                     repo.stage(&path, value)?;
+                    repo.replace(&path, Some(value), before.as_ref(), force)?;
                 } else {
                     repo.unstage_path(&path)?;
+                    repo.replace(&path, None, None, force)?;
                 }
-                repo.replace(&path, value.as_ref(), staged.as_ref(), false)?;
                 manifest.entries.insert(path.clone(), entry);
-                crate::say!("synced {path:?}");
+                synced_explicit += 1;
+                if !mode.is_base_auto() {
+                    crate::say!("synced {path:?}");
+                }
             }
             Action::Pending(pending, markers) => {
                 repo.skip(&path, true)?;
                 if let Some(markers) = markers {
-                    let staged = repo.indexed(&path, true)?;
-                    repo.replace(&path, Some(&markers), staged.as_ref(), false)?;
+                    repo.replace(&path, Some(&markers), before.as_ref(), force)?;
                 }
-                let action_hint = match pending.situation {
-                    Situation::Conflict => format!(
-                        "edit markers, then run overgit resolve {path:?}, or run overgit resolve --keep {path:?}, overgit resolve --replace {path:?}, or overgit resolve --take-upstream {path:?}; then run overgit sync --continue"
-                    ),
-                    Situation::Binary => format!(
-                        "run overgit resolve --keep {path:?} or overgit resolve --take-upstream {path:?} (or --replace to ignore future upstream changes); then run overgit sync --continue"
-                    ),
-                    Situation::Deleted => format!(
-                        "run overgit resolve --keep {path:?} or overgit resolve --take-upstream {path:?}; then run overgit sync --continue"
-                    ),
-                    Situation::Collision => format!(
-                        "run overgit resolve --adopt {path:?} or overgit resolve --take-upstream {path:?} (or --replace to ignore future upstream changes); then run overgit sync --continue"
-                    ),
-                    Situation::Whiteout => format!(
-                        "run overgit resolve --keep {path:?}, or inspect with overgit sync --inspect {path:?}; then run overgit sync --continue"
-                    ),
-                };
-                crate::format::eprintln_labeled(
-                    "",
-                    "warning:",
-                    crate::format::Style::Warning,
-                    &format!("decision pending {path:?}  {action_hint}"),
-                );
+                if mode.emit_stderr() {
+                    let action_hint = pending_hint(&path, &pending.situation);
+                    crate::format::eprintln_labeled(
+                        "",
+                        "warning:",
+                        crate::format::Style::Warning,
+                        &format!("decision pending {path:?}  {action_hint}"),
+                    );
+                }
             }
         }
     }
@@ -680,6 +765,19 @@ fn apply_plans_inner(
     }
     if state.pending.is_empty() {
         finish(repo)?;
+        if mode.is_base_auto() && mode.emit_stderr() && synced_explicit > 0 {
+            let noun = if synced_explicit == 1 {
+                "path"
+            } else {
+                "paths"
+            };
+            crate::format::eprintln_labeled(
+                "",
+                "overgit:",
+                crate::format::Style::Info,
+                &format!("synced {synced_explicit} owned {noun}."),
+            );
+        }
         Ok(0)
     } else {
         crate::ops::excludes(repo)?;
@@ -689,28 +787,12 @@ fn apply_plans_inner(
     }
 }
 
-pub fn continue_sync(repo: &Repo) -> Result<i32> {
-    let Some(state) = read_state(repo)? else {
-        crate::say!("sync is already finished");
-        return Ok(0);
-    };
-    let _refs = repo.hold_overlay_head()?;
-    state.check_checkout(repo)?;
-    ensure!(
-        state.completed,
-        "sync was interrupted before applying every path; run overgit sync --abort and retry"
-    );
-    if !state.pending.is_empty() {
-        for path in state.pending.keys() {
-            eprintln!("still pending {path:?}");
-        }
-        return Ok(3);
-    }
-    finish(repo)?;
-    Ok(0)
+pub fn abort(repo: &Repo) -> Result<i32> {
+    abort_inner(repo, true)
 }
 
-pub fn abort(repo: &Repo) -> Result<i32> {
+fn abort_inner(repo: &Repo, announce: bool) -> Result<i32> {
+    repo.assert_no_pull()?;
     let state = read_state(repo)?.context("no sync is in progress")?;
     if state.unapplied {
         fs::remove_file(repo.local("sync.json"))?;
@@ -730,8 +812,10 @@ pub fn abort(repo: &Repo) -> Result<i32> {
         );
     }
     restore_shared_index(repo, state.shared_index.as_ref())?;
-    let current: BTreeMap<_, _> = repo.overlay_snapshots(true)?.collect::<Result<_>>()?;
-    repo.restore_objects(&state.indexed, current.into_iter().map(Ok))?;
+    for entry in repo.overlay_snapshots(true)? {
+        entry?;
+    }
+    repo.restore_objects(&state.indexed)?;
     crate::mutation::restore_checkout(
         repo,
         &index,
@@ -748,7 +832,9 @@ pub fn abort(repo: &Repo) -> Result<i32> {
         Some(&base_guard),
     )?;
     finish(repo)?;
-    crate::say!("sync aborted");
+    if announce {
+        crate::say!("sync aborted");
+    }
     Ok(0)
 }
 
@@ -813,24 +899,6 @@ fn resolved(
     }
 }
 
-fn rescue_resolution(
-    repo: &Repo,
-    path: &str,
-    pending: &Pending,
-    value: Option<&Snapshot>,
-    staged: Option<&Snapshot>,
-) -> Result<()> {
-    let current = repo.work(path)?;
-    if Some(&pending.ours) != value
-        && Some(&pending.ours) != staged
-        && current.as_ref() != Some(&pending.ours)
-        && !repo.is_committed(path, &pending.ours)?
-    {
-        repo.rescue(path, &pending.ours)?;
-    }
-    Ok(())
-}
-
 fn resolution_state(repo: &Repo, paths: &[String], decision: Option<&str>) -> Result<State> {
     let existing = read_state(repo)?;
     let state = if let Some(state) = existing {
@@ -868,7 +936,51 @@ fn resolution_state(repo: &Repo, paths: &[String], decision: Option<&str>) -> Re
     Ok(state)
 }
 
+fn report_still_pending(path: &str, situation: &Situation) {
+    let shown = crate::format::display_path(path);
+    match situation {
+        Situation::Conflict => {
+            crate::say!(
+                "conflict in {shown}: edit conflict markers, then run overgit resolve {shown}"
+            );
+        }
+        Situation::Binary => {
+            crate::say!(
+                "binary conflict in {shown}: run overgit resolve --keep {shown} or overgit resolve --take-upstream {shown}"
+            );
+        }
+        _ => {
+            crate::say!("still pending {shown}");
+        }
+    }
+}
+
+fn format_path_list(paths: &[String]) -> String {
+    paths
+        .iter()
+        .map(|p| crate::format::display_path(p).into_owned())
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn resolved_entry(decision: Option<&str>, pending: &Pending) -> Entry {
+    if decision == Some("replace") {
+        if pending.upstream.is_some() {
+            Entry::replace()
+        } else {
+            Entry::owned(None)
+        }
+    } else {
+        let mut entry = Entry::owned(pending.upstream.clone());
+        if matches!(pending.situation, Situation::Whiteout) {
+            entry.kind = Kind::Delete;
+        }
+        entry
+    }
+}
+
 pub fn resolve(repo: &Repo, paths: &[String], decision: Option<&str>, force: bool) -> Result<i32> {
+    repo.assert_no_pull()?;
     ensure!(!paths.is_empty(), "resolve needs at least one path");
     let index = IndexEdit::new(&repo.index_path(true)?)?;
     let repo = &repo.with_overlay_index(index.scratch.path());
@@ -903,6 +1015,7 @@ pub fn resolve(repo: &Repo, paths: &[String], decision: Option<&str>, force: boo
     }
     save_state(repo, &state)?;
     let mut manifest = repo.manifest()?;
+    let mut resolved_clean = Vec::new();
     for (path, (mut value, remaining)) in values {
         let mut pending = state
             .pending
@@ -913,39 +1026,29 @@ pub fn resolve(repo: &Repo, paths: &[String], decision: Option<&str>, force: boo
         if hidden {
             value = None;
         }
-        let staged = repo.rescue_staged(&path, value.as_ref())?;
         if drop {
             manifest.entries.remove(&path);
             repo.unstage_path(&path)?;
             repo.skip(&path, hidden)?;
         } else {
-            let entry = if decision == Some("replace") {
-                if pending.upstream.is_some() {
-                    Entry::replace()
-                } else {
-                    Entry::owned(None)
-                }
-            } else {
-                let mut entry = Entry::owned(pending.upstream.clone());
-                if matches!(pending.situation, Situation::Whiteout) {
-                    entry.kind = Kind::Delete;
-                }
-                entry
-            };
-            manifest.entries.insert(path.clone(), entry);
+            manifest
+                .entries
+                .insert(path.clone(), resolved_entry(decision, &pending));
             if let Some(value) = &value {
                 repo.stage(&path, value)?;
             }
             repo.skip(&path, true)?;
         }
-        rescue_resolution(repo, &path, &pending, value.as_ref(), staged.as_ref())?;
-        repo.replace(&path, value.as_ref(), staged.as_ref(), false)?;
+        repo.replace(&path, value.as_ref(), None, true)?;
         if hidden {
             repo.prune_masked(&manifest, &path)?;
         }
         if let Some(situation) = remaining {
+            report_still_pending(&path, &situation);
             pending.situation = situation;
             state.pending.insert(path, pending);
+        } else {
+            resolved_clean.push(path);
         }
         repo.save_manifest(&manifest)?;
         index.publish()?;
@@ -954,8 +1057,24 @@ pub fn resolve(repo: &Repo, paths: &[String], decision: Option<&str>, force: boo
     crate::ops::excludes(repo)?;
     if state.pending.is_empty() {
         finish(repo)?;
+        crate::say!(
+            "resolved {}; sync complete",
+            format_path_list(&resolved_clean)
+        );
         Ok(0)
     } else {
+        if !resolved_clean.is_empty() {
+            let remaining = state.pending.len();
+            let noun = if remaining == 1 {
+                "pending path"
+            } else {
+                "pending paths"
+            };
+            crate::say!(
+                "resolved {} ({remaining} {noun} remaining)",
+                format_path_list(&resolved_clean)
+            );
+        }
         Ok(3)
     }
 }
@@ -965,6 +1084,7 @@ pub(crate) fn pending_paths(repo: &Repo) -> Result<Vec<String>> {
 }
 
 pub fn inspect(repo: &Repo, path: &str) -> Result<i32> {
+    repo.assert_no_pull()?;
     let state = read_state(repo)?.context("no sync is in progress")?;
     let pending = state
         .pending

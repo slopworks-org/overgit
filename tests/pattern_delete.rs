@@ -21,7 +21,7 @@ mod tests {
     }
 
     #[test]
-    fn mask_repair_and_restore_preserve_work_index_and_backups() {
+    fn mask_repair_and_untrack_preserve_work_and_index_without_backups() {
         let path = "rules/SPEC.md";
         for (rule, field, visible) in [
             ("rules", "opaque", "opaque-file-visible"),
@@ -43,26 +43,35 @@ mod tests {
             repo.assert_file("rules/local", b"untracked");
             repo.cli("which rules/local", 1);
             repo.run("commit -m mask");
+            // Dirty visible file under mask is refused by doctor --fix (not clobbered).
             repo.write(path, b"unexpected");
             repo.git(&["update-index", "--no-skip-worktree", path]);
             let problems = repo.cli("doctor --porcelain", 4).json();
-            for (code, location) in [(visible, path), ("owned-skip-missing", path)] {
-                assert!(
-                    row(&problems, &json!({"code": code, "path": location})).is_some(),
-                    "{problems}"
-                );
-            }
+            let vis = row(&problems, &json!({"code": visible, "path": path})).unwrap();
+            assert_eq!(vis["fixable"], false, "{problems}");
+            assert!(
+                row(
+                    &problems,
+                    &json!({"code": "owned-skip-missing", "path": path})
+                )
+                .is_some(),
+                "{problems}"
+            );
             assert!(row(&problems, &json!({"code": if field == "opaque" { "opaque-directory" } else { "delete-pattern" }})).is_some());
             repo.write(".overgit/manifest.json", b"invalid");
-            repo.run("doctor --fix --rebuild");
+            repo.cli("doctor --fix --rebuild", 4);
             let value = if field == "opaque" {
                 "rules"
             } else {
                 "SPEC.md"
             };
             assert_eq!(manifest(&repo.root)[field], json!([value]));
+            // Dirty bytes were preserved rather than clobbered; clean base bytes get hidden by doctor --fix.
+            repo.assert_file(path, b"unexpected");
+            repo.write(path, b"original");
+            repo.run("doctor --fix");
             repo.assert_paths(&[], &[path]);
-            repo.assert_backups(&[b"unstaged", b"unexpected"]);
+            assert!(!repo.root.join(".overgit/local/backups").exists());
             repo.run("doctor");
             assert_eq!(repo.git("status --porcelain -uall"), b"?? rules/local\n");
 
@@ -91,13 +100,13 @@ mod tests {
             repo.run("sync");
             repo.assert_paths(&[], &[staged]);
             repo.write("rules/nested/SPEC.md", b"new edit");
-            repo.cli(cmd("restore").as_str(), 1);
+            repo.cli(cmd("untrack").as_str(), 1);
             repo.assert_file("rules/nested/SPEC.md", b"new edit");
-            repo.run(cmd("restore --force").as_str());
+            repo.run(cmd("untrack --force").as_str());
             repo.assert_file("rules/nested/SPEC.md", b"second");
             repo.assert_file(staged, b"staged base bytes");
             repo.assert_file("rules/local", b"untracked");
-            repo.assert_backups(&[b"new edit"]);
+            assert!(!repo.root.join(".overgit/local/backups").exists());
         }
     }
 
@@ -146,7 +155,7 @@ mod tests {
                 repo.clean_base();
                 repo.run("doctor");
             }
-            repo.run("restore --all");
+            repo.run("untrack --all");
             repo.assert_file("rules/nested/SPEC.md", b"upstream spec");
             repo.assert_paths(&[], &["rules/custom"]);
             repo.clean_base();
@@ -176,9 +185,9 @@ mod tests {
             assert_eq!(manifest(&reader)[field], json!([value]));
             assert_file(&reader, "dir/mine", b"portable addition");
             assert!(git_ok(&reader, "status --porcelain -uall").is_empty());
-            repo.run(format!("restore {rule}").as_str());
+            repo.run(format!("untrack {rule}").as_str());
             if field == "patterns" {
-                repo.run("restore dir/mine");
+                repo.run("untrack dir/mine");
             }
             repo.run("commit -m release");
             repo.run("push");
@@ -261,21 +270,21 @@ mod tests {
         assert_file(root, "a/SPEC.md", b"custom spec\n");
         assert!(!root.join("a/b/c/SPEC.md").exists());
 
-        // Restoring a single replacement leaves the pattern active and re-hides the base file.
-        sandbox.run("restore a/SPEC.md");
+        // Untracking a single replacement leaves the pattern active and re-hides the base file.
+        sandbox.run("untrack a/SPEC.md");
         assert!(!root.join("a/SPEC.md").exists());
-        let err = sandbox.cli("restore a/SPEC.md", 1);
+        let err = sandbox.cli("untrack a/SPEC.md", 1);
         assert!(err.stderr_text().contains("--pattern"));
 
-        // Restoring the pattern keeps explicit overrides intact while restoring pattern-hidden files.
+        // Untracking the pattern keeps explicit overrides intact while restoring pattern-hidden files.
         sandbox.own_file("a/SPEC.md", b"custom spec\n");
-        sandbox.run("restore --pattern SPEC.md");
+        sandbox.run("untrack --pattern SPEC.md");
         assert!(manifest(root).get("patterns").is_none());
         assert_file(root, "SPEC.md", b"root spec\n");
         assert_file(root, "a/SPEC.md", b"custom spec\n");
         assert_file(root, "a/b/c/SPEC.md", b"deep spec\n");
 
-        sandbox.run("restore --all");
+        sandbox.run("untrack --all");
         fs::remove_dir_all(root.join("untracked")).unwrap();
         sandbox.clean_base();
     }
@@ -340,9 +349,9 @@ mod tests {
                 );
             }
             if let [rule] = rules {
-                sandbox.run(&["restore", "--pattern", rule]);
+                sandbox.run(&["untrack", "--pattern", rule]);
             } else {
-                sandbox.run("restore --all");
+                sandbox.run("untrack --all");
             }
             sandbox.assert_paths(&universe, &[]);
         }
@@ -352,7 +361,7 @@ mod tests {
         assert_eq!(manifest(root)["patterns"], json!(["FUTURE.md"]));
         sandbox.upstream(&[("pkg/FUTURE.md", Some(b"later\n"))]);
         assert!(!root.join("pkg/FUTURE.md").exists());
-        sandbox.run("restore --pattern FUTURE.md");
+        sandbox.run("untrack --pattern FUTURE.md");
         assert!(root.join("pkg/FUTURE.md").exists());
 
         // Invalid patterns are rejected without mutating manifest.
@@ -385,7 +394,7 @@ mod tests {
     }
 
     #[test]
-    fn pattern_overlapping_masks_resolve_drop_keep_file_and_recovery() {
+    fn pattern_overlapping_masks_resolve_drop_and_keep_file() {
         let sandbox = Sandbox::new(&[
             ("a/SPEC.md", b"a spec\n"),
             ("docs/SPEC.md", b"docs spec\n"),
@@ -396,11 +405,11 @@ mod tests {
         sandbox.run("rm docs");
         sandbox.run("rm --pattern SPEC.md --pattern '*.md'");
 
-        // Restoring SPEC.md keeps a/SPEC.md hidden under *.md and docs/SPEC.md hidden under docs.
-        sandbox.run("restore --pattern SPEC.md");
+        // Untracking SPEC.md keeps a/SPEC.md hidden under *.md and docs/SPEC.md hidden under docs.
+        sandbox.run("untrack --pattern SPEC.md");
         sandbox.assert_paths(&[], &["a/SPEC.md", "docs/SPEC.md"]);
-        // Restoring *.md exposes a/SPEC.md while keeping docs/SPEC.md hidden under opaque docs.
-        sandbox.run("restore --pattern '*.md'");
+        // Untracking *.md exposes a/SPEC.md while keeping docs/SPEC.md hidden under opaque docs.
+        sandbox.run("untrack --pattern '*.md'");
         assert_file(root, "a/SPEC.md", b"a spec\n");
         assert!(!root.join("docs/SPEC.md").exists());
 
@@ -415,22 +424,17 @@ mod tests {
         assert!(!root.join("new/SPEC.md").exists());
         sandbox.clean_base();
 
-        // Recovery restore refuses to write directly onto a pattern-masked whiteout.
-        let list = sandbox.run("recovery list --porcelain").json();
-        let id = list["entries"][0]["id"].as_str().unwrap();
-        sandbox.recovery("restore", id, "", 1);
-
-        // restore --keep-file preserves an untracked Add matching a pattern, and hides if tracked.
+        // untrack --keep-file preserves an untracked Add matching a pattern, and hides if tracked.
         sandbox.own_file("private/SPEC.md", b"private\n");
-        sandbox.run("restore --keep-file private/SPEC.md");
+        sandbox.run("untrack --keep-file private/SPEC.md");
         assert_file(root, "private/SPEC.md", b"private\n");
         fs::remove_dir_all(root.join("private")).unwrap();
 
         sandbox.own_file("collide/SPEC.md", b"personal\n");
         sandbox.upstream(&[("collide/SPEC.md", Some(b"upstream\n"))]);
-        sandbox.run("restore --keep-file collide/SPEC.md");
+        sandbox.run("untrack --keep-file collide/SPEC.md");
         assert!(!root.join("collide/SPEC.md").exists());
-        sandbox.assert_backups(&[b"personal\n"]);
+        assert!(!root.join(".overgit/local/backups").exists());
         sandbox.clean_base();
     }
 
@@ -561,7 +565,7 @@ mod tests {
             fs::remove_file(root.join("spec.md")).unwrap();
         }
 
-        sandbox.run("restore --pattern SPEC.md");
+        sandbox.run("untrack --pattern SPEC.md");
         assert!(
             fs::symlink_metadata(root.join("SPEC.md"))
                 .unwrap()

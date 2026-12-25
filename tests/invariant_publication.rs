@@ -66,7 +66,6 @@ fn failed_pull_restores_the_original_effective_ignore_rules() {
     repo.commit_file(".gitignore", b"!*.md\n", "include-markdown");
     let head = cli_code(&directory, "git rev-parse HEAD", 0).stdout;
     cli_code(&directory, "pull --ff-only", 1);
-    cli_code(&directory, "pull --abort", 0);
     assert_eq!(cli_code(&directory, "git rev-parse HEAD", 0).stdout, head);
     support::assert_file(&directory, "x.md", b"private");
     support::assert_file(&directory, ".gitignore", b"# base\n");
@@ -247,7 +246,6 @@ esac"#,
             cli_code(dest, "git branch --show-current", 0).stdout,
             b"adjacent\n"
         );
-        cli_code(dest, "pull --abort", 0);
         b"common overlay\n".as_slice()
     } else {
         out.assert_success();

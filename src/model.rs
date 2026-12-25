@@ -232,13 +232,6 @@ impl Snapshot {
         }
     }
 
-    pub fn file_type(&self) -> &'static str {
-        if self.mode == "120000" {
-            "symlink"
-        } else {
-            "file"
-        }
-    }
     pub fn validate(&self) -> Result<()> {
         ensure!(
             matches!(self.mode.as_str(), "100644" | "100755" | "120000"),

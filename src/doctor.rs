@@ -187,13 +187,14 @@ fn is_actionable_in_mutation(
         | "overlay-worktree-invalid"
         | "overlay-config-drift"
         | "overlay-exclude-drift"
-        | "opaque-file-visible"
-        | "pattern-file-visible"
         | "overlay-content-missing"
+        | "base-exclude-drift" => true,
+        "opaque-file-visible"
+        | "pattern-file-visible"
         | "whiteout-tracked"
         | "worktree-drift"
-        | "base-exclude-drift" => true,
-        "assume-unchanged" | "owned-skip-missing" => finding.fixable,
+        | "assume-unchanged"
+        | "owned-skip-missing" => finding.fixable,
         _ => false,
     }
 }
@@ -803,7 +804,6 @@ impl Audit<'_> {
     }
 
     fn context(&mut self) -> Result<()> {
-        self.recovery_context();
         if let Err(error) = self.repo.assert_idle() {
             let message = error.to_string();
             let code = if message.contains("sparse") {
@@ -818,7 +818,19 @@ impl Audit<'_> {
         }
         self.sync_context();
         match crate::pull::state_summary(self.repo) {
-            Ok(Some(state)) => self.report(findings::PULL_IN_PROGRESS.because(state.to_string())),
+            Ok(Some(state)) => {
+                let message = if state["install_interrupted"] == true {
+                    "pull installation was interrupted".to_owned()
+                } else {
+                    let count = state["conflicted"].as_array().map_or(0, Vec::len);
+                    if count == 1 {
+                        "pull has 1 conflicted path".to_owned()
+                    } else {
+                        format!("pull has {count} conflicted paths")
+                    }
+                };
+                self.report(findings::PULL_IN_PROGRESS.because(message));
+            }
             Err(error) => self.report(findings::PULL_STATE_INVALID.because(error.to_string())),
             _ => {}
         }
@@ -852,9 +864,10 @@ impl Audit<'_> {
         let interrupted = crate::sync::is_interrupted(self.repo);
         match crate::sync::pending_paths(self.repo) {
             Ok(paths) if self.repo.local("sync.json").exists() && !interrupted => {
+                let count = paths.len();
+                let noun = if count == 1 { "path" } else { "paths" };
                 self.report(
-                    findings::SYNC_IN_PROGRESS
-                        .because(format!("sync has {} pending paths", paths.len())),
+                    findings::SYNC_IN_PROGRESS.because(format!("sync has {count} pending {noun}")),
                 );
             }
             Err(error) => self.report(findings::SYNC_STATE_INVALID.because(error.to_string())),
@@ -862,26 +875,6 @@ impl Audit<'_> {
         }
         if interrupted {
             self.report(findings::SYNC_INTERRUPTED);
-        }
-    }
-
-    fn recovery_context(&mut self) {
-        const LOCATION: &str = ".overgit/local/backups";
-        match recovery_entries(self.repo) {
-            Ok((0, _)) => {}
-            Ok((count, unsafe_entries)) => {
-                self.report(findings::RECOVERY_ENTRIES.at(LOCATION).because(format!(
-                    "{count} local recovery entries; contents and recoverability have not been validated"
-                )));
-                if unsafe_entries != 0 {
-                    self.report(findings::RECOVERY_STORAGE_UNSAFE.at(LOCATION).because(format!(
-                        "{unsafe_entries} symlink or special entries were not followed or opened"
-                    )));
-                }
-            }
-            Err(error) => self.report(findings::RECOVERY_STORAGE_UNAVAILABLE.at(LOCATION).because(
-                format!("cannot safely inventory local recovery storage ({error:#})"),
-            )),
         }
     }
 
@@ -984,15 +977,27 @@ impl Audit<'_> {
         if self.case_mismatch(path)? {
             return Ok(());
         }
-        if self.repo.work(path)?.is_some() {
+        if let Some(current) = self.repo.work(path)? {
             let issue = if manifest.opaque_directory(path).is_some() {
                 findings::OPAQUE_FILE_VISIBLE
             } else {
                 findings::PATTERN_FILE_VISIBLE
             };
-            self.report(issue.at(path));
-            if self.fix {
-                let base = self.repo.indexed(path, false)?;
+            let base = self.repo.indexed(path, false)?;
+            let clean = self
+                .repo
+                .is_clean_work(path, &current, base.as_ref(), false)?;
+            let mut finding = issue.at(path);
+            if !clean {
+                finding = finding
+                    .fixable(false)
+                    .because("visible masked base file has uncommitted local edits")
+                    .with_hint(
+                        "commit or discard local edits, or run overgit sync --force to hide it",
+                    );
+            }
+            self.report(finding);
+            if self.fix && clean {
                 self.repo
                     .replace_managed(manifest, path, None, base.as_ref(), false)?;
             }
@@ -1038,39 +1043,56 @@ impl Audit<'_> {
                 return Ok(());
             }
         }
-        let mut rescued_whiteout = None;
         if kind == Kind::Delete
             && let Some(saved) = indexed.take()
         {
-            self.report(findings::WHITEOUT_TRACKED.at(path));
-            if self.fix {
-                if !self.repo.is_committed(path, &saved)? {
-                    self.repo.rescue(path, &saved)?;
-                    rescued_whiteout = Some(saved);
-                }
+            let clean_staged = self.repo.is_committed(path, &saved)? || base == Some(&saved);
+            let mut finding = findings::WHITEOUT_TRACKED.at(path);
+            if !clean_staged {
+                finding = finding
+                    .fixable(false)
+                    .because("whiteout has uncommitted staged content in the overlay index")
+                    .with_hint(
+                        "inspect with overgit git show :<path>, then remove it from the overlay index manually",
+                    );
+            }
+            self.report(finding);
+            if self.fix && clean_staged {
                 self.repo.unstage_path(path)?;
             }
         }
         let work = self.repo.work(path)?;
+        let mode_only = kind != Kind::Delete
+            && work
+                .as_ref()
+                .zip(indexed.as_ref())
+                .is_some_and(|(work, saved)| work.data == saved.data && work.mode != saved.mode);
         let drift = if kind == Kind::Delete {
             work.is_some()
         } else {
-            work.is_none()
-                || (work.as_ref() == base && work != indexed)
-                || work
-                    .as_ref()
-                    .zip(indexed.as_ref())
-                    .is_some_and(|(work, saved)| work.data == saved.data && work.mode != saved.mode)
+            work.is_none() || (work.as_ref() == base && work != indexed) || mode_only
         };
         if drift {
-            self.report(findings::WORKTREE_DRIFT.at(path));
-            if self.fix {
-                let saved = if work.is_some() && work == rescued_whiteout {
-                    rescued_whiteout.as_ref()
-                } else {
-                    base
-                };
-                self.repo.replace(path, indexed.as_ref(), saved, false)?;
+            let clean_work = match &work {
+                None => true,
+                Some(_) if mode_only => true,
+                Some(current) => {
+                    self.repo
+                        .is_clean_work(path, current, base, kind != Kind::Delete)?
+                }
+            };
+            let mut finding = findings::WORKTREE_DRIFT.at(path);
+            if !clean_work {
+                finding = finding
+                    .fixable(false)
+                    .because("worktree has uncommitted local edits at a drifted path")
+                    .with_hint(
+                        "commit or discard local edits, or run overgit attach --force to overwrite",
+                    );
+            }
+            self.report(finding);
+            if self.fix && clean_work {
+                self.repo.replace(path, indexed.as_ref(), base, mode_only)?;
             }
         }
         Ok(())
@@ -1144,26 +1166,6 @@ impl Audit<'_> {
     }
 }
 
-fn recovery_entries(repo: &Repo) -> Result<(usize, usize)> {
-    let path = repo.local("backups");
-    crate::repo::ensure_not_symlink(&path)?;
-    let entries = crate::repo::optional(fs::read_dir(path))?
-        .into_iter()
-        .flatten();
-    let mut count = 0;
-    let mut unsafe_entries = 0;
-    for entry in entries {
-        // Inspect entry types only. Recovery payloads and archive trees can be
-        // arbitrarily large or incomplete, and must never be traversed here.
-        let kind = entry?.file_type()?;
-        count += 1;
-        if !kind.is_dir() && !kind.is_file() {
-            unsafe_entries += 1;
-        }
-    }
-    Ok((count, unsafe_entries))
-}
-
 fn manifest_candidates(repo: &Repo) -> Result<impl Iterator<Item = Snapshot>> {
     Ok([
         repo.indexed(MANIFEST, true)?,
@@ -1178,6 +1180,9 @@ fn load_manifest(
     problems: &mut Vec<Problem>,
 ) -> Result<Option<Manifest>> {
     if let Ok(manifest) = repo.manifest() {
+        return Ok(Some(manifest));
+    }
+    if let Ok(Some(manifest)) = crate::pull::pending_before_manifest(repo) {
         return Ok(Some(manifest));
     }
     problems.push(findings::MANIFEST_INVALID.at(MANIFEST));
@@ -1246,12 +1251,6 @@ fn protect_and_save_manifest(repo: &Repo, manifest: &Manifest, reconstructed: bo
         .as_ref()
         .filter(|value| value.manifest("manifest").is_err());
     if repo.manifest().is_err() || indexed.is_none() || invalid_index.is_some() || reconstructed {
-        if let Ok(data) = fs::read(repo.root.join(MANIFEST)) {
-            repo.rescue(MANIFEST, &Snapshot::regular(data))?;
-        }
-        if let Some(value) = invalid_index {
-            repo.rescue("invalid indexed manifest", value)?;
-        }
         repo.save_manifest(manifest)?;
     }
     Ok(())
@@ -1509,7 +1508,7 @@ mod tests {
                 "base-pull-owned",
                 Some(&format!("f{i}")),
                 "fetched upstream changes an owned path",
-                "run overgit base pull, then overgit sync",
+                "run overgit base pull",
             ));
         }
         problems.push(sample_problem(
@@ -1517,14 +1516,14 @@ mod tests {
             "opaque-directory",
             Some("dir_a"),
             "base files in this directory are hidden while attached",
-            "use overgit restore <dir> to expose its base files",
+            "use overgit untrack <dir> to expose its base files",
         ));
         problems.push(sample_problem(
             Severity::Info,
             "delete-pattern",
             Some("*.bak"),
             "base files matching this pattern are hidden while attached",
-            "use overgit restore --pattern <pattern> to expose matching base files",
+            "use overgit untrack --pattern <pattern> to expose matching base files",
         ));
 
         let cfg = RenderConfig {

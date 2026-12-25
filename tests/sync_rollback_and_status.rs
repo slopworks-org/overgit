@@ -30,6 +30,11 @@ mod tests {
                     error.contains("rollback") || error.contains("rolled back"),
                     "{error}"
                 );
+                assert!(
+                    !failed.stdout_text().contains("sync aborted"),
+                    "internal sync rollback should not print 'sync aborted' to stdout: {}",
+                    failed.stdout_text()
+                );
                 if sandbox.root.join(".overgit/local/sync.json").exists() {
                     sandbox.run("sync --abort");
                 }
@@ -76,9 +81,43 @@ mod tests {
             !status_out.contains("info sync-in-progress"),
             "interrupted sync should not emit contradictory sync-in-progress info:\n{status_out}"
         );
+        assert!(
+            !status_out.contains("warning: sync-interrupted "),
+            "human status should not duplicate sync-interrupted below header:\n{status_out}"
+        );
+
+        let short_out = sandbox.run("status --short").stdout_text().into_owned();
+        assert!(
+            short_out.contains("sync-interrupted"),
+            "status --short should report sync-interrupted:\n{short_out}"
+        );
+        let porcelain = sandbox.run("status --porcelain").json();
+        assert!(
+            porcelain["warnings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|w| w.as_str().is_some_and(|s| s.contains("sync-interrupted"))),
+            "status --porcelain warnings should include sync-interrupted: {porcelain}"
+        );
 
         sandbox.run("sync --abort");
         assert!(!sync_path.exists());
+
+        // Active (non-interrupted) sync should mention `overgit resolve`, not `resolve and continue`.
+        sandbox.cli("sync", 3);
+        let blocked = sandbox.cli("commit -m blocked", 1);
+        let blocked_err = blocked
+            .stderr_text()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        assert!(
+            blocked_err.contains("overgit resolve") && blocked_err.contains("overgit sync --abort"),
+            "unexpected pending-sync error: {blocked_err}"
+        );
+        assert!(!blocked_err.contains("resolve and continue"));
+        sandbox.run("sync --abort");
     }
 
     #[test]

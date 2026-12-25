@@ -89,22 +89,76 @@ fn clean_insert_index(args: &[OsString]) -> usize {
     args.len()
 }
 
+fn clean_rule(
+    cwd: &Path,
+    globals: &[OsString],
+    root: &Path,
+    args: &[OsString],
+    flags: &[OsString],
+    parsed: bool,
+) -> Result<Option<[&'static str; 3]>> {
+    let refusal = "refusing clean flags that could delete .overgit. Use a single -f with overgit base -c clean.requireForce=true clean -f and your other options and paths.";
+    if root.join(crate::repo::LEGACY_OVERLAY_GIT_DIR).exists() {
+        let mut clean = git(cwd, globals);
+        clean.args(["clean", "-ndx"]);
+        let force = |w: &&OsString| matches!(w.as_bytes(), b"--force" | b"--no-force");
+        clean.args(flags.iter().filter(force));
+        if !parsed {
+            // Unknown options may consume operands. Overestimate force on this error path.
+            let bytes = args.iter().flat_map(|w| w.as_bytes());
+            clean.args(bytes.filter(|&&b| b == b'f').take(2).map(|_| "-f"));
+        }
+        let probe = clean.arg("--").arg(root.join(".overgit")).output()?;
+        crate::git::check(&probe)?;
+        ensure!(probe.stdout.is_empty(), "{refusal}");
+        return Ok(None);
+    }
+    ensure!(parsed, "{refusal}");
+    let mut force_level = 0usize;
+    for flag in flags {
+        if flag == "--force" {
+            force_level += 1;
+        } else if flag == "--no-force" {
+            force_level = 0;
+        }
+    }
+    let require_force = git(cwd, globals)
+        .args([
+            "config",
+            "--type=bool",
+            "--default=true",
+            "--get",
+            "clean.requireForce",
+        ])
+        .output()?;
+    crate::git::check(&require_force)?;
+    let require_force = crate::git::text(require_force.stdout)? == "true";
+    ensure!(force_level < 2 && require_force, "{refusal}");
+    let ignore_only = flags.iter().any(|flag| flag == "-X");
+    Ok(Some(if ignore_only {
+        ["!/.overgit", "!/.overgit/", "!/.overgit/**"]
+    } else {
+        ["/.overgit", "/.overgit/", "/.overgit/**"]
+    }))
+}
+
 fn rule(
     cwd: &Path,
     globals: &[OsString],
     root: &Path,
     args: &[OsString],
-) -> Result<(Hooks, Option<[&'static str; 3]>)> {
+) -> Result<(Hooks, Option<[&'static str; 3]>, bool)> {
     let option = args.get(1).and_then(|arg| arg.to_str());
     let mut parse_offset = 1usize;
-    let spec = match args[0].to_str().unwrap_or_default() {
-        _ if option == Some("-h") => return Ok((ReadOnly, None)),
+    let cmd_name = args[0].to_str().unwrap_or_default();
+    let spec = match cmd_name {
+        _ if option == Some("-h") => return Ok((ReadOnly, None, false)),
         "mv" => "v,verbose f,force n,dry-run k sparse",
         "rm" => RM_OPTIONS,
         "clean" => "q,quiet n,dry-run f,force i,interactive d e,exclude= x X",
         "apply" => APPLY_OPTIONS,
-        "commit" => return Ok((Hooks::Commit, None)),
-        "stash" if matches!(option, Some("list" | "show")) => return Ok((ReadOnly, None)),
+        "commit" => return Ok((Hooks::Commit, None, false)),
+        "stash" if matches!(option, Some("list" | "show")) => return Ok((ReadOnly, None, false)),
         "stash"
             if option.is_none()
                 || option
@@ -116,10 +170,15 @@ fn rule(
             STASH_OPTIONS
         }
         "status" | "diff" | "log" | "show" | "blame" | "grep" | "rev-parse" | "ls-files"
-        | "help" => return Ok((ReadOnly, None)),
-        "pull" | "merge" | "rebase" | "checkout" | "switch" | "reset" | "cherry-pick"
-        | "revert" | "stash" | "restore" | "bisect" | "am" => return Ok((DetachAttach, None)),
-        _ => return Ok((Hooks::None, None)),
+        | "help" => return Ok((ReadOnly, None, false)),
+        "pull" | "merge" | "rebase" | "cherry-pick" | "revert" | "am" => {
+            let is_abort = args[1..].iter().any(|arg| arg == "--abort");
+            return Ok((DetachAttach, None, !is_abort));
+        }
+        "checkout" | "switch" | "reset" | "stash" | "restore" | "bisect" => {
+            return Ok((DetachAttach, None, false));
+        }
+        _ => return Ok((Hooks::None, None, false)),
     };
     let parse_args = &args[parse_offset..];
     let spec = format!("options\n--\n{} \n", spec.replace(' ', " \n"));
@@ -128,7 +187,7 @@ fn rule(
     let out = crate::git::output(parse.args(parse_args), Some(spec.as_bytes()))?;
     let parsed = out.stdout.strip_prefix(b"set -- ");
     if parsed.is_none() && !out.stdout.is_empty() {
-        return Ok((ReadOnly, None)); // Git printed help or completion.
+        return Ok((ReadOnly, None, false)); // Git printed help or completion.
     }
     let words = alias_words(parsed.unwrap_or_default()).context("invalid Git option list")?;
     let flags = words.split(|w| w == "--").next().unwrap_or_default();
@@ -138,7 +197,7 @@ fn rule(
     let ancestor = flags.iter().any(|w| w.as_bytes().starts_with(fake_index));
     let report = ["stat", "numstat", "check", "summary"].into_iter().any(on);
     if on("dry-run") || (report && !on("apply") && !ancestor) {
-        return Ok((ReadOnly, None));
+        return Ok((ReadOnly, None, false));
     }
     if args[0] == "stash" && !root.join(crate::repo::LEGACY_OVERLAY_GIT_DIR).exists() {
         let stash_all = if parsed.is_some() {
@@ -151,56 +210,16 @@ fn rule(
             "refusing stash -a or --all: stashing ignored files would sweep .overgit/ into the base stash; use -u or --include-untracked instead"
         );
     }
-    let mut clean_excludes = None;
-    if args[0] == "clean" {
-        let refusal = "refusing clean flags that could delete .overgit. Use a single -f with overgit base -c clean.requireForce=true clean -f and your other options and paths.";
-        if root.join(crate::repo::LEGACY_OVERLAY_GIT_DIR).exists() {
-            let mut clean = git(cwd, globals);
-            clean.args(["clean", "-ndx"]);
-            let force = |w: &&OsString| matches!(w.as_bytes(), b"--force" | b"--no-force");
-            clean.args(flags.iter().filter(force));
-            if parsed.is_none() {
-                // Unknown options may consume operands. Overestimate force on this error path.
-                let bytes = args.iter().flat_map(|w| w.as_bytes());
-                clean.args(bytes.filter(|&&b| b == b'f').take(2).map(|_| "-f"));
-            }
-            let probe = clean.arg("--").arg(root.join(".overgit")).output()?;
-            crate::git::check(&probe)?;
-            ensure!(probe.stdout.is_empty(), "{refusal}");
-        } else {
-            ensure!(parsed.is_some(), "{refusal}");
-            let mut force_level = 0usize;
-            for flag in flags {
-                if flag == "--force" {
-                    force_level += 1;
-                } else if flag == "--no-force" {
-                    force_level = 0;
-                }
-            }
-            let require_force = git(cwd, globals)
-                .args([
-                    "config",
-                    "--type=bool",
-                    "--default=true",
-                    "--get",
-                    "clean.requireForce",
-                ])
-                .output()?;
-            crate::git::check(&require_force)?;
-            let require_force = crate::git::text(require_force.stdout)? == "true";
-            ensure!(force_level < 2 && require_force, "{refusal}");
-            let ignore_only = flags.iter().any(|flag| flag == "-X");
-            clean_excludes = Some(if ignore_only {
-                ["!/.overgit", "!/.overgit/", "!/.overgit/**"]
-            } else {
-                ["/.overgit", "/.overgit/", "/.overgit/**"]
-            });
-        }
-    }
+    let clean_excludes = if args[0] == "clean" {
+        clean_rule(cwd, globals, root, args, flags, parsed.is_some())?
+    } else {
+        None
+    };
     let index = on("index") || on("3way");
     Ok((
         if index { IndexedPatch } else { DetachAttach },
         clean_excludes,
+        false,
     ))
 }
 fn subcommand(args: &[OsString]) -> Option<usize> {
@@ -279,15 +298,16 @@ fn alias(cwd: &Path, globals: &[OsString], name: &[u8]) -> Result<Option<Vec<OsS
     }
     Ok(expansion)
 }
-fn hooks(cwd: &Path, args: &mut Vec<OsString>, root: &Path) -> Result<Hooks> {
+fn hooks(cwd: &Path, args: &mut Vec<OsString>, root: &Path) -> Result<(Hooks, bool)> {
     let mut expanded = args.clone();
     let mut seen = std::collections::HashSet::new();
     for _ in 0..16 {
         let Some(i) = subcommand(&expanded).filter(|i| seen.insert(expanded[*i].clone())) else {
-            return Ok(Hooks::None); // Git handles invalid invocations and alias cycles.
+            return Ok((Hooks::None, false)); // Git handles invalid invocations and alias cycles.
         };
         let Some(words) = alias(cwd, &expanded[..i], expanded[i].as_bytes())? else {
-            let (hooks, clean_excludes) = rule(cwd, &expanded[..i], root, &expanded[i..])?;
+            let (hooks, clean_excludes, integration) =
+                rule(cwd, &expanded[..i], root, &expanded[i..])?;
             if let Some(excludes) = clean_excludes {
                 let insert_at = i + 1 + clean_insert_index(&expanded[i + 1..]);
                 let extra = excludes
@@ -296,7 +316,7 @@ fn hooks(cwd: &Path, args: &mut Vec<OsString>, root: &Path) -> Result<Hooks> {
                 expanded.splice(insert_at..insert_at, extra);
                 *args = expanded;
             }
-            return Ok(hooks);
+            return Ok((hooks, integration));
         };
         expanded.splice(i..=i, words);
     }
@@ -378,9 +398,46 @@ fn finish(root: &Path, notify: bool) -> Result<Option<Repo>> {
         return Ok(None);
     }
     repo.assert_no_sync()?;
+    repo.assert_no_pull()?;
     ops::reconcile(&repo, false, false)?;
     Ok(Some(repo))
 }
+fn post_reattach(
+    reattached_repo: &Repo,
+    before_head: Option<&str>,
+    had_base_op: bool,
+    integration: bool,
+    user_quiet: bool,
+) -> Result<i32> {
+    let head_moved = reattached_repo.head(false).ok().flatten().as_deref() != before_head;
+    if head_moved || had_base_op {
+        if integration {
+            return crate::sync::run_auto(reattached_repo, user_quiet);
+        }
+        if !user_quiet {
+            let changed = count_sync_needed(reattached_repo);
+            if changed == 1 {
+                crate::format::eprintln_labeled(
+                    "",
+                    "overgit:",
+                    crate::format::Style::Info,
+                    "upstream changed 1 owned path; run overgit sync to merge it.",
+                );
+            } else if changed > 1 {
+                crate::format::eprintln_labeled(
+                    "",
+                    "overgit:",
+                    crate::format::Style::Info,
+                    &format!(
+                        "upstream changed {changed} owned paths; run overgit sync to merge them."
+                    ),
+                );
+            }
+        }
+    }
+    Ok(0)
+}
+
 pub fn run(cwd: &Path, args: &[OsString]) -> Result<i32> {
     let user_quiet = crate::QUIET.swap(true, std::sync::atomic::Ordering::Relaxed);
     let mut child = Command::new("git");
@@ -394,7 +451,7 @@ pub fn run(cwd: &Path, args: &[OsString]) -> Result<i32> {
         _ => return passthrough(&mut child),
     };
     let mut child_args = args.to_vec();
-    let hooks = hooks(cwd, &mut child_args, &root)?;
+    let (hooks, integration) = hooks(cwd, &mut child_args, &root)?;
     let mut child = Command::new("git");
     child.current_dir(cwd).args(&child_args);
     let writes = matches!(hooks, DetachAttach | IndexedPatch);
@@ -422,6 +479,7 @@ pub fn run(cwd: &Path, args: &[OsString]) -> Result<i32> {
     mutation::assert_clear(&repo)?;
     if writes && !repo.detached() {
         repo.assert_idle()?;
+        repo.assert_no_pull()?;
         ops::detach(&repo, false, true)?;
     }
     if hooks == IndexedPatch {
@@ -430,7 +488,7 @@ pub fn run(cwd: &Path, args: &[OsString]) -> Result<i32> {
     }
     let owned = repo.detached() && auto_attach(&repo)?;
     let notify = writes || hooks == Hooks::Commit;
-    let (before_head, had_base_op) = if owned && !user_quiet && notify {
+    let (before_head, had_base_op) = if owned && notify {
         (
             repo.head(false).ok().flatten(),
             repo.base_operation().ok().flatten().is_some(),
@@ -455,31 +513,16 @@ pub fn run(cwd: &Path, args: &[OsString]) -> Result<i32> {
             }
         };
         if matches!(result, Ok(0))
-            && !user_quiet
             && notify
             && let Some(reattached_repo) = reattached
         {
-            let head_moved = reattached_repo.head(false).ok().flatten() != before_head;
-            if head_moved || had_base_op {
-                let changed = count_sync_needed(&reattached_repo);
-                if changed == 1 {
-                    crate::format::eprintln_labeled(
-                        "",
-                        "overgit:",
-                        crate::format::Style::Info,
-                        "upstream changed 1 owned path; run overgit sync to merge it.",
-                    );
-                } else if changed > 1 {
-                    crate::format::eprintln_labeled(
-                        "",
-                        "overgit:",
-                        crate::format::Style::Info,
-                        &format!(
-                            "upstream changed {changed} owned paths; run overgit sync to merge them."
-                        ),
-                    );
-                }
-            }
+            return post_reattach(
+                &reattached_repo,
+                before_head.as_deref(),
+                had_base_op,
+                integration,
+                user_quiet,
+            );
         }
     }
     result

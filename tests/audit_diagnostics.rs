@@ -1,7 +1,6 @@
 mod support;
 #[cfg(test)]
 mod tests {
-    use crate::support::assert_file;
     use crate::support::row;
     use crate::support::{OutputExt as _, Sandbox};
     use base64::Engine as _;
@@ -28,105 +27,24 @@ mod tests {
     }
 
     #[test]
-    fn recovery_inventory_is_quiet_when_missing_or_empty() {
-        let sandbox = Sandbox::new(&[("f", b"base\n")]).initialized();
-        assert!(!has_code(&sandbox.doctor(0), "recovery-entries"));
-        fs::create_dir_all(sandbox.root.join(".overgit/local/backups")).unwrap();
-        assert!(!has_code(&sandbox.doctor(0), "recovery-entries"));
-        let status = sandbox.run("status");
-        assert!(
-            !String::from_utf8(status.stdout)
-                .unwrap()
-                .contains("recovery-entries")
-        );
-    }
-
-    #[test]
-    fn actual_recovery_entries_are_informational_without_reading_payloads() {
-        let sandbox = Sandbox::new(&[("f", b"base\n")]).initialized();
-        sandbox.own();
-        sandbox.write("f", b"secret staged-only recovery bytes\n");
-        sandbox.run("add --force f");
-        sandbox.write("f", b"current overlay\n");
-        sandbox.run("add --force f");
-        sandbox.run("commit -m current");
-        sandbox.overlay("gc --prune=now");
-        let backups = sandbox.root.join(".overgit/local/backups");
-        let rescue = fs::read_dir(&backups)
-            .unwrap()
-            .next()
-            .unwrap()
-            .unwrap()
-            .path();
-        assert_file(&rescue, "content", b"secret staged-only recovery bytes\n");
-        // Malformed metadata and incomplete archive formats remain visible without
-        // being parsed, validated, or mistaken for guaranteed recoverable versions.
-        fs::write(rescue.join("recovery.json"), b"malformed metadata\n").unwrap();
-        fs::create_dir(backups.join("pull-aborted-incomplete")).unwrap();
-        fs::write(backups.join("unrecognized-entry"), b"opaque data\n").unwrap();
-        let count = fs::read_dir(&backups).unwrap().count();
-        let before = sandbox.metadata();
-        let report = sandbox.doctor(0);
-        let info = row(&report, &serde_json::json!({"code": "recovery-entries"})).unwrap();
-        assert_eq!(info["severity"], "info");
-        assert_eq!(info["path"], ".overgit/local/backups");
-        assert_eq!(info["fixable"], false);
-        assert!(
-            info["message"]
-                .as_str()
-                .unwrap()
-                .starts_with(&format!("{count} local recovery entries"))
-        );
-        assert!(
-            info["message"]
-                .as_str()
-                .unwrap()
-                .contains("not been validated")
-        );
-        assert!(info["hint"].as_str().unwrap().contains("recovery inspect"));
-        let status = sandbox.run("status --porcelain").json();
-        assert!(has_code(&status["problems"], "recovery-entries"));
-        assert!(status["warnings"].as_array().unwrap().is_empty());
-        let text = String::from_utf8(sandbox.run("status").stdout).unwrap();
-        assert!(text.contains("info: recovery-entries"), "{text}");
-        assert!(text.contains(".overgit/local/backups"), "{text}");
-        assert!(!text.contains("warning: recovery-entries"), "{text}");
-        assert!(!text.contains("secret staged-only"), "{text}");
-        assert_eq!(sandbox.metadata(), before);
-        assert_file(&rescue, "recovery.json", b"malformed metadata\n");
-    }
-
-    #[test]
-    fn recovery_inventory_reports_symlinks_without_following_them() {
+    fn legacy_backups_directory_is_completely_ignored_by_doctor_and_status() {
         use std::os::unix::fs::symlink;
         let sandbox = Sandbox::new(&[("f", b"base\n")]).initialized();
+        sandbox.own();
+        let backups = sandbox.root.join(".overgit/local/backups");
+        fs::create_dir_all(backups.join("old-rescue")).unwrap();
+        fs::write(backups.join("old-rescue/content"), b"legacy bytes\n").unwrap();
         let outside = sandbox.temporary.path().join("outside");
         fs::create_dir(&outside).unwrap();
-        fs::write(outside.join("private"), b"outside bytes\n").unwrap();
-        let backups = sandbox.root.join(".overgit/local/backups");
-        fs::create_dir_all(backups.parent().unwrap()).unwrap();
-        symlink(&outside, &backups).unwrap();
-        let report = sandbox.doctor(4);
-        assert!(has_code(&report, "recovery-storage-unavailable"));
-        assert!(!has_code(&report, "recovery-entries"));
-        fs::remove_file(&backups).unwrap();
-        fs::create_dir(&backups).unwrap();
         symlink(&outside, backups.join("linked-entry")).unwrap();
-        let report = sandbox.doctor(4);
-        assert!(has_code(&report, "recovery-storage-unsafe"));
+        let report = sandbox.doctor(0);
+        assert!(report.as_array().unwrap().is_empty(), "{report}");
         let status = sandbox.run("status --porcelain").json();
-        assert!(has_code(&status["problems"], "recovery-storage-unsafe"));
-        assert!(
-            status["warnings"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|warning| warning
-                    .as_str()
-                    .unwrap()
-                    .contains("recovery-storage-unsafe"))
-        );
-        assert_file(&outside, "private", b"outside bytes\n");
+        assert!(status["problems"].as_array().unwrap().is_empty());
+        assert!(status["warnings"].as_array().unwrap().is_empty());
+        let text = String::from_utf8(sandbox.run("status").stdout).unwrap();
+        assert!(!text.contains("recovery-"), "{text}");
+        assert!(!text.contains("backups"), "{text}");
     }
 
     #[test]
@@ -312,7 +230,7 @@ mod tests {
         assert_eq!(manifest["entries"]["f"]["kind"], "override");
         assert_eq!(sandbox.run("list --porcelain").stdout, b"override\tf\0");
         sandbox.assert_file("f", b"ordinary local edit\n");
-        sandbox.assert_backups(&[b"corrupt indexed manifest\n"]);
+        assert!(!sandbox.root.join(".overgit/local/backups").exists());
     }
 
     #[test]
@@ -451,7 +369,7 @@ mod tests {
     }
 
     #[test]
-    fn doctor_fix_rescues_uncommitted_whiteout_content_only_once() {
+    fn doctor_fix_refuses_to_clobber_uncommitted_whiteout_content() {
         let sandbox = Sandbox::new(&[("f", b"base\n")]).initialized();
         sandbox.run("rm f");
         sandbox.run("commit -m whiteout");
@@ -460,17 +378,14 @@ mod tests {
         sandbox.overlay("add --force f");
 
         let report = sandbox.doctor(4);
-        assert!(has_code(&report, "whiteout-tracked"));
-        assert!(has_code(&report, "worktree-drift"));
+        let wt = row(&report, &serde_json::json!({"code": "whiteout-tracked"})).unwrap();
+        assert_eq!(wt["fixable"], false);
+        let wd = row(&report, &serde_json::json!({"code": "worktree-drift"})).unwrap();
+        assert_eq!(wd["fixable"], false);
 
-        sandbox.run("doctor --fix");
-        assert!(!sandbox.root.join("f").exists());
-        assert!(sandbox.overlay("ls-files --stage -- f").is_empty());
-
-        let backups: Vec<_> = fs::read_dir(sandbox.root.join(".overgit/local/backups"))
-            .unwrap()
-            .map(|entry| fs::read(entry.unwrap().path().join("content")).unwrap())
-            .collect();
-        assert_eq!(backups, vec![content.to_vec()]);
+        sandbox.cli("doctor --fix", 4);
+        sandbox.assert_file("f", content);
+        assert!(!sandbox.overlay("ls-files --stage -- f").is_empty());
+        assert!(!sandbox.root.join(".overgit/local/backups").exists());
     }
 }

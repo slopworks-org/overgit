@@ -11,7 +11,7 @@ fn every_command_help_works_without_git_or_a_repository() -> anyhow::Result<()> 
         "clone",
         "add",
         "rm",
-        "restore",
+        "untrack",
         "list",
         "which",
         "status",
@@ -28,11 +28,6 @@ fn every_command_help_works_without_git_or_a_repository() -> anyhow::Result<()> 
         "sync",
         "resolve",
         "doctor",
-        "recovery",
-        "recovery list",
-        "recovery inspect",
-        "recovery restore",
-        "recovery prune",
         "hooks",
         "hooks install",
         "hooks uninstall",
@@ -110,7 +105,11 @@ fn help_clarifies_attach_sync_and_base_pull_workflow() -> anyhow::Result<()> {
     };
 
     let root_help = run_help(&["--help"])?;
+    assert!(root_help.contains("Everyday commands:"), "{root_help}");
+    assert!(root_help.contains("Inspection & plumbing:"), "{root_help}");
     assert!(root_help.contains("attach"), "{root_help}");
+    assert!(root_help.contains("untrack"), "{root_help}");
+    assert!(!root_help.contains("recovery"), "{root_help}");
     assert!(!root_help.contains("[alias: attach]"), "{root_help}");
     assert!(
         !root_help.lines().any(|line| {
@@ -151,15 +150,17 @@ fn help_clarifies_attach_sync_and_base_pull_workflow() -> anyhow::Result<()> {
         "{sync_help}"
     );
 
-    let removed = Command::new(env!("CARGO_BIN_EXE_overgit"))
-        .current_dir(temp.path())
-        .arg("apply")
-        .output()?;
-    assert_eq!(removed.status.code(), Some(2));
-    assert!(
-        removed.stderr_text().contains("unrecognized subcommand"),
-        "{}",
-        removed.stderr_text()
-    );
+    for removed_cmd in ["apply", "restore", "recovery"] {
+        let removed = Command::new(env!("CARGO_BIN_EXE_overgit"))
+            .current_dir(temp.path())
+            .arg(removed_cmd)
+            .output()?;
+        assert_eq!(removed.status.code(), Some(2), "{removed_cmd}");
+        assert!(
+            removed.stderr_text().contains("unrecognized subcommand"),
+            "{removed_cmd}: {}",
+            removed.stderr_text()
+        );
+    }
     Ok(())
 }

@@ -157,7 +157,7 @@ mod tests {
             human.contains("paths: \"f1\", \"f2\", \"f3\", \"f4\", \"f5\" (+2 more)"),
             "{human}"
         );
-        let expected_hint = "run overgit base pull, then overgit sync";
+        let expected_hint = "run overgit base pull";
         assert_eq!(human.matches(expected_hint).count(), 1, "{human}");
 
         let porcelain = sandbox.cli("doctor --porcelain", 4).json();
@@ -423,7 +423,7 @@ mod tests {
         // Case 2: corrupt pull state (pull-state-invalid) must exit 4, not crash with exit 1.
         let corrupt_pull = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
         corrupt_pull.commit_file("owned.txt", b"saved\n", "own");
-        corrupt_pull.write(".overgit/local/pull/state.json", b"{broken\n");
+        corrupt_pull.write(".overgit/local/pull.json", b"{broken\n");
         corrupt_pull.write(".overgit/manifest.json", b"corrupt working copy\n");
 
         let out = corrupt_pull
@@ -465,7 +465,7 @@ mod tests {
             sandbox.overlay("show :.overgit/manifest.json"),
             valid_manifest
         );
-        sandbox.assert_backups(&[corrupt_staged]);
+        assert!(!sandbox.root.join(".overgit/local/backups").exists());
     }
 
     #[test]
@@ -623,7 +623,7 @@ mod tests {
             flat.contains("run overgit resolve --adopt \"collision.txt\" or overgit resolve --take-upstream \"collision.txt\""),
             "{stderr}"
         );
-        assert!(flat.contains("overgit sync --continue"), "{stderr}");
+        assert!(!flat.contains("overgit sync --continue"), "{stderr}");
         // Verify whiteout resolve --keep works outside the active sync (since upstream content updates auto-sync whiteouts).
         sandbox.run("sync --abort");
         let whiteout_resolve = sandbox.run("resolve --keep whiteout.txt");

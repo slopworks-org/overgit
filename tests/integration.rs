@@ -97,7 +97,7 @@ mod tests {
         assert_file(root, ".agents/team/new", b"upstream");
         assert!(!root.join(".agents/new").exists());
         sandbox.run("attach");
-        sandbox.run("restore .agents");
+        sandbox.run("untrack .agents");
         assert!(manifest(root).get("opaque").is_none());
         assert_file(root, ".agents/config", b"base");
         assert_file(root, ".agents/team/new", b"upstream");
@@ -150,13 +150,13 @@ mod tests {
         sandbox.clean_base();
 
         write(root, "rules/tool/untracked", b"untracked");
-        sandbox.reject("restore rules");
+        sandbox.reject("untrack rules");
         assert_file(root, "rules/tool/untracked", b"untracked");
         assert_file(root, "rules/tool/new/script", b"personal script");
         assert_eq!(manifest(root)["opaque"], serde_json::json!(["rules"]));
         fs::remove_file(root.join("rules/tool/untracked")).unwrap();
 
-        sandbox.run("restore rules");
+        sandbox.run("untrack rules");
         assert_file(root, "rules/tool", b"base file");
         assert_file(root, "rules/skills/nested/item", b"base skill");
         assert_file(&external, "nested/item", b"external skill");
@@ -169,7 +169,7 @@ mod tests {
     }
 
     #[test]
-    fn opaque_attach_force_preserves_detached_state_when_obstructed() {
+    fn opaque_attach_preserves_detached_state_when_obstructed_and_force_clears_obstruction() {
         let sandbox = Sandbox::new(&[("rules/a", b"base a"), ("rules/tool/base", b"base tool")]);
         let root = &sandbox.root;
         sandbox.init();
@@ -183,21 +183,22 @@ mod tests {
         let flags = git_ok(root, "ls-files -v -z");
         let marker = content(root, ".overgit/local/detached.json");
         let exclude = content(root, ".git/info/exclude");
-        let check_failed_attach = || {
-            sandbox.reject("attach --force");
-            assert_eq!(git_ok(root, "ls-files -v -z"), flags);
-            assert_file(root, "rules/tool/base", b"base tool");
-            assert_file(root, "rules/tool/local", b"untracked tool data");
-            assert_eq!(content(root, ".overgit/local/detached.json"), marker);
-            assert_eq!(content(root, ".git/info/exclude"), exclude);
-            assert!(!root.join(".overgit/local/mutation.json").exists());
-        };
-        check_failed_attach();
+        // Without --force, directory obstruction refuses and preserves detached state.
+        sandbox.reject("attach");
+        assert_eq!(git_ok(root, "ls-files -v -z"), flags);
+        assert_file(root, "rules/tool/base", b"base tool");
+        assert_file(root, "rules/tool/local", b"untracked tool data");
         assert_file(root, "rules/a/keep", b"obstructing directory");
+        assert_eq!(content(root, ".overgit/local/detached.json"), marker);
+        assert_eq!(content(root, ".git/info/exclude"), exclude);
+        assert!(!root.join(".overgit/local/mutation.json").exists());
 
+        // Even with --force, file_or_directory non-empty dir ("rules/tool" with untracked child) refuses and rolls back.
         let saved = sandbox.temporary.path();
         fs::rename(root.join("rules/a"), saved.join("saved-a")).unwrap();
-        check_failed_attach();
+        sandbox.reject("attach --force");
+        assert_file(root, "rules/tool/local", b"untracked tool data");
+        assert_eq!(content(root, ".overgit/local/detached.json"), marker);
 
         fs::rename(root.join("rules/tool/local"), saved.join("saved-local")).unwrap();
         sandbox.run("attach");
@@ -218,7 +219,7 @@ mod tests {
             manifest(&sandbox.root)["opaque"],
             serde_json::json!(["config"])
         );
-        sandbox.run("restore config");
+        sandbox.run("untrack config");
         assert!(manifest(&sandbox.root).get("opaque").is_none());
     }
 
@@ -258,7 +259,7 @@ mod tests {
         sandbox.run("sync");
         assert!(!sandbox.root.join("rules").exists());
         sandbox.clean_base();
-        sandbox.run("restore rules");
+        sandbox.run("untrack rules");
         sandbox.assert_file("rules", b"new upstream file");
         sandbox.clean_base();
     }
@@ -286,12 +287,12 @@ mod tests {
             serde_json::json!(["assets/fonts", "assets/icons"])
         );
 
-        sandbox.run("restore assets/icons");
+        sandbox.run("untrack assets/icons");
         assert_eq!(
             manifest(root)["opaque"],
             serde_json::json!(["assets/fonts"])
         );
-        sandbox.run("restore --all");
+        sandbox.run("untrack --all");
         assert!(manifest(root).get("opaque").is_none());
         assert_file(root, "assets", b"upstream file");
         assert_eq!(git_ok(root, "ls-files -v assets"), b"H assets\n");
@@ -310,7 +311,7 @@ mod tests {
         assert!(!root.join("rules/added").exists());
         assert_eq!(manifest(root)["entries"], serde_json::json!({}));
         sandbox.clean_base();
-        sandbox.run("restore rules");
+        sandbox.run("untrack rules");
         assert_file(root, "rules/added", b"upstream collision");
     }
 
@@ -334,7 +335,7 @@ mod tests {
         assert!(!tree.contains("untouched\n"));
         assert!(!sandbox.root.join("obsolete").exists());
         assert_eq!(sandbox.overlay("show HEAD:config"), b"personal\n");
-        sandbox.run("restore --all");
+        sandbox.run("untrack --all");
         sandbox.assert_file("config", b"base\n");
         sandbox.assert_file("obsolete", b"old\n");
         assert!(!sandbox.root.join("tools/dev").exists());
@@ -342,21 +343,17 @@ mod tests {
     }
 
     #[test]
-    fn restore_and_rm_reject_unstaged_overlay_edits_and_force_rescues_them() {
+    fn untrack_and_rm_reject_unstaged_overlay_edits_and_force_overwrites_without_backups() {
         let sandbox = Sandbox::new(&[("config", b"base\n")]).initialized();
         sandbox.commit_file("config", b"owned\n", "own");
         sandbox.write("config", b"uncommitted unique bytes\n");
-        sandbox.reject("restore config");
+        sandbox.reject("untrack config");
         sandbox.assert_file("config", b"uncommitted unique bytes\n");
         sandbox.reject("rm config");
         sandbox.assert_file("config", b"uncommitted unique bytes\n");
-        sandbox.run("restore --force config");
+        sandbox.run("untrack --force config");
         sandbox.assert_file("config", b"base\n");
-        assert!(
-            backup_contents(&sandbox.root.join(".overgit/local/backups"), None)
-                .iter()
-                .any(|bytes| bytes == b"uncommitted unique bytes\n")
-        );
+        assert!(!sandbox.root.join(".overgit/local/backups").exists());
         sandbox.clean_base();
     }
 
@@ -378,7 +375,7 @@ mod tests {
         assert_eq!(git_ok(&sandbox.root, "show :staged"), index_before);
         sandbox.assert_file("local", b"unstaged content\n");
         sandbox.run("attach");
-        sandbox.run("restore config");
+        sandbox.run("untrack config");
         assert_eq!(git_ok(&sandbox.root, "show :staged"), index_before);
         sandbox.assert_file("local", b"unstaged content\n");
     }
@@ -395,7 +392,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_dry_run_is_read_only_and_rescues_unexpected_bytes() {
+    fn attach_dry_run_is_read_only_and_refuses_dirty_unless_forced() {
         let sandbox = Sandbox::new(&[("config", b"base\n")]).initialized();
         sandbox.write("config", b"owned\n");
         sandbox.write("added", b"added bytes\n");
@@ -407,14 +404,12 @@ mod tests {
         sandbox.assert_file("config", b"unexpected local bytes\n");
         assert!(!sandbox.root.join("added").exists());
         assert!(!sandbox.root.join(".overgit/local/backups").exists());
-        sandbox.run("attach");
+        sandbox.cli("attach", 1);
+        sandbox.assert_file("config", b"unexpected local bytes\n");
+        sandbox.run("attach --force");
         sandbox.assert_file("config", b"owned\n");
         sandbox.assert_file("added", b"added bytes\n");
-        assert!(
-            backup_contents(&sandbox.root.join(".overgit/local/backups"), None)
-                .iter()
-                .any(|bytes| bytes == b"unexpected local bytes\n")
-        );
+        assert!(!sandbox.root.join(".overgit/local/backups").exists());
         sandbox.cli("attach --dry-run", 0);
         sandbox.clean_base();
     }
@@ -553,8 +548,8 @@ mod tests {
         sandbox.reject("commit -m 'must refuse'");
         sandbox.run("status");
         sandbox.write("conflict", b"hand resolved\n");
-        sandbox.run("resolve conflict");
-        sandbox.run("sync --continue");
+        let resolved = sandbox.run("resolve conflict");
+        assert!(resolved.stdout_text().contains("sync complete"));
         sandbox.run("commit -m merged");
         sandbox.clean_base();
     }
@@ -595,7 +590,6 @@ mod tests {
         sandbox.cli("resolve --keep deleted", 3);
         sandbox.cli("resolve --take-upstream binary", 3);
         sandbox.run("resolve --drop collision");
-        sandbox.run("sync --continue");
         sandbox.assert_file("deleted", b"mine\n");
         sandbox.assert_file("binary", b"upstream\0bytes");
         sandbox.assert_file("collision", b"upstream added\n");
@@ -668,7 +662,7 @@ mod tests {
     }
 
     #[test]
-    fn clone_into_existing_base_rescues_unexpected_content() {
+    fn clone_into_existing_base_refuses_dirty_and_overwrites_clean_base_without_force() {
         let sandbox = Sandbox::new(&[("config", b"base\n")]);
         sandbox.init();
         sandbox.commit_file("config", b"mine\n", "own");
@@ -681,14 +675,22 @@ mod tests {
                 "clone",
                 sandbox.root.join(".overgit/gitdir").to_str().unwrap(),
             ],
+            1,
+        );
+        assert_file(&other, "config", b"existing uncommitted bytes\n");
+        assert!(!other.join(".overgit/local/backups").exists());
+        // Once base file is clean, clone/attach installs overlay without requiring --force.
+        write(&other, "config", b"base\n");
+        cli_code(
+            &other,
+            &[
+                "clone",
+                sandbox.root.join(".overgit/gitdir").to_str().unwrap(),
+            ],
             0,
         );
         assert_file(&other, "config", b"mine\n");
-        assert!(
-            backup_contents(&other.join(".overgit/local/backups"), None)
-                .iter()
-                .any(|bytes| bytes == b"existing uncommitted bytes\n")
-        );
+        assert!(!other.join(".overgit/local/backups").exists());
     }
 
     #[test]
@@ -933,7 +935,7 @@ mod tests {
     }
 
     #[test]
-    fn apply_force_rescues_obstructing_directory_recursively() {
+    fn attach_force_removes_obstructing_directory_without_backups() {
         let sandbox = Sandbox::new(&[]);
         sandbox.init();
         sandbox.commit_file("owned", b"overlay content\n", "own");
@@ -943,11 +945,7 @@ mod tests {
         sandbox.assert_file("owned/nested/valuable", b"directory data\n");
         sandbox.run("attach --force");
         sandbox.assert_file("owned", b"overlay content\n");
-        assert!(
-            backup_contents(&sandbox.root.join(".overgit/local/backups"), None)
-                .iter()
-                .any(|bytes| bytes == b"directory data\n")
-        );
+        assert!(!sandbox.root.join(".overgit/local/backups").exists());
     }
 
     #[test]
@@ -991,10 +989,10 @@ mod tests {
     }
 
     #[test]
-    fn restore_keep_file_unowns_an_add_and_preserves_its_bytes() {
+    fn untrack_keep_file_unowns_an_add_and_preserves_its_bytes() {
         let sandbox = Sandbox::new(&[]).initialized();
         sandbox.own_file("keep", b"keep these bytes\n");
-        sandbox.run("restore --keep-file keep");
+        sandbox.run("untrack --keep-file keep");
         sandbox.assert_file("keep", b"keep these bytes\n");
         assert!(
             !git(&sandbox.root, &["check-ignore", "keep"])
@@ -1011,7 +1009,7 @@ mod tests {
     }
 
     #[test]
-    fn restore_keep_file_preserves_an_add_that_upstream_now_tracks() {
+    fn untrack_keep_file_preserves_an_add_that_upstream_now_tracks() {
         let sandbox = Sandbox::new(&[]);
         let root = &sandbox.root;
         sandbox.init();
@@ -1019,7 +1017,7 @@ mod tests {
         sandbox.upstream(&[("config", Some(b"new base\n"))]);
         assert_file(root, "config", b"personal\n");
 
-        sandbox.run("restore --keep-file config");
+        sandbox.run("untrack --keep-file config");
         assert_file(root, "config", b"personal\n");
         assert!(sandbox.run("list --porcelain").stdout.is_empty());
         assert_eq!(
@@ -1043,7 +1041,6 @@ mod tests {
         sandbox.cli("sync --only first", 3);
         sandbox.assert_file("second", b"second mine\n");
         sandbox.run("resolve --keep first");
-        sandbox.run("sync --continue");
         sandbox.assert_file("first", b"first mine\n");
         sandbox.cli("sync --only first --dry-run", 0);
         sandbox.cli("sync --dry-run", 4);
@@ -1058,13 +1055,18 @@ mod tests {
         sandbox.write("edited", b"dirty");
         for args in [vec!["status"], vec!["status", "--short"]] {
             let output = String::from_utf8(sandbox.run(&args).stdout).unwrap();
-            assert!(!output.contains("\"hidden\""));
-            assert!(output.contains("\"edited\""));
+            assert!(!output.contains("hidden"), "{output}");
+            assert!(output.contains("edited"), "{output}");
+            assert!(output.contains("modified"), "{output}");
         }
-        for flag in ["--all", "--porcelain"] {
-            let output = String::from_utf8(sandbox.run(&["status", flag]).stdout).unwrap();
-            assert!(output.contains("\"hidden\""));
-        }
+        let all_output = String::from_utf8(sandbox.run(&["status", "--all"]).stdout).unwrap();
+        assert!(all_output.contains("hidden"), "{all_output}");
+        let porcelain_output =
+            String::from_utf8(sandbox.run(&["status", "--porcelain"]).stdout).unwrap();
+        assert!(
+            porcelain_output.contains("\"hidden\""),
+            "{porcelain_output}"
+        );
     }
 
     #[test]
@@ -1137,7 +1139,7 @@ mod tests {
         sandbox.assert_file("config", b"mine\n");
     }
     #[test]
-    fn conflicting_overlay_pull_leaves_original_head_index_and_worktree_intact() {
+    fn conflicting_overlay_pull_writes_markers_and_keeps_head_index_and_base_clean() {
         let sandbox = Sandbox::new(&[("config", b"base\n")]);
         let remote = sandbox.init_remote();
         sandbox.commit_file("config", b"initial overlay\n", "initial");
@@ -1152,16 +1154,19 @@ mod tests {
         let index_before = sandbox.overlay("ls-files --stage -z");
         let manifest_before = sandbox.read(".overgit/manifest.json");
         let base_index_before = git_ok(&sandbox.root, "ls-files --stage -z");
-        sandbox.reject("pull --no-rebase origin main");
+        sandbox.cli("pull --no-rebase origin main", 3);
         assert_eq!(sandbox.overlay("rev-parse HEAD"), head_before);
         assert_eq!(sandbox.overlay("ls-files --stage -z"), index_before);
-        sandbox.assert_file("config", b"local conflicting commit\n");
+        assert!(String::from_utf8_lossy(&sandbox.read("config")).contains("<<<<<<<"));
         assert_eq!(sandbox.read(".overgit/manifest.json"), manifest_before);
         assert_eq!(
             git_ok(&sandbox.root, "ls-files --stage -z"),
             base_index_before
         );
         assert!(!sandbox.root.join(".overgit/gitdir/MERGE_HEAD").exists());
+        sandbox.clean_base();
+        sandbox.run("pull --abort");
+        sandbox.assert_file("config", b"local conflicting commit\n");
         sandbox.clean_base();
     }
 

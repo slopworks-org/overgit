@@ -11,8 +11,8 @@ Keep private scripts, local configuration overrides, and personal tooling on top
 
 - **Add and override files** — Track private files or override base-tracked configs while keeping base `git status` clean.
 - **Hide and replace upstream paths** — Mask individual base files (whiteouts), replace whole directories (opaque directories), or hide tracked files with gitignore-style glob patterns (`overgit rm --pattern`).
-- **Sync and share across machines** — Push, pull, and clone your overlay like any Git repo, update the base with `overgit base pull`, three-way merge upstream changes with `overgit sync`, and use paired Git worktrees.
-- **Built for safety** — Atomic mutations with automatic rollback, local recovery backups (`overgit recovery`), and health diagnostics (`overgit doctor`).
+- **Sync and share across machines** — Push, pull, and clone your overlay like any Git repo, update and auto-sync the base in one step with `overgit base pull`, and use paired Git worktrees.
+- **Built for safety** — Atomic mutations with automatic crash rollback, standard dirty-file protection, and health diagnostics (`overgit doctor`).
 
 ## Quick start
 
@@ -22,9 +22,8 @@ overgit add personal.sh config.toml
 overgit rm --pattern SPEC.md
 overgit commit -m "personal setup"
 
-# Update the base repo, then merge upstream changes into owned files
+# Update the base repo and automatically three-way merge changes into owned files
 overgit base pull
-overgit sync
 ```
 
 Run `overgit --help` (and `overgit <command> --help`) for workflows, syncing, and safety guidance.

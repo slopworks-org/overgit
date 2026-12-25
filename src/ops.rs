@@ -192,7 +192,29 @@ fn check_directory_excludes(
 }
 
 pub fn exclude_bytes(repo: &Repo, desired: Option<&Manifest>, mounted: bool) -> Result<Vec<u8>> {
-    projected_excludes_with_index(repo, desired, mounted, &BTreeMap::new(), None)
+    projected_excludes_with_index(
+        repo,
+        desired,
+        mounted,
+        &BTreeMap::new(),
+        None,
+        &BTreeSet::new(),
+    )
+}
+pub fn exclude_bytes_with_extra(
+    repo: &Repo,
+    desired: Option<&Manifest>,
+    mounted: bool,
+    extra_untracked: &BTreeSet<String>,
+) -> Result<Vec<u8>> {
+    projected_excludes_with_index(
+        repo,
+        desired,
+        mounted,
+        &BTreeMap::new(),
+        None,
+        extra_untracked,
+    )
 }
 fn unmanaged_excludes(repo: &Repo) -> Result<Vec<u8>> {
     let path = repo.common.join("info/exclude");
@@ -231,6 +253,7 @@ fn projected_excludes_with_index(
     mounted: bool,
     ignore_changes: &BTreeMap<&str, Option<&Snapshot>>,
     current_base_index: Option<&BTreeMap<String, (String, String)>>,
+    extra_untracked: &BTreeSet<String>,
 ) -> Result<Vec<u8>> {
     let mut unmanaged = unmanaged_excludes(repo)?;
     let mut additions = BTreeSet::new();
@@ -287,6 +310,17 @@ fn projected_excludes_with_index(
                     assert_reserved_alias_safe(&root, path, &alias)?;
                     additions.insert(ignore_pattern(&alias)?);
                     protected.insert(alias);
+                }
+            }
+        }
+        if root == repo.root {
+            for path in extra_untracked {
+                if !base_index.contains_key(path) {
+                    for alias in [path.clone(), path.nfc().collect(), path.nfd().collect()] {
+                        assert_reserved_alias_safe(&root, path, &alias)?;
+                        additions.insert(ignore_pattern(&alias)?);
+                        protected.insert(alias);
+                    }
                 }
             }
         }
@@ -402,7 +436,7 @@ fn resolve_add_entry(
     }
 }
 
-pub fn add(repo: &Repo, inputs: &[PathBuf], force: bool, mode: AddMode) -> Result<i32> {
+pub fn add(repo: &Repo, inputs: &[PathBuf], _force: bool, mode: AddMode) -> Result<i32> {
     repo.require_mounted()?;
     let mut paths = BTreeSet::new();
     let gitlinks = repo.gitlinks()?;
@@ -421,25 +455,6 @@ pub fn add(repo: &Repo, inputs: &[PathBuf], force: bool, mode: AddMode) -> Resul
             "ambiguous path {path:?}; use the existing overlay index spelling"
         );
         repo.staged_base_safe(&path)?;
-        if let Some(existing) = manifest.entries.get(&path)
-            && existing.kind != Kind::Delete
-            && !force
-        {
-            if mode == AddMode::Replace
-                && existing.kind != Kind::Replace
-                && (existing.kind != Kind::Add || repo.index_file(&path, false)?.is_some())
-            {
-                crate::say!("already owned {path:?}; use --force to restage or switch to replace");
-            } else if mode == AddMode::Override
-                && existing.kind != Kind::Override
-                && (existing.kind != Kind::Add || repo.index_file(&path, false)?.is_some())
-            {
-                crate::say!("already owned {path:?}; use --force to restage or switch to override");
-            } else {
-                crate::say!("already owned {path:?}; use --force to restage");
-            }
-            continue;
-        }
         let value = repo
             .work(&path)?
             .with_context(|| format!("missing file {path:?}"))?;
@@ -481,7 +496,7 @@ pub fn add(repo: &Repo, inputs: &[PathBuf], force: bool, mode: AddMode) -> Resul
 #[derive(Clone, Copy)]
 pub enum Removal {
     Whiteout,
-    Restore { all: bool, keep_file: bool },
+    Untrack { all: bool, keep_file: bool },
 }
 
 fn select_removals(
@@ -493,7 +508,7 @@ fn select_removals(
 ) -> Result<(Manifest, BTreeSet<String>)> {
     let mut manifest = previous.clone();
     let mut candidates: BTreeSet<_> = repo.managed_files(previous)?.into_keys().collect();
-    if let Removal::Restore { all: true, .. } = action {
+    if let Removal::Untrack { all: true, .. } = action {
         manifest.opaque.clear();
         manifest.patterns.clear();
         return Ok((manifest, candidates));
@@ -553,11 +568,11 @@ fn select_removals(
         }
         if !remove && !directory && !candidates.contains(&path) {
             if let Some(dir) = manifest.opaque_directory(&path) {
-                anyhow::bail!("restore opaque directory {dir:?} to expose base files at {path:?}");
+                anyhow::bail!("untrack opaque directory {dir:?} to expose base files at {path:?}");
             }
             if let Some(pattern) = manifest.matching_pattern(&path) {
                 anyhow::bail!(
-                    "restore pattern {pattern:?} with --pattern to expose base files at {path:?}"
+                    "untrack pattern {pattern:?} with --pattern to expose base files at {path:?}"
                 );
             }
         }
@@ -592,10 +607,10 @@ fn build_removal_plans(
     force: bool,
     action: Removal,
 ) -> Result<Vec<RemovalPlan>> {
-    let restore = matches!(action, Removal::Restore { .. });
+    let untrack = matches!(action, Removal::Untrack { .. });
     let keep_file = matches!(
         action,
-        Removal::Restore {
+        Removal::Untrack {
             keep_file: true,
             ..
         }
@@ -612,30 +627,49 @@ fn build_removal_plans(
         } else {
             None
         };
-        let work = reader.work(&path)?;
-        let clean = if let Some(entry) = prior {
-            work.is_none() || (entry.kind != Kind::Delete && work == overlay_staged)
-        } else {
-            work == base || (previous.is_masked(&path) && work.is_none())
-        };
-        ensure!(
-            clean || force,
-            "uncommitted changes at {path:?}; use --force to back them up first"
-        );
-        if !restore {
+        let masked = manifest.is_masked(&path);
+        let keep = untrack
+            && keep_file
+            && (!masked || base.is_none())
+            && prior.is_some_and(|entry| entry.kind == Kind::Add);
+        let trust_overlay = prior.is_some_and(|entry| entry.kind != Kind::Delete);
+        match reader.work(&path) {
+            Ok(Some(work)) if !keep => {
+                let clean = reader.is_clean_work(
+                    &path,
+                    &work,
+                    overlay_staged.as_ref().or(base.as_ref()),
+                    trust_overlay,
+                )?;
+                ensure!(
+                    clean || force,
+                    "uncommitted changes at {path:?}; commit them or use --force to overwrite"
+                );
+            }
+            Ok(_) => {}
+            Err(error) => {
+                let absolute = reader.safe_path(&path)?;
+                let is_obstruction = crate::repo::optional(fs::symlink_metadata(&absolute))?
+                    .is_some_and(|m| m.is_dir() || (!m.is_file() && !m.file_type().is_symlink()));
+                if is_obstruction && !keep {
+                    ensure!(
+                        force,
+                        "directory obstruction at {path:?}; remove it or use --force to overwrite"
+                    );
+                } else {
+                    return Err(error);
+                }
+            }
+        }
+        if !untrack {
             repo.staged_base_safe(&path)?;
         }
-        let masked = manifest.is_masked(&path);
-        let value = if restore && !masked {
+        let value = if untrack && !masked {
             base.clone()
         } else {
             None
         };
-        let keep = restore
-            && keep_file
-            && (!masked || base.is_none())
-            && prior.is_some_and(|entry| entry.kind == Kind::Add);
-        let entry = if !restore && !masked && base.is_some() {
+        let entry = if !untrack && !masked && base.is_some() {
             Some(Entry {
                 kind: Kind::Delete,
                 base: prior
@@ -662,11 +696,11 @@ pub fn remove(
     force: bool,
     action: Removal,
 ) -> Result<i32> {
-    let restore = matches!(action, Removal::Restore { .. });
+    let untrack = matches!(action, Removal::Untrack { .. });
     repo.require_mounted()?;
     let previous = repo.manifest()?;
     let (mut manifest, paths) = select_removals(repo, &previous, inputs, patterns, action)?;
-    if !restore {
+    if !untrack {
         repo.assert_patterns_unstaged(&manifest, patterns.iter().map(String::as_str))?;
     }
     if paths.is_empty() && manifest == previous {
@@ -686,8 +720,12 @@ pub fn remove(
     manifest.validate()?;
     let managed = repo.managed_files(&manifest)?;
     plans.sort_by_key(|plan| plan.value.is_some());
-    let paths: Vec<_> = plans.iter().map(|plan| plan.path.clone()).collect();
-    crate::mutation::run(repo, &paths, || {
+    let journal_paths: Vec<_> = plans
+        .iter()
+        .filter(|plan| repo.work(&plan.path).is_ok())
+        .map(|plan| plan.path.clone())
+        .collect();
+    crate::mutation::run(repo, &journal_paths, || {
         let (hide, unhide): (Vec<_>, Vec<_>) = plans
             .iter()
             .map(|plan| plan.path.as_str())
@@ -710,7 +748,7 @@ pub fn remove(
             let target = repo.for_replacement_pass(plans.iter().map(|plan| plan.path.as_str()));
             for (plan, unstaged) in plans.iter().zip(&unstaged_by_plan) {
                 if !plan.keep {
-                    let mask = if restore { &previous } else { &manifest };
+                    let mask = if untrack { &previous } else { &manifest };
                     target.replace_managed(
                         mask,
                         &plan.path,
@@ -728,11 +766,11 @@ pub fn remove(
     for plan in plans {
         crate::say!(
             "{} {:?}",
-            if restore { "restored" } else { "removed" },
+            if untrack { "untracked" } else { "removed" },
             plan.path
         );
     }
-    report_mask_changes(repo, &previous, &manifest, restore)?;
+    report_mask_changes(repo, &previous, &manifest, untrack)?;
     Ok(0)
 }
 
@@ -740,14 +778,14 @@ fn report_mask_changes(
     repo: &Repo,
     previous: &Manifest,
     manifest: &Manifest,
-    restore: bool,
+    untrack: bool,
 ) -> Result<()> {
     for dir in manifest.opaque.difference(&previous.opaque) {
         crate::say!("marked directory {dir:?} opaque");
     }
     for dir in previous.opaque.difference(&manifest.opaque) {
-        if restore {
-            crate::say!("restored opaque directory {dir:?}");
+        if untrack {
+            crate::say!("untracked opaque directory {dir:?}");
         } else {
             // A nested mask can outlive its last base file. There may be no
             // concrete leaves in the transaction to prune its empty parents.
@@ -758,7 +796,7 @@ fn report_mask_changes(
         crate::say!("added pattern {pattern:?}");
     }
     for pattern in previous.patterns.difference(&manifest.patterns) {
-        crate::say!("restored pattern {pattern:?}");
+        crate::say!("untracked pattern {pattern:?}");
     }
     Ok(())
 }
@@ -854,13 +892,16 @@ fn verify_files(repo: &Repo, manifest: &Manifest, installing: bool, bulk: bool) 
 
 pub fn reconcile(repo: &Repo, dry_run: bool, force: bool) -> Result<bool> {
     repo.assert_idle()?;
+    repo.assert_no_pull()?;
     let manifest = repo.manifest()?;
     mount(
         repo,
         &manifest,
         &repo.managed_files(&manifest)?,
         Some((dry_run, force)),
+        force,
         true,
+        &BTreeSet::new(),
     )
 }
 /// Pull supplies the exact layout already protected by its installation journal.
@@ -868,10 +909,20 @@ pub fn reconcile_pull(
     repo: &Repo,
     manifest: &Manifest,
     managed: &std::collections::BTreeMap<String, Kind>,
+    force: bool,
     trust_overlay_head: bool,
+    force_paths: &BTreeSet<String>,
 ) -> Result<bool> {
     repo.assert_idle()?;
-    mount(repo, manifest, managed, None, trust_overlay_head)
+    mount(
+        repo,
+        manifest,
+        managed,
+        None,
+        force,
+        trust_overlay_head,
+        force_paths,
+    )
 }
 /// No filters run while proving the clean prefix. Every file from the first
 /// discrepancy onward gets the ordinary live planning and backup decisions.
@@ -924,40 +975,45 @@ type MountPlan<'a> = (&'a String, Option<Snapshot>, Option<Snapshot>);
     clippy::struct_excessive_bools,
     reason = "independent mount planning flags"
 )]
-struct MountPlanOptions {
+struct MountPlanOptions<'a> {
     monitors_off: bool,
-    needs_journal: bool,
     dry_run: bool,
     force: bool,
+    trust_overlay_head: bool,
+    force_paths: &'a BTreeSet<String>,
 }
 
 fn plan_mount_entries<'a>(
     repo: &Repo,
+    manifest: &Manifest,
     managed: &'a std::collections::BTreeMap<String, Kind>,
     prefix: usize,
     hidden: &BTreeSet<String>,
     staged: &BTreeSet<String>,
-    opts: MountPlanOptions,
+    opts: MountPlanOptions<'_>,
 ) -> Result<Vec<MountPlan<'a>>> {
     let mut plans = Vec::new();
     let planner = opts.monitors_off.then(|| repo.for_inspection());
     let reader = planner.as_ref().unwrap_or(repo);
     for (path, kind) in managed.iter().skip(prefix) {
+        let path_force = opts.force || opts.force_paths.contains(path);
         reader.validate_leaf(path)?;
         let wanted = reader.mounted_file(path, *kind)?;
         let (work, blocked) = match reader.work(path) {
             Ok(work) => (work, false),
-            Err(error) if opts.needs_journal => {
-                return Err(error).with_context(|| {
-                    format!("cannot snapshot {path:?}; move the obstruction aside and retry")
-                });
-            }
-            Err(_) => {
-                ensure!(
-                    opts.force || opts.dry_run,
-                    "blocked path {path:?}; use --force to rescue it"
-                );
-                (None, true)
+            Err(error) => {
+                let absolute = reader.safe_path(path)?;
+                let is_obstruction = crate::repo::optional(fs::symlink_metadata(&absolute))?
+                    .is_some_and(|m| m.is_dir() || (!m.is_file() && !m.file_type().is_symlink()));
+                if is_obstruction {
+                    ensure!(
+                        path_force || opts.dry_run,
+                        "directory obstruction at {path:?}; remove it or use --force to overwrite"
+                    );
+                    (None, true)
+                } else {
+                    return Err(error);
+                }
             }
         };
         if blocked || work != wanted || !hidden.contains(path) {
@@ -967,12 +1023,33 @@ fn plan_mount_entries<'a>(
             );
         }
         if blocked || work != wanted {
-            let base = if work.is_some() {
-                reader.indexed(path, false)?
+            let saved_clean = if let Some(ref current) = work {
+                let base = reader.indexed(path, false)?;
+                let fork_base = manifest.entries.get(path).and_then(|e| e.base.as_ref());
+                let matches_fork = fork_base == Some(current);
+                if !path_force
+                    && !opts.dry_run
+                    && !matches_fork
+                    && !reader.is_clean_work(
+                        path,
+                        current,
+                        base.as_ref(),
+                        opts.trust_overlay_head,
+                    )?
+                {
+                    anyhow::bail!(
+                        "uncommitted changes at {path:?}; commit them or use --force to overwrite"
+                    );
+                }
+                if matches_fork {
+                    fork_base.cloned()
+                } else {
+                    base
+                }
             } else {
                 None
             };
-            plans.push((path, wanted, base));
+            plans.push((path, wanted, saved_clean));
         }
     }
     Ok(plans)
@@ -984,15 +1061,17 @@ fn apply_mount_plans(
     plans: &[MountPlan<'_>],
     force: bool,
     trust_overlay_head: bool,
+    force_paths: &BTreeSet<String>,
 ) -> Result<()> {
     let target = repo.for_replacement_pass(plans.iter().map(|(path, ..)| path.as_str()));
     for (path, value, base) in plans {
+        let path_force = force || force_paths.contains(*path);
         target.replace_managed_with_head_policy(
             manifest,
             path,
             value.as_ref(),
             base.as_ref(),
-            force,
+            path_force,
             trust_overlay_head,
         )?;
         crate::say!("applied {path:?}");
@@ -1005,9 +1084,11 @@ fn mount(
     manifest: &Manifest,
     managed: &std::collections::BTreeMap<String, Kind>,
     options: Option<(bool, bool)>,
+    force: bool,
     trust_overlay_head: bool,
+    force_paths: &BTreeSet<String>,
 ) -> Result<bool> {
-    let (dry_run, force) = options.unwrap_or_default();
+    let dry_run = options.is_some_and(|(dry_run, _)| dry_run);
     let repo = &repo.with_layout(managed.keys());
     let bulk = options.is_some() && monitors_disabled(repo);
     let verified = verify_files(repo, manifest, false, bulk)?;
@@ -1023,15 +1104,17 @@ fn mount(
     };
     let mut plans = plan_mount_entries(
         repo,
+        manifest,
         managed,
         prefix,
         &hidden,
         &staged,
         MountPlanOptions {
             monitors_off,
-            needs_journal,
             dry_run,
             force,
+            trust_overlay_head,
+            force_paths,
         },
     )?;
     let ignores: BTreeMap<_, _> = plans
@@ -1040,7 +1123,14 @@ fn mount(
         .map(|(path, value, _)| (path.as_str(), value.as_ref()))
         .collect();
     let changes_ignores = !ignores.is_empty();
-    let text = projected_excludes_with_index(repo, Some(manifest), true, &ignores, Some(&index))?;
+    let text = projected_excludes_with_index(
+        repo,
+        Some(manifest),
+        true,
+        &ignores,
+        Some(&index),
+        &BTreeSet::new(),
+    )?;
     let exclude_changed = !repo.excludes_match(&text);
     let flags_changed = managed
         .keys()
@@ -1062,8 +1152,9 @@ fn mount(
             repo,
             manifest,
             &plans,
-            force && !needs_journal,
+            force,
             trust_overlay_head,
+            force_paths,
         )?;
         if changes_ignores || (manifest.has_masks() && !plans.is_empty()) {
             repo.protect(&projected_excludes_with_index(
@@ -1072,6 +1163,7 @@ fn mount(
                 true,
                 &BTreeMap::new(),
                 Some(&index),
+                &BTreeSet::new(),
             )?)?;
         }
         if repo.detached() {
@@ -1080,7 +1172,11 @@ fn mount(
         Ok(())
     };
     if needs_journal || (options.is_some() && changes_ignores) {
-        let paths: Vec<_> = managed.keys().cloned().collect();
+        let paths: Vec<_> = managed
+            .keys()
+            .filter(|path| repo.work(path).is_ok())
+            .cloned()
+            .collect();
         crate::mutation::run(repo, &paths, install)?;
     } else {
         install()?;
@@ -1152,8 +1248,65 @@ pub fn validate_commit_tree(repo: &Repo, tree: &str) -> Result<()> {
     );
     Ok(())
 }
+type DetachPlan = (String, Option<Snapshot>, Option<Snapshot>, Kind, bool, bool);
+
+fn plan_detach(
+    repo: &Repo,
+    manifest: &Manifest,
+    files: BTreeMap<String, Kind>,
+    force: bool,
+) -> Result<Vec<DetachPlan>> {
+    let mut plans = Vec::new();
+    let planner = monitors_disabled(repo).then(|| repo.for_inspection());
+    let reader = planner.as_ref().unwrap_or(repo);
+    for (path, kind) in files {
+        let (work, obstructed) = match reader.work(&path) {
+            Ok(work) => (work, false),
+            Err(error) => {
+                let absolute = reader.safe_path(&path)?;
+                let is_obstruction = crate::repo::optional(fs::symlink_metadata(&absolute))?
+                    .is_some_and(|m| m.is_dir() || (!m.is_file() && !m.file_type().is_symlink()));
+                if is_obstruction {
+                    ensure!(
+                        force,
+                        "directory obstruction at {path:?}; remove it or use --force to overwrite"
+                    );
+                    (None, true)
+                } else {
+                    return Err(error);
+                }
+            }
+        };
+        let base = reader.indexed(&path, false)?;
+        if kind == Kind::Delete
+            && let Some(ref current) = work
+        {
+            let clean = reader.is_clean_work(&path, current, base.as_ref(), false)?;
+            ensure!(
+                clean || force,
+                "uncommitted changes at {path:?}; commit them or use --force to overwrite"
+            );
+        }
+        let mut stage = kind != Kind::Delete && work.is_some();
+        if stage
+            && (work == base
+                || manifest
+                    .entries
+                    .get(&path)
+                    .is_some_and(|entry| work == entry.base))
+            && work != reader.indexed(&path, true)?
+        {
+            stage = false;
+            crate::say!("preserved saved overlay for {path:?}; working bytes match the base");
+        }
+        plans.push((path, base, work, kind, stage, obstructed));
+    }
+    Ok(plans)
+}
+
 pub fn detach(repo: &Repo, force: bool, auto_attach: bool) -> Result<i32> {
     repo.assert_no_sync()?;
+    repo.assert_no_pull()?;
     if repo.detached() {
         crate::say!("already detached; use attach to recover an interrupted detach");
         return Ok(0);
@@ -1162,41 +1315,21 @@ pub fn detach(repo: &Repo, force: bool, auto_attach: bool) -> Result<i32> {
     let files = repo.managed_files(&manifest)?;
     let repo = &repo.with_layout(files.keys());
     validate_overlay(repo, &manifest)?;
-    let mut plans = Vec::new();
-    {
-        let planner = monitors_disabled(repo).then(|| repo.for_inspection());
-        let reader = planner.as_ref().unwrap_or(repo);
-        for (path, kind) in files {
-            let work = reader.work(&path)?;
-            let base = reader.indexed(&path, false)?;
-            ensure!(
-                kind != Kind::Delete || work.is_none() || work == base || force,
-                "whiteout {path:?} has unexpected content; use --force to rescue it"
-            );
-            let mut stage = kind != Kind::Delete && work.is_some();
-            if stage
-                && (work == base
-                    || manifest
-                        .entries
-                        .get(&path)
-                        .is_some_and(|entry| work == entry.base))
-                && work != reader.indexed(&path, true)?
-            {
-                stage = false;
-                crate::say!("preserved saved overlay for {path:?}; working bytes match the base");
-            }
-            plans.push((path, base, work, kind, stage));
-        }
-    }
+    let mut plans = plan_detach(repo, &manifest, files, force)?;
     plans.sort_by_key(|(_, base, ..)| base.is_some());
     let paths: Vec<_> = plans.iter().map(|(path, ..)| path.clone()).collect();
+    let journal_paths: Vec<_> = plans
+        .iter()
+        .filter(|(_, _, _, _, _, obstructed)| !*obstructed)
+        .map(|(path, ..)| path.clone())
+        .collect();
     let head = repo.overlay_head()?;
     let mut marker = serde_json::json!({"version":1,"complete":false,"started_unix_secs":crate::repo::unix_seconds()?,"overlay_head":head,"paths":paths,"restored":[]});
-    crate::mutation::run(repo, &paths, || {
+    crate::mutation::run(repo, &journal_paths, || {
         crate::repo::write_json(&repo.local("detached.json"), &marker)?;
         let to_restage: Vec<_> = plans
             .iter()
-            .filter_map(|(path, _, work, _, stage)| {
+            .filter_map(|(path, _, work, _, stage, _)| {
                 (*stage)
                     .then(|| work.as_ref().map(|value| (path.as_str(), Some(value))))
                     .flatten()
@@ -1205,8 +1338,8 @@ pub fn detach(repo: &Repo, force: bool, auto_attach: bool) -> Result<i32> {
         repo.restage_many(to_restage)?;
         {
             let target = repo.for_replacement_pass(plans.iter().map(|(path, ..)| path.as_str()));
-            for (path, base, work, kind, _) in &plans {
-                if work != base {
+            for (path, base, work, kind, _, obstructed) in &plans {
+                if *obstructed || work != base {
                     let saved = work.as_ref().filter(|_| *kind != Kind::Delete);
                     target.replace_managed(&manifest, path, base.as_ref(), saved, force)?;
                 }
@@ -1219,8 +1352,9 @@ pub fn detach(repo: &Repo, force: bool, auto_attach: bool) -> Result<i32> {
         marker["auto_attach"] = auto_attach.into();
         crate::repo::write_json(&repo.local("detached.json"), &marker)
     })?;
+    let noun = if plans.len() == 1 { "path" } else { "paths" };
     crate::say!(
-        "detached {} paths; run base Git commands, then overgit attach",
+        "detached {} {noun}; run base Git commands, then overgit attach",
         plans.len()
     );
     Ok(0)

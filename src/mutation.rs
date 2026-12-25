@@ -107,18 +107,10 @@ pub fn run<T>(repo: &Repo, paths: &[String], change: impl FnOnce() -> Result<T>)
         },
     }
 }
-pub fn preflight(repo: &Repo, paths: &[String]) -> Result<()> {
-    assert_clear(repo)?;
-    capture(repo, paths, &repo.index_path(true)?)?;
-    Ok(())
-}
-fn restore_raw(repo: &Repo, path: &Path, label: &str, wanted: Option<&Snapshot>) -> Result<()> {
+fn restore_raw(path: &Path, wanted: Option<&Snapshot>) -> Result<()> {
     let current = raw(path)?;
     if current.as_ref() == wanted {
         return Ok(());
-    }
-    if let Some(current) = &current {
-        repo.rescue(label, current)?;
     }
     if let Some(wanted) = wanted {
         atomic_write(path, &wanted.data)?;
@@ -183,26 +175,11 @@ pub fn recover(repo: &Repo) -> Result<()> {
             .iter()
             .map(|(name, value)| (name, &value.data)),
     )?;
-    repo.restore_objects(&state.indexed, repo.overlay_snapshots(false)?)?;
+    repo.restore_objects(&state.indexed)?;
     recover_work(repo, &state.work, &state.directories)?;
-    restore_raw(
-        repo,
-        &index,
-        "overlay index before rollback",
-        state.index.as_ref(),
-    )?;
-    restore_raw(
-        repo,
-        &repo.root.join(MANIFEST),
-        MANIFEST,
-        state.manifest.as_ref(),
-    )?;
-    restore_raw(
-        repo,
-        &repo.local("detached.json"),
-        "detach marker before rollback",
-        state.detached.as_ref(),
-    )?;
+    restore_raw(&index, state.index.as_ref())?;
+    restore_raw(&repo.root.join(MANIFEST), state.manifest.as_ref())?;
+    restore_raw(&repo.local("detached.json"), state.detached.as_ref())?;
     // The exclude file is shared by sibling worktrees. Preserve its current unmanaged
     // bytes and regenerate the union, rather than restoring a stale whole-file copy.
     let protection = recovery_protection(repo, &state)?;
@@ -266,7 +243,7 @@ pub(crate) fn recover_work(
                 other => other?,
             };
             if current != *value {
-                target.replace(path, value.as_ref(), None, false)?;
+                target.restore_rollback_leaf(path, value.as_ref())?;
             }
         }
     }
@@ -300,11 +277,6 @@ pub(crate) fn restore_checkout(
     directories: &BTreeMap<String, bool>,
 ) -> Result<()> {
     let path = repo.root.join(MANIFEST);
-    if let Some(current) = crate::repo::read_snapshot(&path)?
-        && current != *manifest
-    {
-        repo.rescue(MANIFEST, &current)?;
-    }
     recover_work(repo, work, directories)?;
     atomic_write(&path, &manifest.data)?;
     atomic_write(index, index_bytes)

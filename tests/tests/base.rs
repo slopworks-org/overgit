@@ -349,12 +349,10 @@ fn pull_preserves_all_ownership_and_prints_only_git_output() {
     write(&writer, "rules/new", b"new rule\n");
     commit(&writer, "update base");
     let expected = git_ok(&control, "pull");
-    let output = sandbox.run("base pull");
+    let output = cli_code(root, "base pull", 3);
     assert_eq!(output.stdout, expected);
     assert!(
-        output
-            .stderr_text()
-            .contains("overgit: upstream changed 2 owned paths; run overgit sync to merge them."),
+        output.stderr_text().contains("overgit resolve"),
         "{}",
         output.stderr_text()
     );
@@ -364,7 +362,7 @@ fn pull_preserves_all_ownership_and_prints_only_git_output() {
         git_ok(&writer, "rev-parse HEAD")
     );
     assert_eq!(git_ok(root, "show HEAD:owned"), b"upstream\n");
-    assert_file(root, "owned", b"unsaved overlay edit\n");
+    assert!(String::from_utf8_lossy(&content(root, "owned")).contains("<<<<<<<"));
     assert_file(root, "addition", b"private addition\n");
     assert_file(root, "rules/mine", b"private rules\n");
     for path in ["hidden", "rules/old", "rules/new"] {
@@ -375,8 +373,10 @@ fn pull_preserves_all_ownership_and_prints_only_git_output() {
         );
     }
     assert!(!marker(&sandbox).exists());
+    sandbox.clean_base();
+    sandbox.run("sync --abort");
+    assert_file(root, "owned", b"unsaved overlay edit\n");
     assert_eq!(manifest(root), before);
-    cli_code(root, "sync --dry-run", 4);
     sandbox.clean_base();
 }
 
@@ -486,9 +486,10 @@ fn aliases_and_ordered_global_options_pull_the_selected_worktree() {
             "alias.follow=-c 'alias.step=up --ff-only' step",
             "follow",
         ],
-        0,
+        3,
     );
     assert_eq!(git_ok(&other.root, "show HEAD:owned"), b"first upstream\n");
+    other.run("sync --abort");
     assert_file(&other.root, "owned", b"overlay\n");
     write(&writer, "owned", b"second upstream\n");
     commit(&writer, "second update");
@@ -506,9 +507,10 @@ fn aliases_and_ordered_global_options_pull_the_selected_worktree() {
             "up",
             "--ff-only",
         ],
-        0,
+        3,
     );
     assert_eq!(git_ok(&other.root, "show HEAD:owned"), b"second upstream\n");
+    other.run("sync --abort");
     assert_file(&other.root, "owned", b"overlay\n");
     assert_eq!(git_ok(&first.root, "rev-parse HEAD"), git_head);
     assert_file(&first.root, "owned", b"overlay\n");
@@ -605,9 +607,13 @@ fn rebase_abort_and_continue_reattach_with_installed_hooks() {
         if action == "--continue" {
             write(root, "owned", b"rebased\n");
             sandbox.run("base add owned");
+            cli_code(root, &["base", "rebase", action], 3);
+            assert!(!marker(&sandbox).exists());
+            sandbox.run("sync --abort");
+        } else {
+            sandbox.run(&["base", "rebase", action]);
+            assert!(!marker(&sandbox).exists());
         }
-        sandbox.run(&["base", "rebase", action]);
-        assert!(!marker(&sandbox).exists());
         assert_file(root, "owned", b"overlay\n");
     }
     assert_eq!(git_ok(root, "show HEAD:owned"), b"rebased\n");

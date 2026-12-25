@@ -1,6 +1,6 @@
 use crate::{
     doctor::{Problem, Severity},
-    format::{RenderConfig, Style, write_labeled},
+    format::{RenderConfig, Style, display_path, write_labeled},
     git,
     model::{Kind, Manifest},
     ops,
@@ -32,7 +32,7 @@ pub fn list(repo: &Repo, kind: Option<&str>, porcelain: bool) -> Result<i32> {
         if porcelain {
             write!(out, "{name}\t{path}\0")?;
         } else {
-            crate::say!("{name:<8} {path:?}");
+            crate::say!("{name:<8} {}", display_path(path));
         }
     }
     Ok(0)
@@ -67,7 +67,7 @@ pub fn which(repo: &Repo, paths: &[PathBuf], porcelain: bool) -> Result<i32> {
         if porcelain {
             write!(out, "{owner}\t{kind}\t{path}\0")?;
         } else {
-            crate::say!("{path:?}  {owner} {kind}");
+            crate::say!("{}  {owner} {kind}", display_path(&path));
         }
     }
     Ok(i32::from(outside))
@@ -289,12 +289,12 @@ fn render_header(
     if let Some(marker) = state.detach
         && !marker.is_null()
     {
+        let count = marker["restored"].as_array().map_or(0, Vec::len);
+        let noun = if count == 1 { "path" } else { "paths" };
         writeln!(
             out,
-            "detach complete {}  started {}  restored {} paths",
-            marker["complete"],
-            marker["started_unix_secs"],
-            marker["restored"].as_array().map_or(0, Vec::len)
+            "detach complete {}  started {}  restored {count} {noun}",
+            marker["complete"], marker["started_unix_secs"],
         )?;
     }
     if state.pull {
@@ -304,7 +304,7 @@ fn render_header(
             "",
             "info:",
             Style::Info,
-            "isolated pull pending; use overgit pull --status, overgit pull --continue or overgit pull --abort",
+            "pull in progress; resolve conflicted files and run overgit pull --continue, or run overgit pull --abort",
         )?;
     }
     if state.syncing {
@@ -324,19 +324,49 @@ fn render_header(
                 "",
                 "info:",
                 Style::Info,
-                "sync in progress; resolve pending paths, then run overgit sync --continue or overgit sync --abort",
+                "sync in progress; resolve pending paths with overgit resolve, or run overgit sync --abort",
             )?;
         }
     }
     Ok(())
 }
+
+fn owned_state_label(file: &Owned) -> String {
+    let mut parts = Vec::new();
+    if file.blocked {
+        parts.push("blocked");
+    } else if file.missing {
+        parts.push("missing");
+    } else {
+        if file.staged {
+            parts.push("staged");
+        }
+        if file.dirty {
+            parts.push("modified");
+        }
+    }
+    match file.upstream {
+        "changed" => parts.push("upstream changed"),
+        "deleted" => parts.push("upstream deleted"),
+        "added" => parts.push("upstream added"),
+        _ => {}
+    }
+    if parts.is_empty() {
+        "unchanged".to_owned()
+    } else {
+        parts.join(", ")
+    }
+}
+
 fn render_files(manifest: &Manifest, files: &[Owned], changes: &[Change], all: bool) {
-    for (label, entries) in [
-        ("opaque", &manifest.opaque),
-        ("pattern", &manifest.patterns),
-    ] {
-        for path in entries {
-            crate::say!("{label:<8} {path:?}");
+    if all {
+        for (label, entries) in [
+            ("opaque", &manifest.opaque),
+            ("pattern", &manifest.patterns),
+        ] {
+            for path in entries {
+                crate::say!("{label:<8} {}", display_path(path));
+            }
         }
     }
     for file in files {
@@ -347,24 +377,16 @@ fn render_files(manifest: &Manifest, files: &[Owned], changes: &[Change], all: b
             || file.blocked
             || file.upstream != "same"
         {
-            let index = if file.staged { "S" } else { "." };
-            let work = if file.missing {
-                "!"
-            } else if file.dirty {
-                "M"
-            } else {
-                "."
-            };
+            let label = owned_state_label(file);
             crate::say!(
-                "{:<8} {index} {work} {:<7} {:?}",
+                "{:<8} {label:<18} {}",
                 file.kind.name(),
-                file.upstream,
-                file.path
+                display_path(&file.path)
             );
         }
     }
     for change in changes {
-        crate::say!("base {} {:?}", change.status, change.path);
+        crate::say!("base {} {}", change.status, display_path(&change.path));
     }
 }
 fn render_attention(
@@ -379,13 +401,13 @@ fn render_attention(
     for path in blocked.iter().take(MAX_LINES) {
         writeln!(
             out,
-            "base upstream touches owned path {path:?}; detach before pulling"
+            "base upstream touches owned path {path:?}; run overgit base pull"
         )?;
     }
     if blocked.len() > MAX_LINES {
         writeln!(
             out,
-            "... and {} more owned paths touched by base upstream; detach before pulling",
+            "... and {} more owned paths touched by base upstream; run overgit base pull",
             blocked.len() - MAX_LINES
         )?;
     }
@@ -396,7 +418,7 @@ fn render_attention(
             "",
             "warning:",
             Style::Warning,
-            &format!("sync pending {path:?}"),
+            &format!("sync pending {}", display_path(path)),
         )?;
     }
     for warning in warnings {
@@ -404,12 +426,15 @@ fn render_attention(
     }
     for problem in problems {
         if problem.severity == Severity::Info
-            && !matches!(problem.code, "opaque-directory" | "delete-pattern")
+            && !matches!(
+                problem.code,
+                "opaque-directory" | "delete-pattern" | "sync-in-progress" | "pull-in-progress"
+            )
         {
             let location = problem
                 .path
                 .as_ref()
-                .map_or_else(String::new, |p| format!(" at {p:?}"));
+                .map_or_else(String::new, |p| format!(" at {}", display_path(p)));
             let body = format!("{} {}{location}", problem.code, problem.message);
             write_labeled(out, cfg, "", "info:", Style::Info, &body)?;
             write_labeled(out, cfg, "  ", "hint:", Style::Hint, problem.hint)?;
@@ -417,10 +442,20 @@ fn render_attention(
     }
     Ok(())
 }
+fn status_manifest(repo: &Repo) -> Result<Manifest> {
+    match repo.manifest() {
+        Ok(manifest) => Ok(manifest),
+        Err(error) => match crate::pull::pending_before_manifest(repo) {
+            Ok(Some(manifest)) => Ok(manifest),
+            _ => Err(error),
+        },
+    }
+}
+
 pub fn status(repo: &Repo, short: bool, all: bool, porcelain: bool) -> Result<i32> {
     let inspection = repo.for_inspection();
     let repo = &inspection;
-    let manifest = repo.manifest()?;
+    let manifest = status_manifest(repo)?;
     let files = owned_status(repo, &manifest)?;
     let base = repository_status(repo, false)?;
     let overlay = repository_status(repo, true)?;
@@ -471,35 +506,75 @@ pub fn status(repo: &Repo, short: bool, all: bool, porcelain: bool) -> Result<i3
             "pull_blocked":blocked, "warnings":warnings, "problems":problems});
         crate::print_json(&report)?;
     } else if !crate::QUIET.load(std::sync::atomic::Ordering::Relaxed) {
-        let cfg = RenderConfig::stdout();
-        let mut out = io::stdout().lock();
-        if !short {
-            render_header(
-                &mut out,
-                cfg,
-                repo,
-                &HeaderState {
-                    base: &base,
-                    overlay: &overlay,
-                    detached,
-                    detach: detach.as_ref(),
-                    pull: pull.is_some(),
-                    syncing,
-                },
-            )?;
-        }
-        drop(out);
-        render_files(&manifest, &files, &changes, all);
-        let mut out = io::stdout().lock();
-        render_attention(&mut out, cfg, &blocked, &pending, &warnings, &problems)?;
-        if !short {
-            let owned = files.len() + manifest.opaque.len() + manifest.patterns.len();
-            writeln!(
-                out,
-                "{owned} owned paths; {} base worktrees",
-                ops::worktree_roots(repo)?.len()
-            )?;
-        }
+        render_human_status(
+            repo,
+            &manifest,
+            &files,
+            &changes,
+            &blocked,
+            &pending,
+            &warnings,
+            &problems,
+            &HeaderState {
+                base: &base,
+                overlay: &overlay,
+                detached,
+                detach: detach.as_ref(),
+                pull: pull.is_some(),
+                syncing,
+            },
+            short,
+            all,
+        )?;
     }
     Ok(0)
+}
+
+#[allow(
+    clippy::too_many_arguments,
+    reason = "renders the collected status report sections together"
+)]
+fn render_human_status(
+    repo: &Repo,
+    manifest: &Manifest,
+    files: &[Owned],
+    changes: &[Change],
+    blocked: &[String],
+    pending: &[String],
+    warnings: &[String],
+    problems: &[Problem],
+    header: &HeaderState<'_>,
+    short: bool,
+    all: bool,
+) -> Result<()> {
+    let cfg = RenderConfig::stdout();
+    let mut out = io::stdout().lock();
+    if !short {
+        render_header(&mut out, cfg, repo, header)?;
+    }
+    drop(out);
+    render_files(manifest, files, changes, all);
+    let mut out = io::stdout().lock();
+    let suppress_sync_interrupted = !short && header.syncing && crate::sync::is_interrupted(repo);
+    let visible_warnings: Vec<_> = warnings
+        .iter()
+        .filter(|w| !(suppress_sync_interrupted && w.starts_with("sync-interrupted ")))
+        .cloned()
+        .collect();
+    render_attention(&mut out, cfg, blocked, pending, &visible_warnings, problems)?;
+    if !short {
+        let owned = files.len() + manifest.opaque.len() + manifest.patterns.len();
+        let owned_noun = if owned == 1 { "path" } else { "paths" };
+        let worktrees = ops::worktree_roots(repo)?.len();
+        let worktree_noun = if worktrees == 1 {
+            "worktree"
+        } else {
+            "worktrees"
+        };
+        writeln!(
+            out,
+            "{owned} owned {owned_noun}; {worktrees} base {worktree_noun}"
+        )?;
+    }
+    Ok(())
 }

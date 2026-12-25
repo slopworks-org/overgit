@@ -27,7 +27,7 @@ jobs:
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           merge_base="$(git merge-base "$BASE_SHA" HEAD)"
-          changed="$(git diff --name-only "$merge_base" HEAD -- ':(glob)src/**/*.rs')"
+          changed="$(git diff --name-only --diff-filter=d "$merge_base" HEAD -- ':(glob)src/**/*.rs')"
           if [ -n "$changed" ]; then
             echo "has_rust_changes=true" >> "$GITHUB_OUTPUT"
           else
@@ -86,6 +86,8 @@ jobs:
                 echo '```'
               fi
             } >> "$GITHUB_STEP_SUMMARY"
+          elif [ "$status" -eq 0 ]; then
+            echo "No testable mutants found in changed Rust files." >> "$GITHUB_STEP_SUMMARY"
           fi
 
           # Exit codes: 0 = all caught, 2 = missed mutants, 3 = timeouts.

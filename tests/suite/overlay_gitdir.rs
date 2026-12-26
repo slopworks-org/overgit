@@ -497,8 +497,16 @@ mod tests {
             "{dry_out}"
         );
         assert!(
+            dry_out.contains("offline; unlock it before pruning"),
+            "{dry_out}"
+        );
+        assert!(
             dry_out.contains("overgit git worktree unlock <path>"),
             "{dry_out}"
+        );
+        assert!(
+            dry_out.contains("\n\ninfo: would prune stale overlay worktree"),
+            "{dry_out:?}"
         );
         assert!(unlocked_admin.exists());
         assert!(locked_admin.exists());
@@ -515,6 +523,14 @@ mod tests {
         assert!(
             prune_out.contains("skipped: locked overlay worktree"),
             "{prune_out}"
+        );
+        assert!(
+            prune_out.contains("offline; unlock it before pruning"),
+            "{prune_out}"
+        );
+        assert!(
+            prune_out.contains("\n\nfixed: pruned stale overlay worktree"),
+            "{prune_out:?}"
         );
         assert!(!unlocked_admin.exists());
         assert!(locked_admin.exists());
@@ -1231,6 +1247,121 @@ mod tests {
         assert!(sandbox.root.join(".overgit/.git").is_dir());
         assert!(admin_dir.exists());
         assert_file(&linked, ".overgit/keep-me", b"data\n");
+    }
+
+    #[test]
+    fn worktree_prune_locking_quiet_mode_and_separator_formatting() {
+        let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
+        sandbox.commit_file("owned.txt", b"overlay\n", "own");
+
+        // Quiet mode with no stale worktrees emits empty stdout.
+        let quiet_clean = sandbox
+            .run("--quiet worktree prune")
+            .stdout_text()
+            .into_owned();
+        assert!(quiet_clean.is_empty(), "{quiet_clean:?}");
+
+        let stale_one = sandbox.temporary.path().join("stale-one");
+        sandbox.run(&["worktree", "add", stale_one.to_str().unwrap(), "-b", "s1"]);
+        let stale_one_admin = read_linked_admin_dir(&stale_one);
+        fs::remove_dir_all(&stale_one).unwrap();
+
+        // Real prune acquires the repo write lock (.git/overgit.lock), while --dry-run does not.
+        let lock_file = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(sandbox.root.join(".git/overgit.lock"))
+            .unwrap();
+        lock_file.try_lock().unwrap();
+
+        let dry_while_locked = sandbox
+            .cli("worktree prune --dry-run", 4)
+            .stdout_text()
+            .into_owned();
+        assert!(!dry_while_locked.starts_with('\n'), "{dry_while_locked:?}");
+        assert!(
+            dry_while_locked.starts_with("info: would prune stale overlay worktree"),
+            "{dry_while_locked:?}"
+        );
+
+        let prune_while_locked = sandbox.cli("worktree prune", 1);
+        assert!(
+            prune_while_locked
+                .stderr_text()
+                .contains("another overgit command holds the repository lock"),
+            "{}",
+            prune_while_locked.stderr_text()
+        );
+        assert!(stale_one_admin.exists());
+        drop(lock_file);
+
+        // Real prune with no locked entries has no leading blank line.
+        let prune_no_locked = sandbox.run("worktree prune").stdout_text().into_owned();
+        assert!(!prune_no_locked.starts_with('\n'), "{prune_no_locked:?}");
+        assert!(
+            prune_no_locked.starts_with("fixed: pruned stale overlay worktree"),
+            "{prune_no_locked:?}"
+        );
+        assert!(!stale_one_admin.exists());
+
+        // Two locked stale worktrees plus one unlocked stale worktree: exact blank-line separators
+        // and quiet mode suppresses all output while still reporting exit 4 / pruning.
+        let locked_a = sandbox.temporary.path().join("locked-a");
+        let locked_b = sandbox.temporary.path().join("locked-b");
+        let stale_two = sandbox.temporary.path().join("stale-two");
+        sandbox.run(&["worktree", "add", locked_a.to_str().unwrap(), "-b", "la"]);
+        sandbox.run(&["worktree", "add", locked_b.to_str().unwrap(), "-b", "lb"]);
+        sandbox.run(&["worktree", "add", stale_two.to_str().unwrap(), "-b", "s2"]);
+        let stale_two_admin = read_linked_admin_dir(&stale_two);
+        sandbox.run(&[
+            "git",
+            "worktree",
+            "lock",
+            "--reason",
+            "first lock",
+            locked_a.join(".overgit/gitdir").to_str().unwrap(),
+        ]);
+        sandbox.run(&[
+            "git",
+            "worktree",
+            "lock",
+            "--reason",
+            "second lock",
+            locked_b.join(".overgit/gitdir").to_str().unwrap(),
+        ]);
+        fs::remove_dir_all(&locked_a).unwrap();
+        fs::remove_dir_all(&locked_b).unwrap();
+        fs::remove_dir_all(&stale_two).unwrap();
+
+        let multi_dry = sandbox
+            .cli("worktree prune --dry-run", 4)
+            .stdout_text()
+            .into_owned();
+        assert!(!multi_dry.starts_with('\n'), "{multi_dry:?}");
+        let blocks: Vec<&str> = multi_dry.split("\n\n").collect();
+        assert_eq!(blocks.len(), 3, "{multi_dry:?}");
+        assert!(blocks[0].contains("first lock;"), "{multi_dry:?}");
+        assert!(blocks[1].contains("second lock;"), "{multi_dry:?}");
+        assert!(
+            blocks[2].starts_with("info: would prune stale overlay worktree"),
+            "{multi_dry:?}"
+        );
+
+        let quiet_dry = sandbox
+            .cli("--quiet worktree prune --dry-run", 4)
+            .stdout_text()
+            .into_owned();
+        assert!(quiet_dry.is_empty(), "{quiet_dry:?}");
+        assert!(stale_two_admin.exists());
+
+        let quiet_prune = sandbox
+            .run("--quiet worktree prune")
+            .stdout_text()
+            .into_owned();
+        assert!(quiet_prune.is_empty(), "{quiet_prune:?}");
+        assert!(!stale_two_admin.exists());
     }
 
     fn read_linked_admin_dir(linked: &Path) -> PathBuf {

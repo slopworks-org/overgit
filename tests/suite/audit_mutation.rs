@@ -224,4 +224,113 @@ esac"#,
         sandbox.run("attach");
         sandbox.assert_file("base", b"private overlay\n");
     }
+
+    #[test]
+    fn recovery_skips_invalid_masked_manifest_during_expansion() {
+        let sandbox = Sandbox::new(&[("Dir/file", b"base\n")])
+            .without_transports()
+            .initialized();
+        sandbox.write("private", b"bytes\n");
+        let failed = sandbox.injected(&["add", "private"], "fail");
+        assert_eq!(failed.status.code(), Some(1));
+        fs::remove_file(sandbox.root.join(".overgit/gitdir/index.lock")).unwrap();
+
+        let journal_path = sandbox.root.join(".overgit/local/mutation.json");
+        let mut journal: serde_json::Value =
+            serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+        let invalid_manifest = br#"{"version":99,"entries":{},"opaque":["dir"]}"#;
+        journal["manifest"]["data"] = serde_json::Value::String(base64::Engine::encode(
+            &base64::engine::general_purpose::STANDARD,
+            invalid_manifest,
+        ));
+        fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+
+        // Recovery skips the invalid masked manifest and doctor repairs it cleanly.
+        sandbox.run("doctor --fix");
+        assert!(!journal_path.exists());
+        sandbox.assert_file("private", b"bytes\n");
+    }
+
+    #[test]
+    fn recovery_preserves_owned_untracked_exclusion_when_attached() {
+        let sandbox = interrupted_repo();
+        sandbox.own_file("private", b"secret overlay bytes\n");
+        sandbox.write("second", b"second bytes\n");
+        let failed = sandbox.injected(&["add", "second"], "fail");
+        assert_eq!(failed.status.code(), Some(1));
+        fs::remove_file(sandbox.root.join(".overgit/gitdir/index.lock")).unwrap();
+
+        sandbox.run("doctor --fix");
+        assert!(!sandbox.root.join(".overgit/local/mutation.json").exists());
+        let exclude = fs::read_to_string(sandbox.root.join(".git/info/exclude")).unwrap();
+        assert!(
+            exclude.contains("/private"),
+            "exclude missing /private:\n{exclude}"
+        );
+        sandbox.git("add --all");
+        let staged = sandbox.git("diff --cached --name-only -z");
+        let staged_paths: Vec<_> = staged
+            .split(|&b| b == 0)
+            .filter(|p| !p.is_empty())
+            .collect();
+        assert!(
+            !staged_paths.contains(&b"private".as_slice()),
+            "owned untracked file leaked into base index: {staged_paths:?}"
+        );
+        sandbox.assert_file("private", b"secret overlay bytes\n");
+    }
+
+    #[test]
+    fn recovery_keeps_concurrent_untracked_file_in_new_directory() {
+        let sandbox = interrupted_repo();
+        sandbox.write("private", b"bytes\n");
+        let failed = sandbox.injected(&["add", "private"], "fail");
+        assert_eq!(failed.status.code(), Some(1));
+        fs::remove_file(sandbox.root.join(".overgit/gitdir/index.lock")).unwrap();
+
+        let journal_path = sandbox.root.join(".overgit/local/mutation.json");
+        let mut journal: serde_json::Value =
+            serde_json::from_slice(&fs::read(&journal_path).unwrap()).unwrap();
+        journal["work"]["newdir/file"] = serde_json::Value::Null;
+        journal["flags"]["newdir/file"] = serde_json::Value::Null;
+        journal["directories"] = serde_json::json!({ "newdir": false });
+        fs::write(&journal_path, serde_json::to_vec(&journal).unwrap()).unwrap();
+
+        sandbox.write("newdir/untracked", b"keep me\n");
+        sandbox.run("doctor --fix");
+        assert!(!journal_path.exists());
+        sandbox.assert_file("newdir/untracked", b"keep me\n");
+    }
+
+    #[test]
+    fn recovery_protects_owned_untracked_file_when_manifest_is_invalid() {
+        let sandbox = interrupted_repo();
+        sandbox.own_file("private", b"secret overlay bytes\n");
+        sandbox.write(".overgit/manifest.json", b"malformed\n");
+        sandbox.git("--git-dir=.overgit/gitdir --work-tree=. add -f .overgit/manifest.json");
+        sandbox.git("--git-dir=.overgit/gitdir commit -m 'damaged manifest'");
+        let failed = sandbox.injected(&["doctor", "--fix", "--rebuild"], "fail");
+        assert_eq!(failed.status.code(), Some(1));
+        fs::remove_file(sandbox.root.join(".overgit/gitdir/index.lock")).unwrap();
+
+        sandbox.cli("doctor --fix", 4);
+        assert!(!sandbox.root.join(".overgit/local/mutation.json").exists());
+        sandbox.git("add --all");
+        assert!(sandbox.git("diff --cached --name-only -z").is_empty());
+        sandbox.assert_file("private", b"secret overlay bytes\n");
+    }
+
+    #[test]
+    fn stale_witness_index_lock_is_cleared_by_mutation() {
+        let sandbox = interrupted_repo();
+        let witness = sandbox.root.join(".overgit/gitdir/overgit-index-guard");
+        let lock = sandbox.root.join(".overgit/gitdir/index.lock");
+        fs::write(&witness, b"").unwrap();
+        fs::hard_link(&witness, &lock).unwrap();
+
+        sandbox.write("fresh", b"fresh bytes\n");
+        sandbox.run("add fresh");
+        assert!(!lock.exists());
+        sandbox.assert_file("fresh", b"fresh bytes\n");
+    }
 }

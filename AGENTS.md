@@ -1,6 +1,6 @@
 # Overgit
 
-- Keep `README.md` to a one-screen introduction; put workflows and safety guidance in command `--help` so installed CLI users can find them.
+- Keep `README.md` concise (~55–75 lines) and focused on concrete use cases, quick start, and how Overgit works alongside everyday `git`; put detailed flags, edge-case workflows, and safety guidance in command `--help` so installed CLI users can find them.
 - Changes to CLI data-safety behavior require a real-Git regression test and independent review.
 
 ## Definition of done

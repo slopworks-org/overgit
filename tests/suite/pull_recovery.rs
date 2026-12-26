@@ -1,4 +1,3 @@
-mod support;
 #[cfg(test)]
 mod tests {
     use crate::support::assert_file;
@@ -68,26 +67,19 @@ case "$*" in *"read-tree "*) "$REAL_GIT" "$@" || exit $?; kill -KILL "$PPID"; ex
         assert_file(&pair.destination, "f", b"common overlay\n");
     }
 
-    #[test]
-    fn pull_journals_mask_membership_at_installation() {
+    fn assert_pull_journals_mask_membership(when: &str, releasing: bool) {
         use std::os::unix::process::ExitStatusExt as _;
-        for (when, releasing) in [
-            ("fetch", false),
-            ("fetch", true),
-            ("read-tree", false),
-            ("read-tree", true),
-        ] {
-            let pair = Pair::new();
-            let source = &pair.source;
-            let dest = &pair.destination;
-            cli(source, "rm --pattern '*.mask'", 0);
-            cli(source, "commit -m mask", 0);
-            if releasing {
-                cli(dest, "pull --ff-only", 0);
-                cli(source, "untrack --pattern '*.mask'", 0);
-                cli(source, "commit -m release", 0);
-            }
-            let script = r#"
+        let pair = Pair::new();
+        let source = &pair.source;
+        let dest = &pair.destination;
+        cli(source, "rm --pattern '*.mask'", 0);
+        cli(source, "commit -m mask", 0);
+        if releasing {
+            cli(dest, "pull --ff-only", 0);
+            cli(source, "untrack --pattern '*.mask'", 0);
+            cli(source, "commit -m release", 0);
+        }
+        let script = r#"
 if [ "$GIT_WORK_TREE" = "$DEST" ]; then
     case " $* " in
         *" $WHEN "*)
@@ -101,23 +93,42 @@ if [ "$GIT_WORK_TREE" = "$DEST" ]; then
             if [ "$RELEASING" = no ]; then kill -TERM "$PPID"; exit 1; fi ;;
     esac
 fi"#;
-            let out = with_git_wrapper(command(OVERGIT, dest), pair.temporary.path(), script)
-                .env("DEST", dest.canonicalize().unwrap())
-                .env("ONCE", pair.temporary.path().join("imported"))
-                .env("WHEN", when)
-                .env("RELEASING", if releasing { "yes" } else { "no" })
-                .args(["pull", "--ff-only"])
-                .output()
-                .unwrap();
-            if releasing {
-                crate::support::OutputExt::assert_success(&out);
-            } else {
-                assert_eq!(out.status.signal(), Some(15));
-                cli(dest, "pull --abort", 0);
-            }
-            crate::support::assert_file(dest, "late.mask", b"concurrent base content\n");
-            assert_eq!(git(dest, "ls-files -v -- late.mask"), b"H late.mask\n");
+        let out = with_git_wrapper(command(OVERGIT, dest), pair.temporary.path(), script)
+            .env("DEST", dest.canonicalize().unwrap())
+            .env("ONCE", pair.temporary.path().join("imported"))
+            .env("WHEN", when)
+            .env("RELEASING", if releasing { "yes" } else { "no" })
+            .args(["pull", "--ff-only"])
+            .output()
+            .unwrap();
+        if releasing {
+            crate::support::OutputExt::assert_success(&out);
+        } else {
+            assert_eq!(out.status.signal(), Some(15));
+            cli(dest, "pull --abort", 0);
         }
+        crate::support::assert_file(dest, "late.mask", b"concurrent base content\n");
+        assert_eq!(git(dest, "ls-files -v -- late.mask"), b"H late.mask\n");
+    }
+
+    #[test]
+    fn pull_journals_mask_membership_at_fetch_installing() {
+        assert_pull_journals_mask_membership("fetch", false);
+    }
+
+    #[test]
+    fn pull_journals_mask_membership_at_fetch_releasing() {
+        assert_pull_journals_mask_membership("fetch", true);
+    }
+
+    #[test]
+    fn pull_journals_mask_membership_at_read_tree_installing() {
+        assert_pull_journals_mask_membership("read-tree", false);
+    }
+
+    #[test]
+    fn pull_journals_mask_membership_at_read_tree_releasing() {
+        assert_pull_journals_mask_membership("read-tree", true);
     }
 
     #[test]

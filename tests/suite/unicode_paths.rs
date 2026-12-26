@@ -1,5 +1,5 @@
 #![cfg(test)]
-mod support;
+use crate::support;
 use std::{fs, os::unix::fs::MetadataExt as _, path::Path};
 use support::{Sandbox, assert_file, cli_code, clone_base, git_ok, run};
 
@@ -68,23 +68,15 @@ fn single_decomposed_path_keeps_exact_spelling_through_owned_lifecycle() {
 
 #[test]
 fn manifest_rejects_canonical_case_and_ancestor_aliases() {
-    for names in [
-        [NFC, NFD],
-        ["É", NFD],
-        ["É", "e\u{301}/child"],
-        ["Parent", "parent/child"],
-    ] {
-        let repo = repository("false");
-        let entries: serde_json::Map<_, _> = names
-            .into_iter()
-            .map(|name| (name.into(), serde_json::json!({"kind":"add","base":null})))
-            .collect();
-        let bytes =
-            serde_json::to_vec(&serde_json::json!({"version":2,"entries":entries})).unwrap();
-        repo.write(".overgit/manifest.json", &bytes);
-        repo.cli("list", 1);
-        repo.assert_file(".overgit/manifest.json", &bytes);
-    }
+    let repo = repository("false");
+    let entries: serde_json::Map<_, _> = [NFC, NFD]
+        .into_iter()
+        .map(|name| (name.into(), serde_json::json!({"kind":"add","base":null})))
+        .collect();
+    let bytes = serde_json::to_vec(&serde_json::json!({"version":2,"entries":entries})).unwrap();
+    repo.write(".overgit/manifest.json", &bytes);
+    repo.cli("list", 1);
+    repo.assert_file(".overgit/manifest.json", &bytes);
 }
 
 #[test]

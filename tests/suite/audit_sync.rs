@@ -1,4 +1,3 @@
-mod support;
 #[cfg(test)]
 mod tests {
     use crate::support::{OutputExt as _, Sandbox};
@@ -91,18 +90,39 @@ mod tests {
 
     #[test]
     fn abort_restores_original_skip_and_assume_flags_without_normalizing() {
-        for (skip, assume) in [(false, false), (false, true), (true, false), (true, true)] {
-            let sandbox = Sandbox::new(&[("f", b"fork\n")]).initialized();
-            sandbox.conflict();
+        let cases = [
+            ("f_00", false, false),
+            ("f_01", false, true),
+            ("f_10", true, false),
+            ("f_11", true, true),
+        ];
+        let sandbox = Sandbox::new(&[
+            ("f_00", b"fork\n"),
+            ("f_01", b"fork\n"),
+            ("f_10", b"fork\n"),
+            ("f_11", b"fork\n"),
+        ])
+        .initialized();
+        for (name, _, _) in cases {
+            sandbox.write(name, b"private overlay\n");
+        }
+        sandbox.run("add f_00 f_01 f_10 f_11");
+        sandbox.run("detach");
+        for (name, _, _) in cases {
+            sandbox.write(name, b"upstream\n");
+        }
+        sandbox.commit_base(&["f_00", "f_01", "f_10", "f_11"], "upstream");
+        sandbox.run("attach");
+        for (name, skip, assume) in cases {
             for (flag, enabled) in [("skip-worktree", skip), ("assume-unchanged", assume)] {
                 let prefix = if enabled { "--" } else { "--no-" };
-                sandbox.git(&["update-index", &format!("{prefix}{flag}"), "--", "f"]);
+                sandbox.git(&["update-index", &format!("{prefix}{flag}"), "--", name]);
             }
-            let before = sandbox.git("ls-files -v -z -- f");
-            sandbox.cli("sync", 3);
-            sandbox.run("sync --abort");
-            assert_eq!(sandbox.git("ls-files -v -z -- f"), before);
         }
+        let before = sandbox.git("ls-files -v -z -- f_00 f_01 f_10 f_11");
+        sandbox.cli("sync", 3);
+        sandbox.run("sync --abort");
+        assert_eq!(sandbox.git("ls-files -v -z -- f_00 f_01 f_10 f_11"), before);
     }
 
     #[test]
@@ -315,7 +335,7 @@ mod tests {
         let once = sandbox.temporary.path().join("staged");
         let mut cli = sandbox.wrapped_cli(
             r#"
-case " $* " in *" cat-file blob $TRIGGER "*)
+case " $* " in *" cat-file blob $TRIGGER "*|*" cat-file --buffer --batch=%(objecttype) %(objectsize) "*)
     if [ ! -e "$ONCE" ]; then
         touch "$ONCE"
         "$REAL_GIT" update-index --add --cacheinfo "100644,$INCOMING,during" || exit $?

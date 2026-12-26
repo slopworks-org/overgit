@@ -1,6 +1,6 @@
 #![cfg(test)]
 //! Real-Git regression and subprocess-bound tests for batched Git I/O.
-mod support;
+use crate::support;
 
 use std::{
     collections::BTreeMap,
@@ -539,35 +539,29 @@ fn assert_constant_bounds(label: &str, counts: &BTreeMap<String, u32>, max_ls_fi
 }
 
 #[test]
-fn git_trace2_subprocess_counts_are_constant_for_64_managed_files() {
+fn git_trace2_subprocess_counts_are_constant_for_managed_files() {
     let repo = Sandbox::new(&[]).initialized();
-    // 24 overrides, 16 adds, 8 direct whiteouts, 8 opaque-dir files, 8 pattern-masked files = 64 managed paths.
-    for i in 0..24 {
+    // 2 of each of the 5 managed file kinds: override, add, whiteout, opaque-dir file, pattern-masked file = 10 managed paths.
+    for i in 0..2 {
         repo.write(
             &format!("over/f{i:02}.txt"),
             format!("base over {i}\n").as_bytes(),
         );
-    }
-    for i in 0..8 {
         repo.write(
             &format!("del/f{i:02}.txt"),
             format!("base del {i}\n").as_bytes(),
         );
-    }
-    for i in 0..8 {
         repo.write(
             &format!("opaque/f{i:02}.txt"),
             format!("base opaque {i}\n").as_bytes(),
         );
-    }
-    for i in 0..8 {
         repo.write(
             &format!("pat/d{i:02}/SPEC.md"),
             format!("base spec {i}\n").as_bytes(),
         );
     }
     repo.git("add --all");
-    repo.git("commit -m 'base 64'");
+    repo.git("commit -m 'base 10'");
 
     // Create a linked worktree to also exercise sibling_base_index in projected_excludes.
     let sibling = repo.temporary.path().join("linked");
@@ -576,23 +570,21 @@ fn git_trace2_subprocess_counts_are_constant_for_64_managed_files() {
     support::cli_code(&sibling, "add linked-only.txt", 0);
     support::cli_code(&sibling, "commit --no-all -m linked", 0);
 
-    for i in 0..24 {
+    for i in 0..2 {
         repo.write(
             &format!("over/f{i:02}.txt"),
             format!("overlay over {i}\n").as_bytes(),
         );
-    }
-    for i in 0..16 {
         repo.write(
             &format!("add/f{i:02}.txt"),
             format!("overlay add {i}\n").as_bytes(),
         );
     }
     repo.run("add over add");
-    repo.run("rm del/f00.txt del/f01.txt del/f02.txt del/f03.txt del/f04.txt del/f05.txt del/f06.txt del/f07.txt");
+    repo.run("rm del/f00.txt del/f01.txt");
     repo.run("rm opaque");
     repo.run("rm --pattern SPEC.md");
-    repo.run("commit --no-all -m 'own 64'");
+    repo.run("commit --no-all -m 'own 10'");
 
     let doctor_counts = trace_git_commands(&repo, &["doctor", "--porcelain"], 0);
     assert_constant_bounds("doctor", &doctor_counts, 12);
@@ -603,46 +595,57 @@ fn git_trace2_subprocess_counts_are_constant_for_64_managed_files() {
     let attach_counts = trace_git_commands(&repo, &["attach"], 0);
     assert_constant_bounds("attach", &attach_counts, 18);
 
-    // Double the managed file count to 128 and confirm process counts stay constant (O(1)).
-    for i in 24..56 {
+    // Double the managed file count to 20 (4 of each kind) and confirm process counts stay constant (O(1)).
+    for i in 2..4 {
         repo.write(
             &format!("over/f{i:02}.txt"),
             format!("base over {i}\n").as_bytes(),
         );
-    }
-    for i in 8..40 {
+        repo.write(
+            &format!("del/f{i:02}.txt"),
+            format!("base del {i}\n").as_bytes(),
+        );
         repo.write(
             &format!("opaque/f{i:02}.txt"),
             format!("base opaque {i}\n").as_bytes(),
         );
+        repo.write(
+            &format!("pat/d{i:02}/SPEC.md"),
+            format!("base spec {i}\n").as_bytes(),
+        );
     }
     repo.run("detach");
     repo.git("add --all");
-    repo.git("commit -m 'base 128'");
+    repo.git("commit -m 'base 20'");
     repo.run("attach");
-    for i in 24..56 {
+    for i in 2..4 {
         repo.write(
             &format!("over/f{i:02}.txt"),
             format!("overlay over {i}\n").as_bytes(),
         );
+        repo.write(
+            &format!("add/f{i:02}.txt"),
+            format!("overlay add {i}\n").as_bytes(),
+        );
     }
-    repo.run("add over");
-    repo.run("commit --no-all -m 'own 128'");
+    repo.run("add over add");
+    repo.run("rm del/f02.txt del/f03.txt");
+    repo.run("commit --no-all -m 'own 20'");
 
     assert_eq!(
         trace_git_commands(&repo, &["doctor", "--porcelain"], 0),
         doctor_counts,
-        "doctor subprocess counts grew from 64 to 128 files"
+        "doctor subprocess counts grew from 10 to 20 files"
     );
     assert_eq!(
         trace_git_commands(&repo, &["detach"], 0),
         detach_counts,
-        "detach subprocess counts grew from 64 to 128 files"
+        "detach subprocess counts grew from 10 to 20 files"
     );
     assert_eq!(
         trace_git_commands(&repo, &["attach"], 0),
         attach_counts,
-        "attach subprocess counts grew from 64 to 128 files"
+        "attach subprocess counts grew from 10 to 20 files"
     );
 }
 

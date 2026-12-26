@@ -111,44 +111,56 @@ fn mv_and_rm_keep_base_changes_staged_and_save_unsaved_overlay_bytes() {
 const BASE_PATCH: &[u8] =
     b"diff --git a/owned b/owned\n--- a/owned\n+++ b/owned\n@@ -1 +1 @@\n-base\n+patched\n";
 
-#[test]
-fn apply_protects_owned_paths_when_writing_the_worktree_or_index() {
-    for options in [
-        &[][..],
-        &["--check", "--apply", "--index"],
-        &["--stat", "--no-stat"],
-        &["--cached"],
-    ] {
-        let sandbox = mounted();
-        let root = &sandbox.root;
-        write(root, "owned", b"unsaved overlay edit\n");
-        write(root, "patch", BASE_PATCH);
-        let mut args = vec!["base", "apply"];
-        args.extend(options);
-        args.push("patch");
-        let out = sandbox.run(&args);
-        assert!(out.stderr_text().contains("remains detached"));
-        assert!(marker(&sandbox).exists());
-        if options.contains(&"--cached") {
-            assert_file(root, "owned", b"base\n");
-            assert_eq!(git_ok(root, "show :owned"), b"patched\n");
-        } else {
-            assert_file(root, "owned", b"patched\n");
-        }
-        assert_eq!(sandbox.overlay("show :owned"), b"unsaved overlay edit\n");
-        assert_eq!(git_ok(root, "ls-files -v owned"), b"H owned\n");
-        if options.contains(&"--cached") {
-            let commit = sandbox.run("base -c alias.record=commit record -m 'patched base'");
-            assert!(commit.stderr_text().contains("overlay remains detached"));
-            assert!(marker(&sandbox).exists());
-            sandbox.run("base restore --worktree owned");
-        } else {
-            sandbox.run("base commit -am 'patched base'");
-        }
-        assert_eq!(git_ok(root, "show HEAD:owned"), b"patched\n");
-        assert_file(root, "owned", b"unsaved overlay edit\n");
-        assert!(!marker(&sandbox).exists());
+fn assert_apply_protects_owned_paths(options: &[&str]) {
+    let sandbox = mounted();
+    let root = &sandbox.root;
+    write(root, "owned", b"unsaved overlay edit\n");
+    write(root, "patch", BASE_PATCH);
+    let mut args = vec!["base", "apply"];
+    args.extend(options);
+    args.push("patch");
+    let out = sandbox.run(&args);
+    assert!(out.stderr_text().contains("remains detached"));
+    assert!(marker(&sandbox).exists());
+    if options.contains(&"--cached") {
+        assert_file(root, "owned", b"base\n");
+        assert_eq!(git_ok(root, "show :owned"), b"patched\n");
+    } else {
+        assert_file(root, "owned", b"patched\n");
     }
+    assert_eq!(sandbox.overlay("show :owned"), b"unsaved overlay edit\n");
+    assert_eq!(git_ok(root, "ls-files -v owned"), b"H owned\n");
+    if options.contains(&"--cached") {
+        let commit = sandbox.run("base -c alias.record=commit record -m 'patched base'");
+        assert!(commit.stderr_text().contains("overlay remains detached"));
+        assert!(marker(&sandbox).exists());
+        sandbox.run("base restore --worktree owned");
+    } else {
+        sandbox.run("base commit -am 'patched base'");
+    }
+    assert_eq!(git_ok(root, "show HEAD:owned"), b"patched\n");
+    assert_file(root, "owned", b"unsaved overlay edit\n");
+    assert!(!marker(&sandbox).exists());
+}
+
+#[test]
+fn apply_default_protects_owned_paths() {
+    assert_apply_protects_owned_paths(&[]);
+}
+
+#[test]
+fn apply_check_apply_index_protects_owned_paths() {
+    assert_apply_protects_owned_paths(&["--check", "--apply", "--index"]);
+}
+
+#[test]
+fn apply_stat_no_stat_protects_owned_paths() {
+    assert_apply_protects_owned_paths(&["--stat", "--no-stat"]);
+}
+
+#[test]
+fn apply_cached_protects_owned_paths() {
+    assert_apply_protects_owned_paths(&["--cached"]);
 }
 
 #[test]

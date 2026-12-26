@@ -202,7 +202,12 @@ pub fn run(repo: &Repo, mut opts: Options, raw_args: &[String]) -> Result<i32> {
 
     let head = repo.overlay_head()?;
     let branch = repo.branch(true, false)?;
-    if target == head || is_overlay_ancestor(repo, &target, &head)? {
+    let merge_base = if target == head {
+        Some(target.clone())
+    } else {
+        repo.probe(true, &["merge-base", &head, &target])?
+    };
+    if target == head || merge_base.as_deref() == Some(target.as_str()) {
         crate::say!("Already up to date.");
         return Ok(0);
     }
@@ -210,9 +215,9 @@ pub fn run(repo: &Repo, mut opts: Options, raw_args: &[String]) -> Result<i32> {
     let use_rebase = resolve_rebase_mode(repo, opts)?;
     let (ff_only, no_ff) = resolve_ff_mode(repo, opts)?;
 
-    if !use_rebase && !no_ff && is_overlay_ancestor(repo, &head, &target)? {
+    if !use_rebase && !no_ff && merge_base.as_deref() == Some(head.as_str()) {
         let (incoming_bytes, incoming) = read_commit_manifest(repo, &target)?;
-        ops::validate_commit_tree(repo, &target)?;
+        ops::validate_commit_tree_with_manifest(repo, &target, &incoming)?;
         install_commit(
             repo,
             &previous,
@@ -347,6 +352,7 @@ fn fetch_into_overlay(repo: &Repo, args: &[String], quiet: bool) -> Result<()> {
     }
     cmd.args(args);
     git::checked(&mut cmd, None)?;
+    repo.invalidate_all();
     Ok(())
 }
 
@@ -386,7 +392,7 @@ fn resolve_rebase_mode(repo: &Repo, opts: Options) -> Result<bool> {
     if opts.no_rebase {
         return Ok(false);
     }
-    let configured = repo.probe(true, &["config", "--get", "pull.rebase"])?;
+    let configured = repo.config_get(true, "pull.rebase")?;
     Ok(matches!(
         configured.as_deref(),
         Some("true" | "1" | "yes" | "on" | "merges")
@@ -403,7 +409,7 @@ fn resolve_ff_mode(repo: &Repo, opts: Options) -> Result<(bool, bool)> {
     if opts.ff {
         return Ok((false, false));
     }
-    let configured = repo.probe(true, &["config", "--get", "pull.ff"])?;
+    let configured = repo.config_get(true, "pull.ff")?;
     Ok(match configured.as_deref() {
         Some("only") => (true, false),
         Some("false" | "0" | "no" | "off") => (false, true),
@@ -413,20 +419,6 @@ fn resolve_ff_mode(repo: &Repo, opts: Options) -> Result<(bool, bool)> {
 
 fn short_oid(oid: &str) -> &str {
     &oid[..7.min(oid.len())]
-}
-
-fn is_overlay_ancestor(repo: &Repo, ancestor: &str, descendant: &str) -> Result<bool> {
-    let out = git::output(
-        repo.overlay_cmd()
-            .args(["merge-base", "--is-ancestor", ancestor, descendant]),
-        None,
-    )?;
-    ensure!(
-        out.status.success() || out.status.code() == Some(1),
-        "cannot verify overlay pull ancestry:\n{}",
-        String::from_utf8_lossy(&out.stderr).trim_end()
-    );
-    Ok(out.status.success())
 }
 
 fn check_reference_targets(repo: &Repo) -> Result<()> {
@@ -965,7 +957,7 @@ fn run_rebase(
     match replay_commits(repo, target.to_owned(), &commits)? {
         ReplayOutcome::Done(final_commit) => {
             let (incoming_bytes, incoming) = read_commit_manifest(repo, &final_commit)?;
-            ops::validate_commit_tree(repo, &final_commit)?;
+            ops::validate_commit_tree_with_manifest(repo, &final_commit, &incoming)?;
             install_commit(
                 repo,
                 previous,
@@ -1350,7 +1342,7 @@ fn continue_rebase(
     match replay_commits(repo, next_onto, &state.rebase_todo)? {
         ReplayOutcome::Done(final_commit) => {
             let (final_bytes, final_manifest) = read_commit_manifest(repo, &final_commit)?;
-            ops::validate_commit_tree(repo, &final_commit)?;
+            ops::validate_commit_tree_with_manifest(repo, &final_commit, &final_manifest)?;
             install_commit(
                 repo,
                 previous,
@@ -1567,7 +1559,9 @@ fn preflight(
 ) -> Result<(Managed, Managed)> {
     let old_files = repo.managed_files(previous)?;
     let files = repo.managed_files(incoming)?;
-    let repo = &repo.with_layout(old_files.keys().chain(files.keys()));
+    let layout = repo.with_layout(old_files.keys().chain(files.keys()));
+    let planner = ops::monitors_disabled(&layout).then(|| layout.for_inspection());
+    let repo = planner.as_ref().unwrap_or(&layout);
     for dir in incoming.opaque.difference(&previous.opaque) {
         repo.assert_base_unstaged(dir)?;
     }

@@ -64,25 +64,81 @@ pub fn configure(repo: &Repo) -> Result<()> {
         .root
         .to_str()
         .context("non-UTF-8 repository roots are unsupported")?;
-    repo.overlay(["config", "core.bare", "false"])?;
-    repo.overlay(["config", "extensions.worktreeConfig", "true"])?;
     let worktree = if repo.overlay_dir().is_file() {
         root
     } else {
         "../.."
     };
-    repo.overlay(["config", "--worktree", "core.worktree", worktree])?;
-    // core.worktree is per checkout, never shared with linked overlay worktrees.
-    let result = git::output(
+    let scoped = git::checked(
         repo.overlay_cmd()
-            .args(["config", "--local", "--unset-all", "core.worktree"]),
+            .args(["config", "--show-scope", "--null", "--list"]),
         None,
     )?;
-    ensure!(
-        result.status.success() || result.status.code() == Some(5),
-        "cannot remove shared overlay core.worktree"
-    );
-    repo.overlay(["config", "status.showUntrackedFiles", "no"])?;
+    let mut local = std::collections::HashMap::<Vec<u8>, Vec<u8>>::new();
+    let mut wt = std::collections::HashMap::<Vec<u8>, Vec<u8>>::new();
+    let mut fields = scoped.split(|&b| b == 0);
+    while let Some(scope) = fields.next() {
+        if scope.is_empty() {
+            break;
+        }
+        let Some(entry) = fields.next() else {
+            break;
+        };
+        let (key, value) = match entry.iter().position(|&b| b == b'\n') {
+            Some(pos) => (&entry[..pos], &entry[pos + 1..]),
+            None => (entry, &b""[..]),
+        };
+        match scope {
+            b"local" => {
+                local.insert(key.to_vec(), value.to_vec());
+            }
+            b"worktree" => {
+                wt.insert(key.to_vec(), value.to_vec());
+            }
+            _ => {}
+        }
+    }
+    let mut modified = false;
+    if local.get(b"core.bare".as_slice()).map(Vec::as_slice) != Some(b"false") {
+        repo.overlay(["config", "core.bare", "false"])?;
+        modified = true;
+    }
+    if local
+        .get(b"extensions.worktreeconfig".as_slice())
+        .map(Vec::as_slice)
+        != Some(b"true")
+    {
+        repo.overlay(["config", "extensions.worktreeConfig", "true"])?;
+        modified = true;
+    }
+    if wt.get(b"core.worktree".as_slice()).map(Vec::as_slice) != Some(worktree.as_bytes()) {
+        repo.overlay(["config", "--worktree", "core.worktree", worktree])?;
+        modified = true;
+    }
+    // core.worktree is per checkout, never shared with linked overlay worktrees.
+    if local.contains_key(b"core.worktree".as_slice()) {
+        let result = git::output(
+            repo.overlay_cmd()
+                .args(["config", "--local", "--unset-all", "core.worktree"]),
+            None,
+        )?;
+        ensure!(
+            result.status.success() || result.status.code() == Some(5),
+            "cannot remove shared overlay core.worktree"
+        );
+        modified = true;
+    }
+    if local
+        .get(b"status.showuntrackedfiles".as_slice())
+        .map(Vec::as_slice)
+        != Some(b"no")
+    {
+        repo.overlay(["config", "status.showUntrackedFiles", "no"])?;
+        modified = true;
+    }
+    if modified {
+        repo.invalidate_overlay();
+    }
     if let Some((path, content)) = overlay_excludes(repo)? {
         atomic_write(&path, &content)?;
     }
@@ -905,6 +961,7 @@ pub fn worktree_remove(repo: &Repo, path: &Path, force: bool) -> Result<i32> {
     cmd.args(["worktree", "remove"])
         .args(force.then_some("--force"));
     git::checked(cmd.arg("--").arg(&target), None)?;
+    repo.invalidate_base();
     repo.overlay(["worktree", "prune"])?;
     ops::excludes(repo)?;
     crate::say!(

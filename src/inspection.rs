@@ -5,7 +5,7 @@
 use crate::{
     git,
     model::{Kind, Manifest, Snapshot},
-    repo::Repo,
+    repo::{ConfigEntry, Repo},
 };
 use anyhow::{Context as _, Result, ensure};
 use once_cell::unsync::OnceCell;
@@ -15,6 +15,7 @@ use std::{
     collections::{BTreeMap, btree_map},
     fmt,
     io::{BufRead as _, BufReader, Read as _, Write as _},
+    path::PathBuf,
     process::{Child, ChildStdin, ChildStdout, Stdio},
     rc::Rc,
     thread::{self, JoinHandle},
@@ -50,57 +51,32 @@ fn read_batch_blob_frame(output: &mut BufReader<ChildStdout>) -> Result<Vec<u8>>
 }
 
 fn base_raw_batch_allowed(repo: &Repo) -> bool {
-    let Ok(output) = git::output(
-        repo.base_cmd().args([
-            "config",
-            "--null",
-            "--get-regexp",
-            r"^core\.(autocrlf|eol)$",
-        ]),
-        None,
-    ) else {
+    let Ok(autocrlf) = repo.config_entry(false, "core.autocrlf") else {
         return false;
     };
-    let config_ok = if output.status.code() == Some(1) {
-        cfg!(unix)
-    } else if output.status.success() {
-        let mut autocrlf: Option<&[u8]> = None;
-        let mut eol: Option<&[u8]> = None;
-        for record in output
-            .stdout
-            .split(|&byte| byte == 0)
-            .filter(|record| !record.is_empty())
-        {
-            let (key, value) = match record.iter().position(|&byte| byte == b'\n') {
-                Some(pos) => (&record[..pos], &record[pos + 1..]),
-                None => (record, &b"true"[..]),
-            };
-            if key.eq_ignore_ascii_case(b"core.autocrlf") {
-                autocrlf = Some(value);
-            } else if key.eq_ignore_ascii_case(b"core.eol") {
-                eol = Some(value);
-            }
-        }
-        let autocrlf_ok = autocrlf.is_none_or(|value| {
-            std::str::from_utf8(value).is_ok_and(|text| {
-                ["false", "0", "no", "off", "input"]
+    let Ok(eol) = repo.config_entry(false, "core.eol") else {
+        return false;
+    };
+    let autocrlf_ok = match autocrlf {
+        ConfigEntry::Missing => true,
+        ConfigEntry::Flag => false,
+        ConfigEntry::Value(value) => std::str::from_utf8(&value).is_ok_and(|text| {
+            ["false", "0", "no", "off", "input"]
+                .iter()
+                .any(|allowed| text.eq_ignore_ascii_case(allowed))
+        }),
+    };
+    let eol_ok = cfg!(unix)
+        && match eol {
+            ConfigEntry::Missing => true,
+            ConfigEntry::Flag => false,
+            ConfigEntry::Value(value) => std::str::from_utf8(&value).is_ok_and(|text| {
+                ["lf", "native"]
                     .iter()
                     .any(|allowed| text.eq_ignore_ascii_case(allowed))
-            })
-        });
-        let eol_ok = cfg!(unix)
-            && eol.is_none_or(|value| {
-                std::str::from_utf8(value).is_ok_and(|text| {
-                    ["lf", "native"]
-                        .iter()
-                        .any(|allowed| text.eq_ignore_ascii_case(allowed))
-                })
-            });
-        autocrlf_ok && eol_ok
-    } else {
-        return false;
-    };
-    if !config_ok {
+            }),
+        };
+    if !(autocrlf_ok && eol_ok) {
         return false;
     }
     // `git cat-file --filters` only reads on-disk `.gitattributes`, whereas
@@ -268,6 +244,7 @@ pub(crate) struct ReadCache {
     rows: [OnceCell<Option<IndexRows>>; 2],
     head_exists: [OnceCell<bool>; 2],
     trees: [OnceCell<TreeRecords>; 2],
+    worktree_roots: OnceCell<Vec<PathBuf>>,
     objects: RefCell<BTreeMap<ObjectKey, Vec<u8>>>,
     object_bytes: Cell<usize>,
     base_raw_allowed: Cell<Option<bool>>,
@@ -339,7 +316,8 @@ impl ReadCache {
         self.reset_batch_reader(true);
     }
 
-    fn after_live_filters(&self) {
+    fn after_live_filters(&self, repo: &Repo) {
+        repo.invalidate_all();
         self.reset_batch_readers();
         self.path_filters.borrow_mut().clear();
         *self.attr_checker.borrow_mut() = None;
@@ -371,10 +349,13 @@ impl Repo {
     }
 
     pub(crate) fn read_index(&self, overlay: bool, path: Option<&str>) -> Result<Rc<Vec<u8>>> {
-        let mut cmd = self.command(overlay);
+        if !overlay {
+            return self.cached_base_index();
+        }
+        let mut cmd = self.command(true);
         cmd.args(["ls-files", "--stage", "-z"]);
         if let Some(cache) = &self.inspection {
-            return cache.indexes[usize::from(overlay)]
+            return cache.indexes[1]
                 .get_or_try_init(|| git::checked(&mut cmd, None).map(Rc::new))
                 .cloned();
         }
@@ -385,10 +366,13 @@ impl Repo {
     }
 
     pub(crate) fn index_rows<'a>(&self, bytes: &'a [u8], overlay: bool, path: &str) -> &'a [u8] {
+        if !overlay {
+            return self.cached_base_index_rows(bytes, path);
+        }
         let Some(cache) = &self.inspection else {
             return bytes;
         };
-        let rows = cache.rows[usize::from(overlay)].get_or_init(|| {
+        let rows = cache.rows[1].get_or_init(|| {
             let mut rows = BTreeMap::new();
             for record in git::records(bytes) {
                 let (_, name) = git::fields(record, "invalid index record").ok()?;
@@ -402,6 +386,16 @@ impl Repo {
             rows.get(path.as_bytes())
                 .map_or(&[][..], |&start| &bytes[start..])
         })
+    }
+
+    pub(crate) fn cached_worktree_roots(
+        &self,
+        load: impl FnOnce() -> Result<Vec<PathBuf>>,
+    ) -> Result<Vec<PathBuf>> {
+        match &self.inspection {
+            Some(cache) => cache.worktree_roots.get_or_try_init(load).cloned(),
+            None => load(),
+        }
     }
 
     pub(crate) fn head_exists(&self, overlay: bool) -> Result<bool> {
@@ -504,7 +498,7 @@ impl Repo {
                 // A smudge filter can publish refs/replace entries or alter
                 // attributes/config; reset batch readers, attribute caches, and
                 // OID-keyed entries so subsequent reads observe any updates.
-                cache.after_live_filters();
+                cache.after_live_filters(self);
                 result?
             } else if let Ok(data) = cache.read_batch_blob(self, overlay, oid) {
                 data
@@ -512,7 +506,7 @@ impl Repo {
                 cache.reset_batch_reader(overlay);
                 let result = self.read_object_live(path, overlay, mode, oid);
                 if !overlay && mode != "120000" {
-                    cache.after_live_filters();
+                    cache.after_live_filters(self);
                 }
                 result?
             }
@@ -540,6 +534,7 @@ pub(crate) struct BlobStream<'a> {
     repo: &'a Repo,
     entries: btree_map::IntoIter<String, (String, String)>,
     validate: bool,
+    pending_queries: Option<Vec<u8>>,
     child: Option<Child>,
     output: Option<BufReader<ChildStdout>>,
     writer: Option<JoinHandle<std::io::Result<()>>>,
@@ -567,41 +562,46 @@ impl<'a> BlobStream<'a> {
             queries.push(b'\n');
             query_count += 1;
         }
-        let mut stream = Self {
+        Self {
             repo,
             entries: entries.into_iter(),
             validate,
+            pending_queries: (valid_queries && query_count > 1).then_some(queries),
             child: None,
             output: None,
             writer: None,
             finished: false,
+        }
+    }
+
+    fn ensure_started(&mut self) {
+        let Some(queries) = self.pending_queries.take() else {
+            return;
         };
-        if valid_queries && query_count > 3 {
-            let spawn = repo
-                .overlay_cmd()
-                .args(["--no-lazy-fetch", "cat-file", "--buffer", BATCH_FORMAT])
-                .stdin(Stdio::piped())
-                .stdout(Stdio::piped())
-                .stderr(Stdio::null())
-                .spawn();
-            if let Ok(mut child) = spawn {
-                if let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take())
-                    && let Ok(writer) =
-                        thread::Builder::new().spawn(move || stdin.write_all(&queries))
-                {
-                    stream.child = Some(child);
-                    stream.output = Some(BufReader::new(stdout));
-                    stream.writer = Some(writer);
-                } else {
-                    drop(child.kill());
-                    drop(child.wait());
-                }
+        let spawn = self
+            .repo
+            .overlay_cmd()
+            .args(["--no-lazy-fetch", "cat-file", "--buffer", BATCH_FORMAT])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn();
+        if let Ok(mut child) = spawn {
+            if let (Some(mut stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take())
+                && let Ok(writer) = thread::Builder::new().spawn(move || stdin.write_all(&queries))
+            {
+                self.child = Some(child);
+                self.output = Some(BufReader::new(stdout));
+                self.writer = Some(writer);
+            } else {
+                drop(child.kill());
+                drop(child.wait());
             }
         }
-        stream
     }
 
     fn abort_batch(&mut self) {
+        self.pending_queries = None;
         self.output = None;
         if let Some(mut child) = self.child.take() {
             drop(child.kill());
@@ -626,6 +626,7 @@ impl Iterator for BlobStream<'_> {
                 "submodules are unsupported at {path:?}"
             )));
         }
+        self.ensure_started();
         let value = if let Some(output) = self.output.as_mut() {
             if let Ok(data) = read_batch_blob_frame(output) {
                 if self.entries.len() == 0 {

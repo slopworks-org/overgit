@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 
 use std::{thread, time::Duration};
 use support::{OVERGIT, OutputExt as _, Sandbox, checked};

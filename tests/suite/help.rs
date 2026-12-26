@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 use std::process::Command;
 use support::OutputExt as _;
 

@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 
 use std::{fs, os::unix::process::ExitStatusExt as _};
 use support::{
@@ -129,6 +129,53 @@ test "$(git rev-parse --git-path hooks)" = ".overgit/custom-hooks" || exit 5
     assert!(log.contains("prepared\n"));
     assert!(log.contains("committed\n"));
     assert!(log.contains("refs/heads/main"));
+}
+
+#[test]
+fn pre_commit_hook_mutating_manifest_or_dropping_payload_is_rejected() {
+    let repo = Sandbox::new(&[]).initialized();
+    repo.own_file("owned", b"valid payload");
+    let head = repo.overlay("rev-parse HEAD");
+    let hook = ".overgit/gitdir/hooks/pre-commit";
+
+    // Case 1: pre-commit hook corrupts staged manifest after initial tree passed validation.
+    repo.write(
+        hook,
+        b"#!/bin/sh\nprintf '{invalid' > .overgit/manifest.json\ngit add -f .overgit/manifest.json\n",
+    );
+    repo.chmod(hook, 0o755);
+    repo.reject("commit --no-all -m corrupt-manifest");
+    assert_eq!(repo.overlay("rev-parse HEAD"), head);
+
+    // Restore valid manifest, then test dropping an owned payload in pre-commit.
+    repo.overlay("checkout HEAD -- .overgit/manifest.json");
+    repo.own_file("owned", b"valid payload");
+    repo.write(
+        hook,
+        b"#!/bin/sh\ngit update-index --force-remove -- owned\n",
+    );
+    repo.chmod(hook, 0o755);
+    repo.reject("commit --no-all -m drop-payload");
+    assert_eq!(repo.overlay("rev-parse HEAD"), head);
+}
+
+#[test]
+fn pre_commit_hook_creating_replace_ref_for_manifest_is_rejected() {
+    let repo = Sandbox::new(&[]).initialized();
+    repo.own_file("owned", b"valid payload");
+    let head = repo.overlay("rev-parse HEAD");
+    let hook = ".overgit/gitdir/hooks/pre-commit";
+    repo.write(
+        hook,
+        br#"#!/bin/sh
+manifest_oid=$(git rev-parse :.overgit/manifest.json) || exit 2
+bad_oid=$(printf '{invalid' | git hash-object -w --stdin) || exit 2
+git replace "$manifest_oid" "$bad_oid" || exit 2
+"#,
+    );
+    repo.chmod(hook, 0o755);
+    repo.reject("commit --no-all -m replace-manifest");
+    assert_eq!(repo.overlay("rev-parse HEAD"), head);
 }
 
 #[test]

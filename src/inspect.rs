@@ -117,18 +117,28 @@ struct Change {
     path_bytes: String,
 }
 fn repository_status(repo: &Repo, overlay: bool) -> Result<Revision> {
-    let branch = reference(repo, overlay, &["symbolic-ref", "--short", "-q", "HEAD"])?;
-    let head = reference(repo, overlay, &["rev-parse", "--verify", "HEAD"])?;
-    let upstream = reference(
-        repo,
-        overlay,
-        &[
-            "rev-parse",
-            "--abbrev-ref",
-            "--symbolic-full-name",
-            "@{upstream}",
-        ],
-    )?;
+    let branch = repo.branch(overlay, true)?;
+    let head = repo.head(overlay)?;
+    let has_remote = match branch.as_deref() {
+        Some(name) => repo
+            .config_get(overlay, &format!("branch.{name}.remote"))
+            .map_or(true, |v| v.is_some()),
+        None => false,
+    };
+    let upstream = if has_remote {
+        reference(
+            repo,
+            overlay,
+            &[
+                "rev-parse",
+                "--abbrev-ref",
+                "--symbolic-full-name",
+                "@{upstream}",
+            ],
+        )?
+    } else {
+        None
+    };
     let (ahead, behind) = if upstream.is_some() && head.is_some() {
         let args = ["rev-list", "--left-right", "--count", "HEAD...@{upstream}"];
         let text = git::text(git::checked(repo.command(overlay).args(args), None)?)?;

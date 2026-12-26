@@ -111,6 +111,13 @@ pub fn command(cwd: &Path) -> Command {
 
 const INDEX_LOCK_BACKOFF_MS: [u64; 5] = [15, 30, 60, 120, 200];
 
+fn index_lock_backoff_ms(override_val: Option<&str>) -> [u64; 5] {
+    match override_val.and_then(|value| value.parse::<u64>().ok()) {
+        Some(ms) => [ms; 5],
+        None => INDEX_LOCK_BACKOFF_MS,
+    }
+}
+
 fn is_index_lock_contention(output: &Output) -> bool {
     if output.status.code() != Some(128) {
         return false;
@@ -148,7 +155,11 @@ fn output_once(cmd: &mut Command, input: Option<&[u8]>) -> Result<Output> {
 
 pub fn output(cmd: &mut Command, input: Option<&[u8]>) -> Result<Output> {
     let mut out = output_once(cmd, input)?;
-    for delay_ms in INDEX_LOCK_BACKOFF_MS {
+    if !is_index_lock_contention(&out) {
+        return Ok(out);
+    }
+    let override_val = std::env::var("OVERGIT_TEST_LOCK_BACKOFF_MS").ok();
+    for delay_ms in index_lock_backoff_ms(override_val.as_deref()) {
         if !is_index_lock_contention(&out) {
             break;
         }
@@ -226,3 +237,18 @@ pub fn flag_records(bytes: &[u8]) -> impl Iterator<Item = (&str, u8)> {
 #[cfg(test)]
 #[path = "../tests/models/git_pipe.rs"]
 mod pipe_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::{INDEX_LOCK_BACKOFF_MS, index_lock_backoff_ms};
+
+    #[test]
+    fn index_lock_backoff_uses_default_or_valid_override() {
+        assert_eq!(index_lock_backoff_ms(None), INDEX_LOCK_BACKOFF_MS);
+        assert_eq!(index_lock_backoff_ms(None), [15, 30, 60, 120, 200]);
+        assert_eq!(index_lock_backoff_ms(Some("1")), [1; 5]);
+        assert_eq!(index_lock_backoff_ms(Some("0")), [0; 5]);
+        assert_eq!(index_lock_backoff_ms(Some("")), INDEX_LOCK_BACKOFF_MS);
+        assert_eq!(index_lock_backoff_ms(Some("abc")), INDEX_LOCK_BACKOFF_MS);
+    }
+}

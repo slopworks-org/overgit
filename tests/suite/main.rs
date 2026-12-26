@@ -1,0 +1,31 @@
+#[path = "../support/mod.rs"]
+mod support;
+
+mod audit_diagnostics;
+mod audit_mutation;
+mod audit_ops;
+mod audit_pull;
+mod audit_repo;
+mod audit_sync;
+mod base_index_batching;
+mod batch_io;
+mod cli_workflow_ux;
+mod clone_gitdir;
+mod doctor_ux;
+mod help;
+mod integration;
+mod invariant_layout;
+mod invariant_publication;
+mod invariant_pull;
+mod invariant_update;
+mod invariants;
+mod overlay_gitdir;
+mod path_output;
+mod pattern_delete;
+mod pull_recovery;
+mod replace_ownership;
+mod safety;
+mod sync_rollback_and_status;
+mod unicode_paths;
+mod update;
+mod worktree_recovery;

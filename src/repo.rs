@@ -7,8 +7,9 @@ use crate::{
 use anyhow::{Context as _, Result, bail, ensure};
 use once_cell::unsync::OnceCell;
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet, HashMap},
-    ffi::OsStr,
+    ffi::{OsStr, OsString},
     fmt::Write as _,
     fs::{self, File},
     io::Write as _,
@@ -26,6 +27,41 @@ pub const OVERLAY_GIT_DIR: &str = ".overgit/gitdir";
 pub const LEGACY_OVERLAY_GIT_DIR: &str = ".overgit/.git";
 
 #[derive(Clone, Debug)]
+pub(crate) enum ConfigEntry {
+    Missing,
+    Flag,
+    Value(Vec<u8>),
+}
+
+type ConfigMap = HashMap<Vec<u8>, ConfigEntry>;
+
+#[derive(Default, Debug)]
+enum CachedRows {
+    #[default]
+    Unparsed,
+    Malformed,
+    Indexed(BTreeMap<Vec<u8>, usize>),
+}
+
+#[derive(Default, Debug)]
+struct RepoCache {
+    metadata_verified: bool,
+    overlay_verified: bool,
+    idle_verified: bool,
+    config: [Option<ConfigMap>; 2],
+    base_index: Option<Rc<Vec<u8>>>,
+    base_index_rows: CachedRows,
+}
+
+enum FastHead {
+    Symbolic {
+        ref_name: String,
+        oid: Option<String>,
+    },
+    Detached(String),
+}
+
+#[derive(Clone, Debug)]
 pub struct Repo {
     pub root: PathBuf,
     pub cwd: PathBuf,
@@ -37,6 +73,7 @@ pub struct Repo {
     base_spellings: OnceCell<BTreeMap<String, BTreeSet<String>>>,
     // File slots that are directories in the other layout of this operation.
     file_directories: BTreeSet<String>,
+    cache: Rc<RefCell<RepoCache>>,
     pub(crate) inspection: Option<Rc<crate::inspection::ReadCache>>,
 }
 
@@ -50,7 +87,14 @@ impl Repo {
             .and_then(Path::parent)
             .unwrap_or(&cwd);
         let discovery = git::output(
-            git::command(probe).args(["rev-parse", "--is-inside-work-tree", "--show-toplevel"]),
+            git::command(probe).args([
+                "rev-parse",
+                "--is-inside-work-tree",
+                "--show-toplevel",
+                "--path-format=absolute",
+                "--absolute-git-dir",
+                "--git-common-dir",
+            ]),
             None,
         )?;
         ensure!(
@@ -58,31 +102,41 @@ impl Repo {
             "not in a Git worktree"
         );
         git::check(&discovery)?;
-        let top = discovery
+        let raw = discovery
             .stdout
-            .strip_prefix(b"true\n")
-            .context("not in a Git worktree")?;
-        let root = PathBuf::from(git::text(top.to_vec())?).canonicalize()?;
-        let args = [
-            "rev-parse",
-            "--absolute-git-dir",
-            "--path-format=absolute",
-            "--git-common-dir",
-        ];
-        let dirs = git::run(&root, args)?;
-        let paths = dirs.strip_suffix(b"\n").unwrap_or(&dirs);
-        let fields: Vec<_> = paths.split(|&b| b == b'\n').collect();
-        let (git_dir, common) = if let [git_dir, common] = fields[..] {
+            .strip_suffix(b"\n")
+            .unwrap_or(&discovery.stdout);
+        let fields: Vec<_> = raw.split(|&b| b == b'\n').collect();
+        let (root, git_dir, common) = if let [b"true", top, git_dir, common] = fields[..]
+            && !top.is_empty()
+            && !git_dir.is_empty()
+            && !common.is_empty()
+        {
             (
-                String::from_utf8(git_dir.to_vec())?.into(),
-                String::from_utf8(common.to_vec())?.into(),
+                PathBuf::from(String::from_utf8(top.to_vec())?).canonicalize()?,
+                PathBuf::from(String::from_utf8(git_dir.to_vec())?),
+                PathBuf::from(String::from_utf8(common.to_vec())?),
             )
         } else {
             // rev-parse cannot NUL-delimit paths. Preserve embedded newlines.
-            (
-                git::text(git::run(&root, &args[..2])?)?.into(),
-                git::text(git::run(&root, [args[0], args[2], args[3]])?)?.into(),
-            )
+            ensure!(
+                discovery.stdout.starts_with(b"true\n"),
+                "not in a Git worktree"
+            );
+            let root = PathBuf::from(git::text(git::run(
+                probe,
+                ["rev-parse", "--show-toplevel"],
+            )?)?)
+            .canonicalize()?;
+            let git_dir = PathBuf::from(git::text(git::run(
+                &root,
+                ["rev-parse", "--absolute-git-dir"],
+            )?)?);
+            let common = PathBuf::from(git::text(git::run(
+                &root,
+                ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+            )?)?);
+            (root, git_dir, common)
         };
         ensure!(
             !cwd.starts_with(&git_dir),
@@ -101,10 +155,169 @@ impl Repo {
             folded_gitlinks: OnceCell::new(),
             base_spellings: OnceCell::new(),
             file_directories: BTreeSet::new(),
+            cache: Rc::new(RefCell::new(RepoCache::default())),
             inspection: None,
         };
         repo.metadata_safe()?;
         Ok(repo)
+    }
+    pub(crate) fn invalidate_base(&self) {
+        let mut cache = self.cache.borrow_mut();
+        cache.metadata_verified = false;
+        cache.idle_verified = false;
+        cache.config[0] = None;
+        cache.base_index = None;
+        cache.base_index_rows = CachedRows::Unparsed;
+    }
+    pub(crate) fn invalidate_overlay_index(&self) {
+        let mut cache = self.cache.borrow_mut();
+        cache.metadata_verified = false;
+    }
+    pub(crate) fn invalidate_overlay(&self) {
+        let mut cache = self.cache.borrow_mut();
+        cache.metadata_verified = false;
+        cache.overlay_verified = false;
+        cache.config[1] = None;
+    }
+    pub(crate) fn invalidate_all(&self) {
+        self.invalidate_base();
+        self.invalidate_overlay();
+    }
+    pub(crate) fn cached_base_index(&self) -> Result<Rc<Vec<u8>>> {
+        if let Some(bytes) = self.cache.borrow().base_index.as_ref() {
+            return Ok(Rc::clone(bytes));
+        }
+        let bytes = Rc::new(git::checked(
+            self.base_cmd().args(["ls-files", "--stage", "-z"]),
+            None,
+        )?);
+        let mut cache = self.cache.borrow_mut();
+        cache.base_index = Some(Rc::clone(&bytes));
+        cache.base_index_rows = CachedRows::Unparsed;
+        Ok(bytes)
+    }
+    pub(crate) fn cached_base_index_rows<'a>(&self, bytes: &'a [u8], path: &str) -> &'a [u8] {
+        let mut cache = self.cache.borrow_mut();
+        let matches_cached = cache
+            .base_index
+            .as_ref()
+            .is_some_and(|cached| cached.as_ptr() == bytes.as_ptr() && cached.len() == bytes.len());
+        if !matches_cached {
+            return bytes;
+        }
+        if matches!(cache.base_index_rows, CachedRows::Unparsed) {
+            let mut parsed = BTreeMap::new();
+            let mut valid = true;
+            for record in git::records(bytes) {
+                let Ok((_, name)) = git::fields(record, "invalid index record") else {
+                    valid = false;
+                    break;
+                };
+                let start = record.as_ptr() as usize - bytes.as_ptr() as usize;
+                parsed.entry(name.to_vec()).or_insert(start);
+            }
+            cache.base_index_rows = if valid {
+                CachedRows::Indexed(parsed)
+            } else {
+                CachedRows::Malformed
+            };
+        }
+        // Preserve the original scan's error ordering on malformed listings.
+        match &cache.base_index_rows {
+            CachedRows::Indexed(rows) => rows
+                .get(path.as_bytes())
+                .map_or(&[][..], |&start| &bytes[start..]),
+            CachedRows::Unparsed | CachedRows::Malformed => bytes,
+        }
+    }
+    fn load_config(&self, overlay: bool) -> Result<()> {
+        let idx = usize::from(overlay);
+        if self.cache.borrow().config[idx].is_some() {
+            return Ok(());
+        }
+        let output = git::output(
+            self.command(overlay).args(["config", "--null", "--list"]),
+            None,
+        )?;
+        git::check(&output)?;
+        let mut map = HashMap::new();
+        for record in output
+            .stdout
+            .split(|&byte| byte == 0)
+            .filter(|record| !record.is_empty())
+        {
+            match record.iter().position(|&byte| byte == b'\n') {
+                Some(pos) => {
+                    map.insert(
+                        record[..pos].to_vec(),
+                        ConfigEntry::Value(record[pos + 1..].to_vec()),
+                    );
+                }
+                None => {
+                    map.insert(record.to_vec(), ConfigEntry::Flag);
+                }
+            }
+        }
+        self.cache.borrow_mut().config[idx] = Some(map);
+        Ok(())
+    }
+    pub(crate) fn config_entry(&self, overlay: bool, key: &str) -> Result<ConfigEntry> {
+        self.load_config(overlay)?;
+        let normalized = normalize_config_key(key);
+        let cache = self.cache.borrow();
+        let map = cache.config[usize::from(overlay)]
+            .as_ref()
+            .context("missing cached Git config")?;
+        Ok(map
+            .get(normalized.as_bytes())
+            .cloned()
+            .unwrap_or(ConfigEntry::Missing))
+    }
+    pub(crate) fn config_get(&self, overlay: bool, key: &str) -> Result<Option<String>> {
+        match self.config_entry(overlay, key)? {
+            ConfigEntry::Missing => Ok(None),
+            ConfigEntry::Flag => Ok(Some(String::new())),
+            ConfigEntry::Value(bytes) => Ok(Some(String::from_utf8(bytes)?)),
+        }
+    }
+    pub(crate) fn config_path(&self, overlay: bool, key: &str) -> Result<Option<String>> {
+        match self.config_entry(overlay, key)? {
+            ConfigEntry::Missing => Ok(None),
+            ConfigEntry::Value(bytes) if !bytes.starts_with(b"~") => {
+                Ok(Some(String::from_utf8(bytes)?))
+            }
+            ConfigEntry::Flag | ConfigEntry::Value(_) => {
+                self.probe(overlay, &["config", "--path", "--get", key])
+            }
+        }
+    }
+    pub(crate) fn config_bool(&self, overlay: bool, key: &str) -> Result<Option<bool>> {
+        match self.config_entry(overlay, key)? {
+            ConfigEntry::Missing => Ok(None),
+            ConfigEntry::Flag => Ok(Some(true)),
+            ConfigEntry::Value(bytes) => match std::str::from_utf8(&bytes) {
+                Ok(text)
+                    if text.eq_ignore_ascii_case("true")
+                        || text.eq_ignore_ascii_case("yes")
+                        || text.eq_ignore_ascii_case("on")
+                        || text == "1" =>
+                {
+                    Ok(Some(true))
+                }
+                Ok(text)
+                    if text.eq_ignore_ascii_case("false")
+                        || text.eq_ignore_ascii_case("no")
+                        || text.eq_ignore_ascii_case("off")
+                        || text == "0"
+                        || text.is_empty() =>
+                {
+                    Ok(Some(false))
+                }
+                _ => Ok(self
+                    .probe(overlay, &["config", "--bool", key])?
+                    .map(|val| val == "true")),
+            },
+        }
     }
     pub fn metadata_safe(&self) -> Result<()> {
         for relative in [
@@ -131,9 +344,8 @@ impl Repo {
                 ensure_gitfile_metadata(&path)?;
             }
         }
-        let args = ["config", "--path", "--get", "core.hooksPath"];
         if let Some(path) = self
-            .probe(false, &args)
+            .config_path(false, "core.hooksPath")
             .context("cannot read base hooks path")?
         {
             ensure_not_symlink(&self.root.join(path))?;
@@ -143,6 +355,7 @@ impl Repo {
                 && !self.cwd.starts_with(self.root.join(LEGACY_OVERLAY_GIT_DIR)),
             "refusing to run inside overlay Git metadata"
         );
+        self.cache.borrow_mut().metadata_verified = true;
         Ok(())
     }
     pub fn overlay_dir(&self) -> PathBuf {
@@ -233,7 +446,11 @@ impl Repo {
             self.overlay_dir().exists(),
             "no overlay; run overgit init or overgit clone"
         );
+        if self.cache.borrow().overlay_verified {
+            return Ok(());
+        }
         self.overlay(["rev-parse", "--git-dir"])?;
+        self.cache.borrow_mut().overlay_verified = true;
         Ok(())
     }
     pub fn base_cmd(&self) -> Command {
@@ -251,9 +468,11 @@ impl Repo {
     pub fn with_overlay_index(&self, index: &Path) -> Self {
         let mut repo = self.clone();
         repo.overlay_index = Some(index.to_owned());
+        repo.cache = Rc::new(RefCell::new(RepoCache::default()));
         repo
     }
     pub fn interactive_cmd(&self) -> Command {
+        self.invalidate_all();
         let mut command = git::scoped_command(&self.cwd);
         command
             .env("GIT_DIR", self.overlay_dir())
@@ -268,10 +487,30 @@ impl Repo {
         }
     }
     pub fn base(&self, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<Vec<u8>> {
-        git::run(&self.root, args)
+        let collected: Vec<OsString> = args
+            .into_iter()
+            .map(|a| a.as_ref().to_os_string())
+            .collect();
+        let read_only = is_read_only_git_invocation(&collected);
+        let result = git::run(&self.root, &collected);
+        if !read_only {
+            self.invalidate_base();
+        }
+        result
     }
     pub fn overlay(&self, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<Vec<u8>> {
-        git::checked(self.overlay_cmd().args(args), None)
+        let collected: Vec<OsString> = args
+            .into_iter()
+            .map(|a| a.as_ref().to_os_string())
+            .collect();
+        let kind = git_invocation_kind(&collected);
+        let result = git::checked(self.overlay_cmd().args(&collected), None);
+        match kind {
+            GitInvocationKind::ReadOnly => {}
+            GitInvocationKind::IndexOrObjectOnly => self.invalidate_overlay_index(),
+            GitInvocationKind::Other => self.invalidate_overlay(),
+        }
+        result
     }
     pub fn probe(&self, overlay: bool, args: &[&str]) -> Result<Option<String>> {
         let output = git::output(self.command(overlay).args(args), None)?;
@@ -281,7 +520,115 @@ impl Repo {
         git::check(&output)?;
         Ok(Some(git::text(output.stdout)?))
     }
+    fn resolve_overlay_dirs(&self) -> Option<(PathBuf, PathBuf)> {
+        let overlay = self.overlay_dir();
+        let meta = fs::symlink_metadata(&overlay).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        let git_dir = if meta.is_dir() {
+            overlay
+        } else if meta.is_file() {
+            let target = read_gitfile_target(&overlay).ok()?;
+            let target_meta = fs::symlink_metadata(&target).ok()?;
+            if target_meta.file_type().is_symlink() || !target_meta.is_dir() {
+                return None;
+            }
+            target.canonicalize().ok()?
+        } else {
+            return None;
+        };
+        let common_file = git_dir.join("commondir");
+        let common = match optional(fs::symlink_metadata(&common_file)).ok()? {
+            None => git_dir.clone(),
+            Some(cm) if cm.is_file() && !cm.file_type().is_symlink() => {
+                let bytes = fs::read(&common_file).ok()?;
+                let raw = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+                let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+                if raw.is_empty() {
+                    return None;
+                }
+                let target = Path::new(OsStr::from_bytes(raw));
+                let joined = if target.is_absolute() {
+                    target.to_path_buf()
+                } else {
+                    git_dir.join(target)
+                };
+                let cm_target = fs::symlink_metadata(&joined).ok()?;
+                if cm_target.file_type().is_symlink() || !cm_target.is_dir() {
+                    return None;
+                }
+                joined.canonicalize().ok()?
+            }
+            Some(_) => return None,
+        };
+        let head_meta = fs::symlink_metadata(git_dir.join("HEAD")).ok()?;
+        if head_meta.file_type().is_symlink() || !head_meta.is_file() {
+            return None;
+        }
+        let obj_meta = fs::symlink_metadata(common.join("objects")).ok()?;
+        if obj_meta.file_type().is_symlink() || !obj_meta.is_dir() {
+            return None;
+        }
+        Some((git_dir, common))
+    }
+    fn resolve_head_fast(&self, overlay: bool) -> Option<FastHead> {
+        let owned_overlay;
+        let (git_dir, common) = if overlay {
+            owned_overlay = self.resolve_overlay_dirs()?;
+            (&owned_overlay.0, &owned_overlay.1)
+        } else {
+            (&self.git_dir, &self.common)
+        };
+        if common.join("reftable").exists() || git_dir.join("reftable").exists() {
+            return None;
+        }
+        let head_path = git_dir.join("HEAD");
+        let head_meta = fs::symlink_metadata(&head_path).ok()?;
+        if head_meta.file_type().is_symlink() || !head_meta.is_file() {
+            return None;
+        }
+        let raw = fs::read(&head_path).ok()?;
+        let line = raw.strip_suffix(b"\n").unwrap_or(&raw);
+        if line.contains(&b'\n') || line.contains(&b'\r') || line.contains(&0) {
+            return None;
+        }
+        if let Some(target) = line.strip_prefix(b"ref: ") {
+            let ref_name = std::str::from_utf8(target).ok()?;
+            if !is_safe_ref_name(ref_name) {
+                return None;
+            }
+            let oid = if ref_name.starts_with("refs/heads/") {
+                read_loose_ref_oid(common, ref_name)
+            } else {
+                None
+            };
+            return Some(FastHead::Symbolic {
+                ref_name: ref_name.to_owned(),
+                oid,
+            });
+        }
+        if is_valid_oid(line) {
+            return Some(FastHead::Detached(
+                std::str::from_utf8(line).ok()?.to_owned(),
+            ));
+        }
+        None
+    }
     pub fn branch(&self, overlay: bool, short: bool) -> Result<Option<String>> {
+        if let Some(fast) = self.resolve_head_fast(overlay) {
+            match fast {
+                FastHead::Detached(_) => return Ok(None),
+                FastHead::Symbolic { ref_name, .. } => {
+                    if !short {
+                        return Ok(Some(ref_name));
+                    }
+                    if let Some(short_name) = ref_name.strip_prefix("refs/heads/") {
+                        return Ok(Some(short_name.to_owned()));
+                    }
+                }
+            }
+        }
         let mut args = vec!["symbolic-ref", "--quiet"];
         if short {
             args.push("--short");
@@ -293,14 +640,67 @@ impl Repo {
         self.git_path(overlay, "index")
     }
     pub fn git_path(&self, overlay: bool, name: &str) -> Result<PathBuf> {
+        match name {
+            "index" => {
+                if overlay {
+                    if let Some(index) = &self.overlay_index {
+                        return Ok(index.clone());
+                    }
+                    if let Some((git_dir, _)) = self.resolve_overlay_dirs() {
+                        return Ok(git_dir.join("index"));
+                    }
+                } else {
+                    return Ok(self.git_dir.join("index"));
+                }
+            }
+            "FETCH_HEAD" => {
+                if overlay {
+                    if let Some((git_dir, _)) = self.resolve_overlay_dirs() {
+                        return Ok(git_dir.join("FETCH_HEAD"));
+                    }
+                } else {
+                    return Ok(self.git_dir.join("FETCH_HEAD"));
+                }
+            }
+            "hooks" => {
+                if self
+                    .config_path(overlay, "core.hooksPath")
+                    .ok()
+                    .flatten()
+                    .is_none()
+                {
+                    if !overlay {
+                        return Ok(self.common.join("hooks"));
+                    }
+                    if let Some((_, common)) = self.resolve_overlay_dirs() {
+                        return Ok(common.join("hooks"));
+                    }
+                }
+            }
+            _ => {}
+        }
         let args = ["rev-parse", "--path-format=absolute", "--git-path", name];
         Ok(git::text(git::checked(self.command(overlay).args(args), None)?)?.into())
     }
+    pub(crate) fn overlay_git_dir(&self) -> Result<PathBuf> {
+        if let Some((git_dir, _)) = self.resolve_overlay_dirs() {
+            return Ok(git_dir);
+        }
+        Ok(git::text(self.overlay(["rev-parse", "--absolute-git-dir"])?)?.into())
+    }
     pub fn overlay_common(&self) -> Result<PathBuf> {
+        if let Some((_, common)) = self.resolve_overlay_dirs() {
+            return Ok(common);
+        }
         let args = ["rev-parse", "--path-format=absolute", "--git-common-dir"];
         Ok(git::text(self.overlay(args)?)?.into())
     }
     pub fn overlay_head(&self) -> Result<String> {
+        if let Some(FastHead::Detached(oid) | FastHead::Symbolic { oid: Some(oid), .. }) =
+            self.resolve_head_fast(true)
+        {
+            return Ok(oid);
+        }
         git::text(self.overlay(["rev-parse", "HEAD"])?)
     }
     pub fn overlay_head_ref(&self) -> Result<String> {
@@ -316,6 +716,13 @@ impl Repo {
         git::RefTransaction::prepare(command, &verify)
     }
     pub(crate) fn head_bytes(&self, overlay: bool, failure: &str) -> Result<Option<Vec<u8>>> {
+        if let Some(FastHead::Detached(oid) | FastHead::Symbolic { oid: Some(oid), .. }) =
+            self.resolve_head_fast(overlay)
+        {
+            let mut bytes = oid.into_bytes();
+            bytes.push(b'\n');
+            return Ok(Some(bytes));
+        }
         let args = ["rev-parse", "--verify", "--quiet", "HEAD"];
         let result = git::output(self.command(overlay).args(args), None)?;
         ensure!(
@@ -338,6 +745,7 @@ impl Repo {
         self.passthrough(std::iter::once(command).chain(args.iter().map(String::as_str)))
     }
     pub fn passthrough(&self, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<i32> {
+        self.invalidate_all();
         Ok(self
             .interactive_cmd()
             .args(args)
@@ -346,7 +754,9 @@ impl Repo {
             .unwrap_or(1))
     }
     pub fn lock(&self) -> Result<File> {
-        self.metadata_safe()?;
+        if !self.cache.borrow().metadata_verified {
+            self.metadata_safe()?;
+        }
         ensure_not_symlink(&self.common.join("overgit.lock"))?;
         let file = File::options()
             .read(true)
@@ -375,17 +785,20 @@ impl Repo {
         Ok((!self.base(["ls-files", "--unmerged", "-z"])?.is_empty()).then_some("unmerged index"))
     }
     pub fn assert_idle(&self) -> Result<()> {
+        if self.cache.borrow().idle_verified {
+            return Ok(());
+        }
         if let Some(marker) = self.base_operation()? {
             bail!("base operation in progress ({marker}); finish or abort it first");
         }
-        let args = ["config", "--bool", "core.sparseCheckout"];
         let sparse = self
-            .probe(false, &args)
+            .config_bool(false, "core.sparseCheckout")
             .context("cannot read sparse checkout configuration")?;
         ensure!(
-            sparse.as_deref() != Some("true"),
+            sparse != Some(true),
             "sparse checkout is unsupported; disable it first"
         );
+        self.cache.borrow_mut().idle_verified = true;
         Ok(())
     }
     pub fn require_mounted(&self) -> Result<()> {
@@ -880,15 +1293,15 @@ impl Repo {
         if saved == Some(current) {
             return Ok(true);
         }
+        if trust_overlay_head && self.indexed(path, true)?.as_ref() == Some(current) {
+            return Ok(true);
+        }
         if self.indexed(path, false)?.as_ref() == Some(current)
             || self.committed_snapshot(path, false)?.as_ref() == Some(current)
         {
             return Ok(true);
         }
-        if trust_overlay_head
-            && (self.indexed(path, true)?.as_ref() == Some(current)
-                || self.committed_snapshot(path, true)?.as_ref() == Some(current))
-        {
+        if trust_overlay_head && self.committed_snapshot(path, true)?.as_ref() == Some(current) {
             return Ok(true);
         }
         Ok(false)
@@ -970,6 +1383,7 @@ impl Repo {
         Ok(())
     }
     pub fn store_blob(&self, data: &[u8]) -> Result<Vec<u8>> {
+        self.invalidate_overlay_index();
         git::checked(
             self.overlay_cmd().args(["hash-object", "-w", "--stdin"]),
             Some(data),
@@ -993,9 +1407,7 @@ impl Repo {
         if count <= 1 {
             return std::borrow::Cow::Borrowed(self);
         }
-        let Ok(attributes_file) =
-            self.probe(false, &["config", "--path", "--get", "core.attributesFile"])
-        else {
+        let Ok(attributes_file) = self.config_path(false, "core.attributesFile") else {
             return std::borrow::Cow::Borrowed(self);
         };
         if let Some(configured) = attributes_file {
@@ -1149,6 +1561,7 @@ impl Repo {
                         .args(["update-index", "-z", "--index-info"]),
                     Some(&info),
                 )?;
+                self.invalidate_overlay_index();
                 Ok(())
             }
         }
@@ -1214,6 +1627,7 @@ impl Repo {
                     .args(["update-index", "--force-remove", "-z", "--stdin"]),
                 Some(&to_remove),
             )?;
+            self.invalidate_overlay_index();
         }
         if !to_stage.is_empty() {
             if to_stage.iter().all(|(_, _, oid)| oid.is_none()) {
@@ -1248,6 +1662,7 @@ impl Repo {
                         .args(["update-index", "-z", "--index-info"]),
                     Some(&info),
                 )?;
+                self.invalidate_overlay_index();
             }
         }
         Ok(saved_results)
@@ -1314,6 +1729,7 @@ impl Repo {
         if let Some((file, target)) = scratch {
             file.persist(target)?;
         }
+        self.invalidate_base();
         Ok(())
     }
     pub fn skip_many<'a>(
@@ -1856,4 +2272,124 @@ fn index_header(header: &[u8]) -> Result<(&str, &str, Option<&str>)> {
         fields.next().context("index oid missing")?,
         fields.next(),
     ))
+}
+
+enum GitInvocationKind {
+    ReadOnly,
+    IndexOrObjectOnly,
+    Other,
+}
+
+fn git_invocation_kind(args: &[OsString]) -> GitInvocationKind {
+    let mut iter = args.iter().map(OsString::as_os_str);
+    while let Some(arg) = iter.next() {
+        let Some(s) = arg.to_str() else {
+            return GitInvocationKind::Other;
+        };
+        if s == "-c" || s == "-C" {
+            let _ = iter.next();
+            continue;
+        }
+        if s.starts_with('-') {
+            continue;
+        }
+        return match s {
+            "rev-parse" | "symbolic-ref" | "ls-files" | "ls-tree" | "cat-file" | "diff"
+            | "status" | "for-each-ref" | "show-ref" | "merge-base" | "rev-list" | "show"
+            | "check-ref-format" | "check-ignore" | "check-attr" | "fsck" => {
+                GitInvocationKind::ReadOnly
+            }
+            "worktree" if iter.next().and_then(OsStr::to_str) == Some("list") => {
+                GitInvocationKind::ReadOnly
+            }
+            "hash-object" | "update-index" | "write-tree" | "read-tree" | "commit-tree" => {
+                GitInvocationKind::IndexOrObjectOnly
+            }
+            _ => GitInvocationKind::Other,
+        };
+    }
+    GitInvocationKind::Other
+}
+
+fn is_read_only_git_invocation(args: &[OsString]) -> bool {
+    matches!(git_invocation_kind(args), GitInvocationKind::ReadOnly)
+}
+
+fn normalize_config_key(key: &str) -> String {
+    let Some(first_dot) = key.find('.') else {
+        return key.to_ascii_lowercase();
+    };
+    let Some(last_dot) = key.rfind('.') else {
+        return key.to_ascii_lowercase();
+    };
+    if first_dot == last_dot {
+        return key.to_ascii_lowercase();
+    }
+    let mut out = String::with_capacity(key.len());
+    out.push_str(&key[..first_dot].to_ascii_lowercase());
+    out.push_str(&key[first_dot..=last_dot]);
+    out.push_str(&key[last_dot + 1..].to_ascii_lowercase());
+    out
+}
+
+pub(crate) fn is_valid_oid(bytes: &[u8]) -> bool {
+    matches!(bytes.len(), 40 | 64)
+        && bytes.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        && bytes.iter().any(|b| *b != b'0')
+}
+
+fn is_safe_ref_name(name: &str) -> bool {
+    let is_lock = |s: &str| {
+        Path::new(s)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("lock"))
+    };
+    if !name.starts_with("refs/") || name.ends_with('/') || is_lock(name) {
+        return false;
+    }
+    for component in name.split('/') {
+        if component.is_empty()
+            || component == "."
+            || component == ".."
+            || component.starts_with('.')
+            || component.ends_with('.')
+            || is_lock(component)
+            || component.contains("..")
+            || component.contains("@{")
+            || component.bytes().any(|b| {
+                b <= 0x20
+                    || b == 0x7f
+                    || matches!(b, b'~' | b'^' | b':' | b'?' | b'*' | b'[' | b'\\')
+            })
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn read_loose_ref_oid(common: &Path, ref_name: &str) -> Option<String> {
+    let mut current = common.to_path_buf();
+    let components: Vec<&str> = ref_name.split('/').collect();
+    for (idx, component) in components.iter().enumerate() {
+        current.push(component);
+        let meta = fs::symlink_metadata(&current).ok()?;
+        if meta.file_type().is_symlink() {
+            return None;
+        }
+        if idx + 1 < components.len() {
+            if !meta.is_dir() {
+                return None;
+            }
+        } else if !meta.is_file() {
+            return None;
+        }
+    }
+    let raw = fs::read(&current).ok()?;
+    let line = raw.strip_suffix(b"\n").unwrap_or(&raw);
+    if is_valid_oid(line) {
+        std::str::from_utf8(line).ok().map(str::to_owned)
+    } else {
+        None
+    }
 }

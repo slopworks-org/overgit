@@ -16,14 +16,16 @@ const BEGIN: &str = "# overgit begin";
 const END: &str = "# overgit end";
 
 pub fn worktree_roots(repo: &Repo) -> Result<Vec<PathBuf>> {
-    let bytes = repo.base(["worktree", "list", "--porcelain", "-z"])?;
-    let mut roots = Vec::new();
-    for field in bytes.split(|byte| *byte == 0) {
-        if let Some(path) = field.strip_prefix(b"worktree ") {
-            roots.push(PathBuf::from(std::ffi::OsString::from_vec(path.to_vec())));
+    repo.cached_worktree_roots(|| {
+        let bytes = repo.base(["worktree", "list", "--porcelain", "-z"])?;
+        let mut roots = Vec::new();
+        for field in bytes.split(|byte| *byte == 0) {
+            if let Some(path) = field.strip_prefix(b"worktree ") {
+                roots.push(PathBuf::from(std::ffi::OsString::from_vec(path.to_vec())));
+            }
         }
-    }
-    Ok(roots)
+        Ok(roots)
+    })
 }
 fn ignore_pattern(path: &str) -> Result<String> {
     ensure!(
@@ -480,11 +482,7 @@ pub fn add(repo: &Repo, inputs: &[PathBuf], _force: bool, mode: AddMode) -> Resu
     crate::mutation::run(repo, &changed_paths, || {
         repo.protect(&protection)?;
         repo.skip_many(content.iter().map(|(path, _)| path.as_str()), true)?;
-        repo.restage_many(
-            content
-                .iter()
-                .map(|(path, value)| (path.as_str(), Some(value))),
-        )?;
+        repo.stage_many(content.iter().map(|(path, value)| (path.as_str(), value)))?;
         repo.save_manifest(&manifest)
     })?;
     for path in changed_paths {
@@ -961,9 +959,9 @@ fn clean_prefix(
     Ok(0)
 }
 
-fn monitors_disabled(repo: &Repo) -> bool {
+pub(crate) fn monitors_disabled(repo: &Repo) -> bool {
     [false, true].into_iter().all(|overlay| {
-        repo.probe(overlay, &["config", "--get", "core.fsmonitor"])
+        repo.config_get(overlay, "core.fsmonitor")
             .is_ok_and(|v| v.is_none())
     })
 }
@@ -1043,6 +1041,8 @@ fn plan_mount_entries<'a>(
                 }
                 if matches_fork {
                     fork_base.cloned()
+                } else if !path_force && !opts.dry_run {
+                    Some(current.clone())
                 } else {
                     base
                 }
@@ -1090,13 +1090,13 @@ fn mount(
 ) -> Result<bool> {
     let dry_run = options.is_some_and(|(dry_run, _)| dry_run);
     let repo = &repo.with_layout(managed.keys());
-    let bulk = options.is_some() && monitors_disabled(repo);
+    let monitors_off = monitors_disabled(repo);
+    let bulk = options.is_some() && monitors_off;
     let verified = verify_files(repo, manifest, false, bulk)?;
     let hidden = repo.skipped()?;
     let staged = repo.staged_masked_files(manifest)?;
     let index = repo.index(false)?;
     let needs_journal = options.is_some() && (repo.detached() || manifest.has_masks());
-    let monitors_off = monitors_disabled(repo);
     let prefix = if verified && staged.is_empty() && monitors_off {
         clean_prefix(repo, manifest, managed)?
     } else {
@@ -1204,7 +1204,7 @@ pub fn stage_owned(repo: &Repo) -> Result<()> {
             );
         }
     }
-    repo.restage_many(staged.iter().map(|(path, value)| (*path, Some(value))))?;
+    repo.stage_many(staged.iter().map(|(path, value)| (*path, value)))?;
     repo.save_manifest(&manifest)
 }
 /// Validate the tree Git will commit. Intent-to-add entries, for example, can
@@ -1213,6 +1213,15 @@ pub fn validate_commit_tree(repo: &Repo, tree: &str) -> Result<()> {
     let reader = repo.for_inspection();
     let manifest =
         Manifest::parse(&reader.overlay(["cat-file", "blob", &format!("{tree}:{MANIFEST}")])?)?;
+    validate_commit_tree_with_manifest(&reader, tree, &manifest)
+}
+
+pub(crate) fn validate_commit_tree_with_manifest(
+    repo: &Repo,
+    tree: &str,
+    manifest: &Manifest,
+) -> Result<()> {
+    let reader = repo.for_inspection();
     let mut expected: BTreeSet<_> = manifest
         .entries
         .iter()
@@ -1327,15 +1336,15 @@ pub fn detach(repo: &Repo, force: bool, auto_attach: bool) -> Result<i32> {
     let mut marker = serde_json::json!({"version":1,"complete":false,"started_unix_secs":crate::repo::unix_seconds()?,"overlay_head":head,"paths":paths,"restored":[]});
     crate::mutation::run(repo, &journal_paths, || {
         crate::repo::write_json(&repo.local("detached.json"), &marker)?;
-        let to_restage: Vec<_> = plans
+        let to_stage: Vec<_> = plans
             .iter()
             .filter_map(|(path, _, work, _, stage, _)| {
                 (*stage)
-                    .then(|| work.as_ref().map(|value| (path.as_str(), Some(value))))
+                    .then(|| work.as_ref().map(|value| (path.as_str(), value)))
                     .flatten()
             })
             .collect();
-        repo.restage_many(to_restage)?;
+        repo.stage_many(to_stage)?;
         {
             let target = repo.for_replacement_pass(plans.iter().map(|(path, ..)| path.as_str()));
             for (path, base, work, kind, _, obstructed) in &plans {

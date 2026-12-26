@@ -20,6 +20,8 @@ const ORIGINAL: &str = "OVERGIT_COMMIT_ORIGINAL_HOOKS";
 const ROOT: &str = "OVERGIT_COMMIT_WORKTREE";
 const BRIDGE: &str = "OVERGIT_COMMIT_HOOK_BRIDGE";
 const CALLER_CONFIG: &str = "OVERGIT_COMMIT_CALLER_CONFIG";
+const VALIDATED_TREE: &str = "OVERGIT_VALIDATED_TREE";
+const EXPECTED_GIT_DIR: &str = "OVERGIT_EXPECTED_GIT_DIR";
 
 pub fn run(repo: &Repo, message: Option<&str>, amend: bool, no_all: bool) -> Result<i32> {
     repo.require_mounted()?;
@@ -67,6 +69,7 @@ fn with_hooks<T>(
         }
     }
     symlink(executable, hooks.path().join(HOOK))?;
+    let expected_git_dir = repo.overlay_git_dir()?.canonicalize()?;
     if let Some(value) = env::var_os("GIT_CONFIG_PARAMETERS") {
         git.env(CALLER_CONFIG, value);
     } else {
@@ -75,9 +78,12 @@ fn with_hooks<T>(
     git.env(ORIGINAL, &original)
         .env(ROOT, &repo.root)
         .env(BRIDGE, hooks.path())
+        .env(VALIDATED_TREE, &tree)
+        .env(EXPECTED_GIT_DIR, &expected_git_dir)
         .arg("-c")
         .arg(format!("core.hooksPath={}", hooks.path().display()))
         .arg("commit");
+    repo.invalidate_all();
     invoke(git)
 }
 
@@ -99,7 +105,9 @@ pub fn hook_invocation() -> Option<Result<i32>> {
         .env_remove(BRIDGE)
         .env_remove(ORIGINAL)
         .env_remove(ROOT)
-        .env_remove(CALLER_CONFIG);
+        .env_remove(CALLER_CONFIG)
+        .env_remove(VALIDATED_TREE)
+        .env_remove(EXPECTED_GIT_DIR);
     if let Some(config) = env::var_os(CALLER_CONFIG) {
         user_hook.env("GIT_CONFIG_PARAMETERS", config);
     } else {
@@ -112,38 +120,101 @@ pub fn hook_invocation() -> Option<Result<i32>> {
     }
 }
 
+fn collect_non_zero_new_oids(input: &[u8]) -> Option<BTreeSet<&str>> {
+    let mut oids = BTreeSet::new();
+    for record in input.split(|c| *c == b'\n').filter(|r| !r.is_empty()) {
+        let mut fields = record.splitn(3, |c| *c == b' ');
+        let (_, Some(new), Some(_name)) = (fields.next(), fields.next(), fields.next()) else {
+            return None;
+        };
+        if new.iter().all(u8::is_ascii_hexdigit) && new.iter().any(|b| *b != b'0') {
+            oids.insert(std::str::from_utf8(new).ok()?);
+        }
+    }
+    Some(oids)
+}
+
+fn validated_tree_matches(non_zero_oids: &BTreeSet<&str>) -> bool {
+    let (Some(git_dir), Some(expected_dir), Some(validated_tree)) = (
+        env::var_os("GIT_DIR"),
+        env::var_os(EXPECTED_GIT_DIR),
+        env::var_os(VALIDATED_TREE),
+    ) else {
+        return false;
+    };
+    let Some(validated_tree) = validated_tree.to_str() else {
+        return false;
+    };
+    if !crate::repo::is_valid_oid(validated_tree.as_bytes()) {
+        return false;
+    }
+    let (Ok(actual_canon), Ok(expected_canon)) = (
+        Path::new(&git_dir).canonicalize(),
+        Path::new(&expected_dir).canonicalize(),
+    ) else {
+        return false;
+    };
+    if actual_canon != expected_canon {
+        return false;
+    }
+    let mut cmd = Command::new("git");
+    cmd.arg("--git-dir").arg(&git_dir).arg("rev-parse");
+    if non_zero_oids.len() == 1 {
+        cmd.arg("--verify");
+    }
+    cmd.arg("--end-of-options");
+    for oid in non_zero_oids {
+        cmd.arg(format!("{oid}^{{tree}}"));
+    }
+    let Ok(output) = git::output(&mut cmd, None) else {
+        return false;
+    };
+    if !output.status.success() {
+        return false;
+    }
+    let Ok(text) = std::str::from_utf8(&output.stdout) else {
+        return false;
+    };
+    let lines: Vec<&str> = text.lines().collect();
+    lines.len() == non_zero_oids.len() && lines.into_iter().all(|line| line == validated_tree)
+}
+
 fn reference_hook(original: &Path, mut user_hook: Command, phase: &OsStr) -> Result<i32> {
     let mut input = Vec::new();
     std::io::stdin().read_to_end(&mut input)?;
     if phase == "prepared" {
-        let root = env::var_os(ROOT).context("commit worktree missing")?;
-        let repo = Repo::discover(Path::new(&root))?;
-        // A user hook can run Git in another repository.
-        let actual = git::text(git::checked(
-            Command::new("git").args(["rev-parse", "--absolute-git-dir"]),
-            None,
-        )?)?;
-        if Path::new(&actual)
-            == Path::new(&git::text(
-                repo.overlay(["rev-parse", "--absolute-git-dir"])?,
-            )?)
-        {
-            let branch = repo.overlay_head_ref()?;
-            let mut commits = BTreeSet::new();
-            for record in input.split(|c| *c == b'\n').filter(|r| !r.is_empty()) {
-                let mut fields = record.splitn(3, |c| *c == b' ');
-                let (_, new, name) = (fields.next(), fields.next(), fields.next());
-                let new = new.context("missing new reference value")?;
-                let name = name.context("missing reference name")?;
-                if (name == b"HEAD" || name == branch.as_bytes())
-                    && new.iter().all(u8::is_ascii_hexdigit)
-                    && new.iter().any(|b| *b != b'0')
-                {
-                    commits.insert(str::from_utf8(new)?);
+        let fast_oids = collect_non_zero_new_oids(&input);
+        let skip_full_validation = match &fast_oids {
+            Some(oids) if oids.is_empty() => true,
+            Some(oids) => validated_tree_matches(oids),
+            None => false,
+        };
+        if !skip_full_validation {
+            let root = env::var_os(ROOT).context("commit worktree missing")?;
+            let repo = Repo::discover(Path::new(&root))?;
+            // A user hook can run Git in another repository.
+            let actual = git::text(git::checked(
+                Command::new("git").args(["rev-parse", "--absolute-git-dir"]),
+                None,
+            )?)?;
+            if Path::new(&actual) == repo.overlay_git_dir()? {
+                let branch = repo.overlay_head_ref()?;
+                let mut commits = BTreeSet::new();
+                for record in input.split(|c| *c == b'\n').filter(|r| !r.is_empty()) {
+                    let mut fields = record.splitn(3, |c| *c == b' ');
+                    let (_, new, name) = (fields.next(), fields.next(), fields.next());
+                    let new = new.context("missing new reference value")?;
+                    let name = name.context("missing reference name")?;
+                    if (name == b"HEAD" || name == branch.as_bytes())
+                        && new.iter().all(u8::is_ascii_hexdigit)
+                        && new.iter().any(|b| *b != b'0')
+                    {
+                        commits.insert(str::from_utf8(new)?);
+                    }
                 }
-            }
-            for commit in commits {
-                ops::validate_commit_tree(&repo, commit)?;
+                for commit in commits {
+                    ops::validate_commit_tree(&repo, commit)?;
+                }
             }
         }
     }

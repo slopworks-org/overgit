@@ -335,7 +335,7 @@ mod tests {
         let once = sandbox.temporary.path().join("staged");
         let mut cli = sandbox.wrapped_cli(
             r#"
-case " $* " in *" cat-file blob $TRIGGER "*)
+case " $* " in *" cat-file blob $TRIGGER "*|*" cat-file --buffer --batch=%(objecttype) %(objectsize) "*)
     if [ ! -e "$ONCE" ]; then
         touch "$ONCE"
         "$REAL_GIT" update-index --add --cacheinfo "100644,$INCOMING,during" || exit $?

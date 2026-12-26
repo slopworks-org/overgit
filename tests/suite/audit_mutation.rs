@@ -53,7 +53,7 @@ esac"#,
             .wrapped_cli(
                 r#"
 case " $* " in
-    *" cat-file blob $PRIOR "*)
+    *" cat-file blob $PRIOR "*|*" cat-file --buffer --batch=%(objecttype) %(objectsize) "*)
         if [ ! -e "$ONCE" ]; then
             touch "$ONCE"
             "$REAL_GIT" update-index --add --cacheinfo "100644,$INCOMING,held" || exit $?

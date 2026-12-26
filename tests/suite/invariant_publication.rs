@@ -132,6 +132,34 @@ test "$(git rev-parse --git-path hooks)" = ".overgit/custom-hooks" || exit 5
 }
 
 #[test]
+fn pre_commit_hook_mutating_manifest_or_dropping_payload_is_rejected() {
+    let repo = Sandbox::new(&[]).initialized();
+    repo.own_file("owned", b"valid payload");
+    let head = repo.overlay("rev-parse HEAD");
+    let hook = ".overgit/gitdir/hooks/pre-commit";
+
+    // Case 1: pre-commit hook corrupts staged manifest after initial tree passed validation.
+    repo.write(
+        hook,
+        b"#!/bin/sh\nprintf '{invalid' > .overgit/manifest.json\ngit add -f .overgit/manifest.json\n",
+    );
+    repo.chmod(hook, 0o755);
+    repo.reject("commit --no-all -m corrupt-manifest");
+    assert_eq!(repo.overlay("rev-parse HEAD"), head);
+
+    // Restore valid manifest, then test dropping an owned payload in pre-commit.
+    repo.overlay("checkout HEAD -- .overgit/manifest.json");
+    repo.own_file("owned", b"valid payload");
+    repo.write(
+        hook,
+        b"#!/bin/sh\ngit update-index --force-remove -- owned\n",
+    );
+    repo.chmod(hook, 0o755);
+    repo.reject("commit --no-all -m drop-payload");
+    assert_eq!(repo.overlay("rev-parse HEAD"), head);
+}
+
+#[test]
 fn initialization_validates_the_commit_after_global_hooks_run() {
     let repo = Sandbox::new(&[]);
     let hooks = repo.temporary.path().join("user-hooks");

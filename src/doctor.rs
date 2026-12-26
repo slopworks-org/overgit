@@ -887,13 +887,11 @@ impl Audit<'_> {
     }
 
     fn check_config(&mut self) -> Result<()> {
-        let config = |key| self.repo.probe(true, &["config", "--get", key]);
+        let config = |key| self.repo.config_get(true, key);
         let configured = config("core.worktree")
             .context("cannot read overlay core.worktree")?
             .unwrap_or_default();
-        let actual_git = PathBuf::from(git::text(
-            self.repo.overlay(["rev-parse", "--absolute-git-dir"])?,
-        )?);
+        let actual_git = self.repo.overlay_git_dir()?;
         if actual_git.join(configured).canonicalize().ok().as_ref() != Some(&self.repo.root) {
             self.config_drift(findings::OVERLAY_WORKTREE_INVALID)?;
         }
@@ -1117,16 +1115,21 @@ impl Audit<'_> {
             self.report(findings::BASE_DETACHED);
             return Ok(());
         };
+        if let Some(short) = branch.strip_prefix("refs/heads/")
+            && self
+                .repo
+                .config_get(false, &format!("branch.{short}.remote"))?
+                .is_none()
+        {
+            return Ok(());
+        }
         let upstream =
             git::text(
                 self.repo
                     .base(["for-each-ref", "--format=%(upstream)", &branch])?,
             )?;
         if upstream.is_empty()
-            || self
-                .repo
-                .probe(false, &["rev-parse", "--verify", "--quiet", "HEAD"])?
-                .is_none()
+            || !self.repo.head_exists(false)?
             || self
                 .repo
                 .probe(false, &["rev-parse", "--verify", "--quiet", &upstream])?
@@ -1434,6 +1437,7 @@ fn migrate_legacy_overlay(repo: &Repo) -> Result<Vec<OsString>> {
             let mut admin_bytes = preferred_gitfile.as_os_str().as_bytes().to_vec();
             admin_bytes.push(b'\n');
             atomic_write(&worktree_git_dir.join("gitdir"), &admin_bytes)?;
+            repo.invalidate_overlay();
             Ok(Vec::new())
         }
         MigrationPlan::Main {
@@ -1457,6 +1461,7 @@ fn migrate_legacy_overlay(repo: &Repo) -> Result<Vec<OsString>> {
                     atomic_write(&new_id_dir.join("gitdir"), &admin_bytes)?;
                 }
             }
+            repo.invalidate_overlay();
             Ok(pruned)
         }
     }

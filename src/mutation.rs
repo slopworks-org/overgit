@@ -417,7 +417,12 @@ pub fn restore_shared_indexes<'a>(
 #[cfg(test)]
 mod tests {
     use super::{GitIndexLock, recover, recover_work};
-    use crate::{bootstrap, git, model::Snapshot, repo::Repo};
+    use crate::{
+        bootstrap, git,
+        model::{Manifest, Snapshot},
+        ops,
+        repo::Repo,
+    };
     use anyhow::Result;
     use std::{
         collections::BTreeMap, fs, os::unix::fs::PermissionsExt as _, path::PathBuf,
@@ -431,7 +436,20 @@ mod tests {
         git::run(root, ["config", "user.name", "Test"])?;
         git::run(root, ["config", "user.email", "test@example.com"])?;
         git::run(root, ["commit", "--allow-empty", "-m", "init"])?;
-        bootstrap::init(root, None, "main")?;
+        let repo = Repo::discover(root)?;
+        fs::create_dir_all(repo.overlay_dir())?;
+        let protection = ops::exclude_bytes(&repo, Some(&Manifest::default()), true)?;
+        repo.protect(&protection)?;
+        git::checked(
+            repo.overlay_cmd()
+                .args(["init", "--initial-branch", "main"]),
+            None,
+        )?;
+        bootstrap::configure(&repo)?;
+        repo.overlay(["config", "user.name", "Test"])?;
+        repo.overlay(["config", "user.email", "test@example.com"])?;
+        repo.save_manifest(&Manifest::default())?;
+        crate::commit::initialize(&repo)?;
         let repo = Repo::discover(root)?;
         Ok((dir, repo))
     }

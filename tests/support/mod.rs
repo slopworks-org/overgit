@@ -298,6 +298,7 @@ pub fn isolated(command: &mut Command) -> &mut Command {
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GIT_EDITOR", "true")
         .env("GIT_PAGER", "cat")
+        .env("OVERGIT_TEST_LOCK_BACKOFF_MS", "1")
 }
 pub fn command(executable: &str, cwd: &Path) -> Command {
     let mut cmd = Command::new(executable);

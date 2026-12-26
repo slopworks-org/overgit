@@ -21,11 +21,6 @@ slow-timeout = { period = "30s", terminate-after = 3 }
 # Fail tests that leave live child processes (e.g. git subprocesses) or open stdio handles behind.
 leak-timeout = { period = "500ms", result = "fail" }
 
-# Creates and hides 900 long-path files in real Git; allow extra time under contention.
-[[profile.default.overrides]]
-filter = 'test(=base_index_batching::tests::transient_index_lock_retries_even_when_large_stdin_hits_broken_pipe)'
-slow-timeout = { period = "60s", terminate-after = 4 }
-
 [[profile.default.scripts]]
 platform = { host = 'cfg(target_os = "linux")' }
 run-wrapper = "limit-mem"

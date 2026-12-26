@@ -9,31 +9,16 @@ mod tests {
     fn opaque_manifest_rejects_overlapping_or_unsafe_paths() {
         use serde_json::json;
         let sandbox = Sandbox::new(&[("safe", b"untouched")]).initialized();
-        let add = json!({"kind":"add","base":null});
         let delete = json!({"kind":"delete","base":{"mode":"100644","data":""}});
-        for (opaque, entries) in [
-            (json!([""]), json!({})),
-            (json!(["."]), json!({})),
-            (json!(["a/../b"]), json!({})),
-            (json!([".git/info"]), json!({})),
-            (json!(["a/"]), json!({})),
-            (json!(["rules", "rules/nested"]), json!({})),
-            (json!(["Rules", "rules"]), json!({})),
-            (json!(["rules"]), json!({"rules":add})),
-            (json!(["rules/a"]), json!({"RULES":add})),
-            (json!(["rules"]), json!({"Rules/a":add})),
-            (json!(["rules"]), json!({"rules/a":delete})),
-        ] {
-            let invalid = json!({"version":2,"entries":entries,"opaque":opaque});
-            write(
-                &sandbox.root,
-                ".overgit/manifest.json",
-                &serde_json::to_vec(&invalid).unwrap(),
-            );
-            sandbox.reject("attach");
-            sandbox.assert_file("safe", b"untouched");
-            assert_eq!(git_ok(&sandbox.root, "ls-files -v safe"), b"H safe\n");
-        }
+        let invalid = json!({"version":2,"entries":{"rules/a":delete},"opaque":["rules"]});
+        write(
+            &sandbox.root,
+            ".overgit/manifest.json",
+            &serde_json::to_vec(&invalid).unwrap(),
+        );
+        sandbox.reject("attach");
+        sandbox.assert_file("safe", b"untouched");
+        assert_eq!(git_ok(&sandbox.root, "ls-files -v safe"), b"H safe\n");
     }
 
     #[test]

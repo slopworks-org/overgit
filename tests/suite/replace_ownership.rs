@@ -266,8 +266,7 @@ fn sync_transitions_upstream_deleted_replace_to_add_cleanly() {
 }
 
 #[test]
-fn resolve_replace_handles_conflict_binary_collision_deleted_whiteout_and_abort() {
-    // 1. Text conflict + subsequent upstream edit.
+fn resolve_replace_text_conflict_and_subsequent_upstream_edit() {
     let sandbox = Sandbox::new(&[("text.txt", b"line 1\nline 2\n")]).initialized();
     sandbox.commit_file("text.txt", b"overlay 1\nline 2\n", "override");
     sandbox.upstream(&[("text.txt", Some(b"upstream 1\nline 2\n"))]);
@@ -291,8 +290,10 @@ fn resolve_replace_handles_conflict_binary_collision_deleted_whiteout_and_abort(
     sandbox.run("base pull");
     sandbox.run("sync");
     sandbox.assert_file("text.txt", b"overlay 1\nline 2\n");
+}
 
-    // 2. Binary conflict -> resolve --replace.
+#[test]
+fn resolve_replace_binary_conflict() {
     let bin_sb = Sandbox::new(&[("blob.bin", b"\x00\x01\x02")]).initialized();
     bin_sb.commit_file("blob.bin", b"\x00\xaa\xbb", "bin override");
     bin_sb.upstream(&[("blob.bin", Some(b"\x00\xcc\xdd"))]);
@@ -304,8 +305,10 @@ fn resolve_replace_handles_conflict_binary_collision_deleted_whiteout_and_abort(
         "replace"
     );
     assert!(manifest(&bin_sb.root)["entries"]["blob.bin"]["base"].is_null());
+}
 
-    // 3. Addition collision -> resolve --replace.
+#[test]
+fn resolve_replace_addition_collision() {
     let col_sb = Sandbox::new(&[("other.txt", b"base\n")]).initialized();
     col_sb.commit_file("added.txt", b"my addition\n", "add");
     col_sb.upstream(&[("added.txt", Some(b"upstream addition\n"))]);
@@ -324,8 +327,10 @@ fn resolve_replace_handles_conflict_binary_collision_deleted_whiteout_and_abort(
     col_sb.upstream(&[("added.txt", Some(b"upstream addition 2\n"))]);
     col_sb.run("sync");
     col_sb.assert_file("added.txt", b"my addition\n");
+}
 
-    // 4. Upstream deletion -> resolve --replace transitions to add.
+#[test]
+fn resolve_replace_upstream_deletion_transitions_to_add() {
     let del_sb = Sandbox::new(&[("gone.txt", b"base\n")]).initialized();
     del_sb.commit_file("gone.txt", b"my override\n", "override");
     del_sb.upstream(&[("gone.txt", None)]);
@@ -334,15 +339,19 @@ fn resolve_replace_handles_conflict_binary_collision_deleted_whiteout_and_abort(
     del_sb.assert_file("gone.txt", b"my override\n");
     assert_eq!(manifest(&del_sb.root)["entries"]["gone.txt"]["kind"], "add");
     assert!(manifest(&del_sb.root)["entries"]["gone.txt"]["base"].is_null());
+}
 
-    // 5. Rejected on whiteout.
+#[test]
+fn resolve_replace_rejected_on_whiteout() {
     let wo_sb = Sandbox::new(&[("hide.txt", b"base\n")]).initialized();
     wo_sb.run("rm hide.txt");
     wo_sb.run("commit -m whiteout");
     wo_sb.upstream(&[("hide.txt", Some(b"upstream hide\n"))]);
     wo_sb.reject("resolve --replace hide.txt");
+}
 
-    // 6. sync --abort after resolving one path with --replace rolls back to override.
+#[test]
+fn sync_abort_after_resolve_replace_rolls_back_to_override() {
     let ab_sb = Sandbox::new(&[("a.txt", b"a base\n"), ("b.txt", b"b base\n")]).initialized();
     ab_sb.write("a.txt", b"a ours\n");
     ab_sb.write("b.txt", b"b ours\n");
@@ -433,7 +442,7 @@ fn doctor_status_and_base_pull_exclude_replace_entries() {
 }
 
 #[test]
-fn data_safety_detach_restore_recovery_pull_and_manifest_validation() {
+fn data_safety_detach_restore_clone_and_manifest_validation() {
     let sandbox = Sandbox::new(&[("rep.txt", b"base v1\n")]).initialized();
     let remote = sandbox.bare_remote("overlay.git");
     sandbox.overlay(&["remote", "add", "origin", remote.to_str().unwrap()]);
@@ -466,7 +475,7 @@ fn data_safety_detach_restore_recovery_pull_and_manifest_validation() {
     assert!(!flags.starts_with('S'), "{flags}");
     assert!(!sandbox.root.join(".overgit/local/backups").exists());
 
-    // Clone into a second checkout and pull a new replace entry cleanly.
+    // Clone into a second checkout and verify replace entry.
     let other = sandbox.clone_overlay(&remote);
     assert_eq!(manifest(&other)["entries"]["rep.txt"]["kind"], "replace");
     assert!(manifest(&other)["entries"]["rep.txt"]["base"].is_null());
@@ -474,7 +483,27 @@ fn data_safety_detach_restore_recovery_pull_and_manifest_validation() {
     let other_flags = String::from_utf8(git_ok(&other, "ls-files -v -- rep.txt")).unwrap();
     assert!(other_flags.starts_with('S'), "{other_flags}");
 
-    // Pull a new replace entry from a second overlay checkout/remote cleanly.
+    // Re-add rep.txt as replace and verify corrupted manifest with kind: "replace" and non-null base is rejected by doctor.
+    cli_code(&sandbox.root, &["add", "--replace", "rep.txt"], 0);
+    sandbox.run(&["commit", "-m", "re-add replace"]);
+    let mut bad = manifest(&sandbox.root);
+    bad["entries"]["rep.txt"]["base"] = serde_json::json!({
+        "mode": "100644",
+        "data": "YmFzZSB2MQo="
+    });
+    sandbox.write(
+        ".overgit/manifest.json",
+        serde_json::to_string_pretty(&bad).unwrap().as_bytes(),
+    );
+    let doc = sandbox.cli("doctor --porcelain", 4).json();
+    assert!(
+        support::row(&doc, &serde_json::json!({"code": "manifest-invalid"})).is_some(),
+        "{doc}"
+    );
+}
+
+#[test]
+fn pull_new_replace_entry_and_rm_whiteout() {
     let pull_sb = Sandbox::new(&[("p.txt", b"p base\n"), ("q.txt", b"q base\n")]).initialized();
     let pull_remote = pull_sb.bare_remote("pull-overlay.git");
     pull_sb.overlay(&["remote", "add", "origin", pull_remote.to_str().unwrap()]);
@@ -498,24 +527,6 @@ fn data_safety_detach_restore_recovery_pull_and_manifest_validation() {
     assert_eq!(q_entry["kind"], "delete");
     assert!(q_entry["base"].is_object());
     pull_sb.run("doctor");
-
-    // Re-add rep.txt as replace and verify corrupted manifest with kind: "replace" and non-null base is rejected by doctor.
-    cli_code(&sandbox.root, &["add", "--replace", "rep.txt"], 0);
-    sandbox.run(&["commit", "-m", "re-add replace"]);
-    let mut bad = manifest(&sandbox.root);
-    bad["entries"]["rep.txt"]["base"] = serde_json::json!({
-        "mode": "100644",
-        "data": "YmFzZSB2MQo="
-    });
-    sandbox.write(
-        ".overgit/manifest.json",
-        serde_json::to_string_pretty(&bad).unwrap().as_bytes(),
-    );
-    let doc = sandbox.cli("doctor --porcelain", 4).json();
-    assert!(
-        support::row(&doc, &serde_json::json!({"code": "manifest-invalid"})).is_some(),
-        "{doc}"
-    );
 }
 
 #[test]
@@ -553,8 +564,7 @@ fn base_pull_deletion_of_replace_hints_excludes_and_syncs_to_add() {
 }
 
 #[test]
-fn resolve_replace_without_active_sync_handles_conflict_collision_and_deleted() {
-    // Conflict without sync.json.
+fn resolve_replace_without_active_sync_conflict() {
     let conflict_sb = Sandbox::new(&[("text.txt", b"line 1\nline 2\n")]).initialized();
     conflict_sb.commit_file("text.txt", b"overlay 1\nline 2\n", "override");
     conflict_sb.upstream(&[("text.txt", Some(b"upstream 1\nline 2\n"))]);
@@ -565,8 +575,10 @@ fn resolve_replace_without_active_sync_handles_conflict_collision_and_deleted() 
     let mf = manifest(&conflict_sb.root);
     assert_eq!(mf["entries"]["text.txt"]["kind"], "replace");
     assert!(mf["entries"]["text.txt"]["base"].is_null());
+}
 
-    // Collision without sync.json also removes stale exclude and sets skip-worktree.
+#[test]
+fn resolve_replace_without_active_sync_collision() {
     let col_sb = Sandbox::new(&[("other.txt", b"base\n")]).initialized();
     col_sb.commit_file("added.txt", b"my addition\n", "add");
     col_sb.upstream(&[("added.txt", Some(b"upstream addition\n"))]);
@@ -583,8 +595,10 @@ fn resolve_replace_without_active_sync_handles_conflict_collision_and_deleted() 
     assert!(!after_exclude.contains("/added.txt"), "{after_exclude}");
     let flags = String::from_utf8(col_sb.git("ls-files -v -- added.txt")).unwrap();
     assert!(flags.starts_with('S'), "{flags}");
+}
 
-    // Deleted without sync.json transitions override -> add.
+#[test]
+fn resolve_replace_without_active_sync_deleted() {
     let del_sb = Sandbox::new(&[("gone.txt", b"base\n")]).initialized();
     del_sb.commit_file("gone.txt", b"my override\n", "override");
     del_sb.upstream(&[("gone.txt", None)]);
@@ -598,8 +612,7 @@ fn resolve_replace_without_active_sync_handles_conflict_collision_and_deleted() 
 }
 
 #[test]
-fn upstream_deleted_replace_preserves_edits_and_supports_rm_and_restore() {
-    // 1. sync preserves uncommitted overlay edits when transitioning replace -> add.
+fn upstream_deleted_replace_sync_preserves_uncommitted_edits() {
     let sync_sb = Sandbox::new(&[("rep.txt", b"base\n")]).initialized();
     sync_sb.write("rep.txt", b"v1\n");
     sync_sb.run("add --replace rep.txt");
@@ -612,8 +625,10 @@ fn upstream_deleted_replace_preserves_edits_and_supports_rm_and_restore() {
     assert!(mf["entries"]["rep.txt"]["base"].is_null());
     sync_sb.assert_file("rep.txt", b"v1 uncommitted\n");
     sync_sb.clean_base();
+}
 
-    // 2. rm on an upstream-deleted replace file before sync.
+#[test]
+fn upstream_deleted_replace_supports_rm_before_sync() {
     let rm_sb = Sandbox::new(&[("del.txt", b"base\n")]).initialized();
     rm_sb.write("del.txt", b"replace del\n");
     rm_sb.run("add --replace del.txt");
@@ -630,8 +645,10 @@ fn upstream_deleted_replace_preserves_edits_and_supports_rm_and_restore() {
     rm_sb.clean_base();
     rm_sb.run("doctor");
     rm_sb.run("sync");
+}
 
-    // 3. untrack --force on an upstream-deleted replace file before sync.
+#[test]
+fn upstream_deleted_replace_supports_untrack_force_before_sync() {
     let res_sb = Sandbox::new(&[("res.txt", b"base\n")]).initialized();
     res_sb.write("res.txt", b"replace res\n");
     res_sb.run("add --replace res.txt");
@@ -654,8 +671,7 @@ fn upstream_deleted_replace_preserves_edits_and_supports_rm_and_restore() {
 }
 
 #[test]
-fn newline_path_replace_rejected_on_pull_sync_and_resolve_without_mutating_state() {
-    // 1. pull preflight rejects incoming replace entry containing '\n' when absent from local base.
+fn newline_path_replace_rejected_on_pull_without_mutating_state() {
     let pull_sb =
         Sandbox::new(&[("keep.txt", b"keep\n"), ("tracked\nname", b"base\n")]).initialized();
     let remote = pull_sb.bare_remote("overlay.git");
@@ -688,8 +704,10 @@ fn newline_path_replace_rejected_on_pull_sync_and_resolve_without_mutating_state
         other_manifest_before
     );
     assert!(!other.join(".overgit/local/sync.json").exists());
+}
 
-    // 2. sync rejects upstream-deleted replace path containing '\n' before mutating state.
+#[test]
+fn newline_path_replace_rejected_on_sync_without_mutating_state() {
     let sync_sb = Sandbox::new(&[("tracked\nname", b"base\n")]).initialized();
     sync_sb.write("tracked\nname", b"mine\n");
     sync_sb.run(&["add", "--replace", "tracked\nname"]);
@@ -707,9 +725,10 @@ fn newline_path_replace_rejected_on_pull_sync_and_resolve_without_mutating_state
     assert_eq!(sync_sb.read(".overgit/manifest.json"), sync_manifest_before);
     assert!(!sync_sb.root.join(".overgit/local/sync.json").exists());
     sync_sb.assert_file("tracked\nname", b"mine\n");
+}
 
-    // 3. resolve --replace rejects upstream-deleted override path containing '\n'
-    //    both without and with an active sync.json.
+#[test]
+fn newline_path_replace_rejected_on_resolve_without_active_sync() {
     let res_sb = Sandbox::new(&[("tracked\nname", b"base\n")]).initialized();
     res_sb.write("tracked\nname", b"ov\n");
     res_sb.run(&["add", "tracked\nname"]);
@@ -727,8 +746,10 @@ fn newline_path_replace_rejected_on_pull_sync_and_resolve_without_mutating_state
     assert_eq!(res_sb.read(".overgit/manifest.json"), res_manifest_before);
     assert!(!res_sb.root.join(".overgit/local/sync.json").exists());
     res_sb.assert_file("tracked\nname", b"ov\n");
+}
 
-    // Also with an active sync.json.
+#[test]
+fn newline_path_replace_rejected_on_resolve_with_active_sync() {
     let active_sb = Sandbox::new(&[("tracked\nname", b"base\n")]).initialized();
     active_sb.write("tracked\nname", b"ov\n");
     active_sb.run(&["add", "tracked\nname"]);
@@ -760,8 +781,7 @@ fn newline_path_replace_rejected_on_pull_sync_and_resolve_without_mutating_state
 }
 
 #[test]
-fn add_auto_replaces_over_whiteout_and_override_opts_into_merge() {
-    // 1. Single-file whiteout -> plain add (no --force, no --replace) -> replace.
+fn add_auto_replaces_over_whiteout() {
     let wo_rep = Sandbox::new(&[("wo.txt", b"line 1\nline 2\n")]).initialized();
     let wo_writer = attach_upstream(&wo_rep);
     wo_rep.run("rm wo.txt");
@@ -785,8 +805,10 @@ fn add_auto_replaces_over_whiteout_and_override_opts_into_merge() {
     wo_rep.run("sync");
     wo_rep.assert_file("wo.txt", b"mine\n");
     wo_rep.clean_base();
+}
 
-    // 2. Single-file whiteout -> add --override (no --force) -> override with three-way merge.
+#[test]
+fn add_override_over_whiteout_opts_into_merge() {
     let wo_ov = Sandbox::new(&[("wo.txt", b"line 1\nline 2\nline 3\n")]).initialized();
     wo_ov.run("rm wo.txt");
     wo_ov.write("wo.txt", b"mine 1\nline 2\nline 3\n");
@@ -802,8 +824,7 @@ fn add_auto_replaces_over_whiteout_and_override_opts_into_merge() {
 }
 
 #[test]
-fn add_auto_replaces_over_opaque_dir_and_pattern_while_override_opts_into_merge() {
-    // 1. Opaque directory -> plain add dir -> replace; add --override file -> override.
+fn add_auto_replaces_over_opaque_dir_while_override_opts_into_merge() {
     let dir_sb = Sandbox::new(&[
         ("rules/auto.txt", b"a1\na2\na3\n"),
         ("rules/merged.txt", b"m1\nm2\nm3\n"),
@@ -841,8 +862,10 @@ fn add_auto_replaces_over_opaque_dir_and_pattern_while_override_opts_into_merge(
         &["rules/hidden.txt"],
     );
     dir_sb.clean_base();
+}
 
-    // 2. Delete pattern -> plain add -> replace; add --override -> override.
+#[test]
+fn add_auto_replaces_over_pattern_while_override_opts_into_merge() {
     let pat_sb = Sandbox::new(&[
         ("auto/SPEC.md", b"s1\ns2\ns3\n"),
         ("merged/SPEC.md", b"p1\np2\np3\n"),

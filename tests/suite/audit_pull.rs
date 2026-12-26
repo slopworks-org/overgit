@@ -11,8 +11,15 @@ mod tests {
         fn index(&self) -> Vec<u8> {
             fs::read(self.destination.join(".overgit/gitdir/index")).unwrap()
         }
+        fn loose_head(&self) -> Option<Vec<u8>> {
+            let gitdir = self.destination.join(".overgit/gitdir");
+            let head = fs::read_to_string(gitdir.join("HEAD")).ok()?;
+            let reference = head.trim().strip_prefix("ref: ")?;
+            fs::read(gitdir.join(reference)).ok()
+        }
         fn head(&self) -> Vec<u8> {
-            cli(&self.destination, "git rev-parse HEAD", 0).stdout
+            self.loose_head()
+                .unwrap_or_else(|| cli(&self.destination, "git rev-parse HEAD", 0).stdout)
         }
     }
 
@@ -210,6 +217,10 @@ mod tests {
             "expected conflict markers in manifest.json"
         );
         let f_before = fs::read(pair.destination.join("f")).unwrap();
+        assert!(
+            pair.loose_head().is_some(),
+            "expected loose HEAD ref for fast verification"
+        );
         let head_before = pair.head();
         let index_before = pair.index();
 
@@ -280,92 +291,107 @@ mod tests {
         assert!(git(&pair.destination, "status --porcelain -uall").is_empty());
     }
 
-    #[test]
-    fn multistep_pull_rebase_cleans_step1_additions_and_overrides_on_continue_and_abort() {
-        for conflict_step2 in [false, true] {
-            for abort_at_end in [false, true] {
-                let sandbox = crate::support::Sandbox::new(&[
-                    ("f", b"base f\n"),
-                    ("g", b"base g\n"),
-                    ("ovr", b"base ovr\n"),
-                ])
-                .initialized();
-                sandbox.own_file("f", b"common f\n");
-                sandbox.own_file("g", b"common g\n");
-                sandbox.run("commit -m common");
+    fn assert_multistep_pull_rebase_cleans_step1(conflict_step2: bool, abort_at_end: bool) {
+        let sandbox = crate::support::Sandbox::new(&[
+            ("f", b"base f\n"),
+            ("g", b"base g\n"),
+            ("ovr", b"base ovr\n"),
+        ])
+        .initialized();
+        sandbox.own_file("f", b"common f\n");
+        sandbox.own_file("g", b"common g\n");
+        sandbox.run("commit -m common");
 
-                let dest = sandbox.clone_overlay(&sandbox.root.join(".overgit/gitdir"));
+        let dest = sandbox.clone_overlay(&sandbox.root.join(".overgit/gitdir"));
 
-                // Source edits `f` and `g`.
-                fs::write(sandbox.root.join("f"), b"upstream f\n").unwrap();
-                fs::write(sandbox.root.join("g"), b"upstream g\n").unwrap();
-                cli(&sandbox.root, "commit -m upstream", 0);
+        // Source edits `f` and `g`.
+        fs::write(sandbox.root.join("f"), b"upstream f\n").unwrap();
+        fs::write(sandbox.root.join("g"), b"upstream g\n").unwrap();
+        cli(&sandbox.root, "commit -m upstream", 0);
 
-                // Destination C1: conflicts on `f`, adds `step1_add`, overrides `ovr`.
-                fs::write(dest.join("f"), b"local f c1\n").unwrap();
-                fs::write(dest.join("step1_add"), b"temp addition\n").unwrap();
-                fs::write(dest.join("ovr"), b"temp override\n").unwrap();
-                cli(&dest, "add f step1_add ovr", 0);
-                cli(&dest, "commit -m c1", 0);
+        // Destination C1: conflicts on `f`, adds `step1_add`, overrides `ovr`.
+        fs::write(dest.join("f"), b"local f c1\n").unwrap();
+        fs::write(dest.join("step1_add"), b"temp addition\n").unwrap();
+        fs::write(dest.join("ovr"), b"temp override\n").unwrap();
+        cli(&dest, "add f step1_add ovr", 0);
+        cli(&dest, "commit -m c1", 0);
 
-                // Destination C2: removes `step1_add`, untracks `ovr`, optionally conflicts on `g`.
-                cli(&dest, "rm step1_add", 0);
-                cli(&dest, "untrack ovr", 0);
-                if conflict_step2 {
-                    fs::write(dest.join("g"), b"local g c2\n").unwrap();
-                }
-                cli(&dest, "commit -m c2", 0);
-                let head_before = cli(&dest, "git rev-parse HEAD", 0).stdout;
-
-                // Start pull --rebase: step 1 conflicts on `f` and materializes `step1_add` + `ovr`.
-                cli(&dest, "pull --rebase", 3);
-                assert!(dest.join("step1_add").exists());
-                assert_file(&dest, "ovr", b"temp override\n");
-                assert!(git(&dest, "status --porcelain -uall").is_empty());
-
-                // Resolve step 1 conflict on `f`.
-                fs::write(dest.join("f"), b"resolved f\n").unwrap();
-
-                if conflict_step2 {
-                    cli(&dest, "pull --continue", 3);
-                    // Step 2 removed `step1_add` and untracked `ovr` cleanly even mid-rebase.
-                    assert!(!dest.join("step1_add").exists());
-                    assert_file(&dest, "ovr", b"base ovr\n");
-                    assert_eq!(git(&dest, "ls-files -v -- ovr"), b"H ovr\n");
-                    assert!(git(&dest, "status --porcelain -uall").is_empty());
-
-                    if abort_at_end {
-                        cli(&dest, "pull --abort", 0);
-                        assert_eq!(cli(&dest, "git rev-parse HEAD", 0).stdout, head_before);
-                        assert_file(&dest, "f", b"local f c1\n");
-                        assert_file(&dest, "g", b"local g c2\n");
-                    } else {
-                        fs::write(dest.join("g"), b"resolved g\n").unwrap();
-                        cli(&dest, "pull --continue", 0);
-                        assert_file(&dest, "f", b"resolved f\n");
-                        assert_file(&dest, "g", b"resolved g\n");
-                    }
-                } else if abort_at_end {
-                    cli(&dest, "pull --abort", 0);
-                    assert_eq!(cli(&dest, "git rev-parse HEAD", 0).stdout, head_before);
-                    assert_file(&dest, "f", b"local f c1\n");
-                } else {
-                    cli(&dest, "pull --continue", 0);
-                    assert_file(&dest, "f", b"resolved f\n");
-                    assert_file(&dest, "g", b"upstream g\n");
-                }
-
-                assert!(!dest.join("step1_add").exists());
-                assert_file(&dest, "ovr", b"base ovr\n");
-                assert_eq!(git(&dest, "ls-files -v -- ovr"), b"H ovr\n");
-                assert!(
-                    git(&dest, "status --porcelain -uall").is_empty(),
-                    "dirty base (conflict_step2={conflict_step2}, abort={abort_at_end}): {}",
-                    String::from_utf8_lossy(&git(&dest, "status --porcelain -uall"))
-                );
-                cli(&dest, "doctor", 0);
-            }
+        // Destination C2: removes `step1_add`, untracks `ovr`, optionally conflicts on `g`.
+        cli(&dest, "rm step1_add", 0);
+        cli(&dest, "untrack ovr", 0);
+        if conflict_step2 {
+            fs::write(dest.join("g"), b"local g c2\n").unwrap();
         }
+        cli(&dest, "commit -m c2", 0);
+        let head_before = cli(&dest, "git rev-parse HEAD", 0).stdout;
+
+        // Start pull --rebase: step 1 conflicts on `f` and materializes `step1_add` + `ovr`.
+        cli(&dest, "pull --rebase", 3);
+        assert!(dest.join("step1_add").exists());
+        assert_file(&dest, "ovr", b"temp override\n");
+        assert!(git(&dest, "status --porcelain -uall").is_empty());
+
+        // Resolve step 1 conflict on `f`.
+        fs::write(dest.join("f"), b"resolved f\n").unwrap();
+
+        if conflict_step2 {
+            cli(&dest, "pull --continue", 3);
+            // Step 2 removed `step1_add` and untracked `ovr` cleanly even mid-rebase.
+            assert!(!dest.join("step1_add").exists());
+            assert_file(&dest, "ovr", b"base ovr\n");
+            assert_eq!(git(&dest, "ls-files -v -- ovr"), b"H ovr\n");
+            assert!(git(&dest, "status --porcelain -uall").is_empty());
+
+            if abort_at_end {
+                cli(&dest, "pull --abort", 0);
+                assert_eq!(cli(&dest, "git rev-parse HEAD", 0).stdout, head_before);
+                assert_file(&dest, "f", b"local f c1\n");
+                assert_file(&dest, "g", b"local g c2\n");
+            } else {
+                fs::write(dest.join("g"), b"resolved g\n").unwrap();
+                cli(&dest, "pull --continue", 0);
+                assert_file(&dest, "f", b"resolved f\n");
+                assert_file(&dest, "g", b"resolved g\n");
+            }
+        } else if abort_at_end {
+            cli(&dest, "pull --abort", 0);
+            assert_eq!(cli(&dest, "git rev-parse HEAD", 0).stdout, head_before);
+            assert_file(&dest, "f", b"local f c1\n");
+        } else {
+            cli(&dest, "pull --continue", 0);
+            assert_file(&dest, "f", b"resolved f\n");
+            assert_file(&dest, "g", b"upstream g\n");
+        }
+
+        assert!(!dest.join("step1_add").exists());
+        assert_file(&dest, "ovr", b"base ovr\n");
+        assert_eq!(git(&dest, "ls-files -v -- ovr"), b"H ovr\n");
+        assert!(
+            git(&dest, "status --porcelain -uall").is_empty(),
+            "dirty base (conflict_step2={conflict_step2}, abort={abort_at_end}): {}",
+            String::from_utf8_lossy(&git(&dest, "status --porcelain -uall"))
+        );
+        cli(&dest, "doctor", 0);
+    }
+
+    #[test]
+    fn multistep_pull_rebase_no_step2_conflict_continues() {
+        assert_multistep_pull_rebase_cleans_step1(false, false);
+    }
+
+    #[test]
+    fn multistep_pull_rebase_no_step2_conflict_aborts() {
+        assert_multistep_pull_rebase_cleans_step1(false, true);
+    }
+
+    #[test]
+    fn multistep_pull_rebase_step2_conflict_continues() {
+        assert_multistep_pull_rebase_cleans_step1(true, false);
+    }
+
+    #[test]
+    fn multistep_pull_rebase_step2_conflict_aborts() {
+        assert_multistep_pull_rebase_cleans_step1(true, true);
     }
 
     #[test]
@@ -500,61 +526,67 @@ mod tests {
         cli(&pair.destination, "doctor", 0);
     }
 
+    fn assert_modify_delete_conflict(removal_cmd: &str) {
+        let pair = Pair::new();
+        cli(&pair.source, removal_cmd, 0);
+        cli(&pair.source, "commit -m 'remove f'", 0);
+
+        // Destination edits `f` without changing manifest.json.
+        Pair::commit(&pair.destination, b"important local v2\n", "edit f");
+        let original_manifest = fs::read(pair.destination.join(".overgit/manifest.json")).unwrap();
+
+        cli(&pair.destination, "pull --no-rebase", 3);
+        let f_text = fs::read_to_string(pair.destination.join("f")).unwrap();
+        let manifest_text =
+            fs::read_to_string(pair.destination.join(".overgit/manifest.json")).unwrap();
+        assert!(
+            f_text.contains("<<<<<<<") && f_text.contains("important local v2"),
+            "expected conflict markers in f ({removal_cmd}):\n{f_text}"
+        );
+        assert!(
+            manifest_text.contains("<<<<<<<") && manifest_text.contains(">>>>>>>"),
+            "expected conflict markers in manifest.json ({removal_cmd}):\n{manifest_text}"
+        );
+
+        // --continue must refuse with exit 3 until resolved.
+        let still = cli(&pair.destination, "pull --continue", 3);
+        assert!(
+            still.stdout_text().contains("conflict markers remain"),
+            "{}",
+            still.stdout_text()
+        );
+
+        // --abort restores pre-pull content cleanly.
+        cli(&pair.destination, "pull --abort", 0);
+        assert_file(&pair.destination, "f", b"important local v2\n");
+        assert_eq!(
+            fs::read(pair.destination.join(".overgit/manifest.json")).unwrap(),
+            original_manifest
+        );
+        assert!(git(&pair.destination, "status --porcelain -uall").is_empty());
+
+        // Resolve explicitly to keep `f` with `kept v2\n` and finish.
+        cli(&pair.destination, "pull --no-rebase", 3);
+        fs::write(
+            pair.destination.join(".overgit/manifest.json"),
+            &original_manifest,
+        )
+        .unwrap();
+        fs::write(pair.destination.join("f"), b"kept v2\n").unwrap();
+        cli(&pair.destination, "pull --continue", 0);
+        assert_file(&pair.destination, "f", b"kept v2\n");
+        assert!(git(&pair.destination, "status --porcelain -uall").is_empty());
+        cli(&pair.destination, "doctor", 0);
+    }
+
     #[test]
-    fn modify_delete_conflict_writes_markers_and_never_silently_discards_edits() {
-        for removal_cmd in ["rm f", "untrack f"] {
-            let pair = Pair::new();
-            cli(&pair.source, removal_cmd, 0);
-            cli(&pair.source, "commit -m 'remove f'", 0);
+    fn modify_delete_conflict_rm_writes_markers_and_never_silently_discards_edits() {
+        assert_modify_delete_conflict("rm f");
+    }
 
-            // Destination edits `f` without changing manifest.json.
-            Pair::commit(&pair.destination, b"important local v2\n", "edit f");
-            let original_manifest =
-                fs::read(pair.destination.join(".overgit/manifest.json")).unwrap();
-
-            cli(&pair.destination, "pull --no-rebase", 3);
-            let f_text = fs::read_to_string(pair.destination.join("f")).unwrap();
-            let manifest_text =
-                fs::read_to_string(pair.destination.join(".overgit/manifest.json")).unwrap();
-            assert!(
-                f_text.contains("<<<<<<<") && f_text.contains("important local v2"),
-                "expected conflict markers in f ({removal_cmd}):\n{f_text}"
-            );
-            assert!(
-                manifest_text.contains("<<<<<<<") && manifest_text.contains(">>>>>>>"),
-                "expected conflict markers in manifest.json ({removal_cmd}):\n{manifest_text}"
-            );
-
-            // --continue must refuse with exit 3 until resolved.
-            let still = cli(&pair.destination, "pull --continue", 3);
-            assert!(
-                still.stdout_text().contains("conflict markers remain"),
-                "{}",
-                still.stdout_text()
-            );
-
-            // --abort restores pre-pull content cleanly.
-            cli(&pair.destination, "pull --abort", 0);
-            assert_file(&pair.destination, "f", b"important local v2\n");
-            assert_eq!(
-                fs::read(pair.destination.join(".overgit/manifest.json")).unwrap(),
-                original_manifest
-            );
-            assert!(git(&pair.destination, "status --porcelain -uall").is_empty());
-
-            // Resolve explicitly to keep `f` with `kept v2\n` and finish.
-            cli(&pair.destination, "pull --no-rebase", 3);
-            fs::write(
-                pair.destination.join(".overgit/manifest.json"),
-                &original_manifest,
-            )
-            .unwrap();
-            fs::write(pair.destination.join("f"), b"kept v2\n").unwrap();
-            cli(&pair.destination, "pull --continue", 0);
-            assert_file(&pair.destination, "f", b"kept v2\n");
-            assert!(git(&pair.destination, "status --porcelain -uall").is_empty());
-            cli(&pair.destination, "doctor", 0);
-        }
+    #[test]
+    fn modify_delete_conflict_untrack_writes_markers_and_never_silently_discards_edits() {
+        assert_modify_delete_conflict("untrack f");
     }
 
     #[test]

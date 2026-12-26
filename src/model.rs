@@ -448,3 +448,157 @@ pub fn validate_pattern(pattern: &str) -> Result<()> {
 #[cfg(test)]
 #[path = "../tests/models/wildcard.rs"]
 mod wildcard_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::{Manifest, matches_pattern, validate_pattern};
+    use serde_json::json;
+
+    #[test]
+    fn validate_pattern_rejects_invalid_syntax() {
+        for invalid in [
+            "",
+            "/",
+            "!SPEC.md",
+            "docs/",
+            "../SPEC.md",
+            "./SPEC.md",
+            "a//b",
+            ".git",
+            ".overgit",
+            "sub/.git",
+            r"\.git",
+            r"sub/\.git",
+            r"\.overgit",
+            r"/\.overgit",
+            r"\.",
+            r"\.\.",
+            r"a/\.\./b",
+            "[unclosed",
+            "[z-a]",
+            "trail\\",
+        ] {
+            assert!(
+                validate_pattern(invalid).is_err(),
+                "expected invalid pattern: {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn matches_pattern_covers_globs_anchors_doublestar_and_unicode() {
+        let universe = [
+            "SPEC.md",
+            "sub/SPEC.md",
+            "docs/a.md",
+            "docs/nested/b.md",
+            "other/docs/c.md",
+            "dir",
+            "tree/one",
+            "tree/sub/two",
+            "item1.txt",
+            "itema.txt",
+            "star*file",
+            "item界",
+            "itemab",
+            "item/0",
+        ];
+        for (rules, hidden) in [
+            (&["/SPEC.md"][..], &["SPEC.md"][..]),
+            (&["docs/*.md"], &["docs/a.md"]),
+            (&["docs/**/*.md"], &["docs/a.md", "docs/nested/b.md"]),
+            (&["dir/**", "tree/**"], &["tree/one", "tree/sub/two"]),
+            (
+                &["item[0-9].???", r"star\*file"],
+                &["item1.txt", "star*file"],
+            ),
+            (&["item?"], &["item界"]),
+            (&["item[.-0]0"], &[]),
+        ] {
+            for rule in rules {
+                assert!(
+                    validate_pattern(rule).is_ok(),
+                    "expected valid pattern: {rule:?}"
+                );
+            }
+            for file in universe {
+                let matched = rules.iter().any(|rule| matches_pattern(rule, file));
+                assert_eq!(matched, hidden.contains(&file), "{rules:?} {file}");
+            }
+        }
+    }
+
+    #[test]
+    fn manifest_parse_rejects_invalid_patterns_and_redundant_whiteouts() -> serde_json::Result<()> {
+        for invalid in [
+            json!({"version":2,"entries":{},"patterns":["!SPEC.md"]}),
+            json!({"version":2,"entries":{},"patterns":["docs/"]}),
+            json!({"version":2,"entries":{},"patterns":["[unclosed"]}),
+            json!({
+                "version": 2,
+                "entries": {
+                    "a/SPEC.md": {"kind": "delete", "base": {"mode": "100644", "data": "YmFzZQo="}}
+                },
+                "patterns": ["SPEC.md"]
+            }),
+        ] {
+            let bytes = serde_json::to_vec(&invalid)?;
+            assert!(
+                Manifest::parse(&bytes).is_err(),
+                "expected invalid manifest: {invalid}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_parse_rejects_overlapping_or_unsafe_opaque_paths() -> serde_json::Result<()> {
+        let add = json!({"kind":"add","base":null});
+        let delete = json!({"kind":"delete","base":{"mode":"100644","data":""}});
+        for (opaque, entries) in [
+            (json!([""]), json!({})),
+            (json!(["."]), json!({})),
+            (json!(["a/../b"]), json!({})),
+            (json!([".git/info"]), json!({})),
+            (json!(["a/"]), json!({})),
+            (json!(["rules", "rules/nested"]), json!({})),
+            (json!(["Rules", "rules"]), json!({})),
+            (json!(["rules"]), json!({"rules":add})),
+            (json!(["rules/a"]), json!({"RULES":add})),
+            (json!(["rules"]), json!({"Rules/a":add})),
+            (json!(["rules"]), json!({"rules/a":delete})),
+        ] {
+            let invalid = json!({"version":2,"entries":entries,"opaque":opaque});
+            let bytes = serde_json::to_vec(&invalid)?;
+            assert!(
+                Manifest::parse(&bytes).is_err(),
+                "expected invalid opaque manifest: {invalid}"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn manifest_parse_rejects_canonical_case_and_ancestor_aliases() -> serde_json::Result<()> {
+        const NFC: &str = "é";
+        const NFD: &str = "e\u{301}";
+        for names in [
+            [NFC, NFD],
+            ["É", NFD],
+            ["É", "e\u{301}/child"],
+            ["Parent", "parent/child"],
+        ] {
+            let entries: serde_json::Map<_, _> = names
+                .into_iter()
+                .map(|name| (name.into(), json!({"kind":"add","base":null})))
+                .collect();
+            let invalid = json!({"version":2,"entries":entries});
+            let bytes = serde_json::to_vec(&invalid)?;
+            assert!(
+                Manifest::parse(&bytes).is_err(),
+                "expected invalid alias manifest: {names:?}"
+            );
+        }
+        Ok(())
+    }
+}

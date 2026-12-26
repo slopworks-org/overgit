@@ -235,16 +235,17 @@ mod tests {
     }
 
     #[test]
-    fn smart_doctor_fix_reports_outcomes_and_skips_mutation_on_noops() {
-        // 1. Healthy repo: nothing to fix, skips mutation::run even with index.lock present.
+    fn smart_doctor_fix_healthy_repo_skips_mutation() {
         let healthy = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
         healthy.write(".overgit/gitdir/index.lock", b"stale lock\n");
         let out = healthy.run("doctor --fix").stdout_text().into_owned();
         assert!(out.contains("fix: nothing to fix\nhealthy\n"), "{out}");
         assert!(!healthy.root.join(".overgit/local/mutation.json").exists());
         fs::remove_file(healthy.root.join(".overgit/gitdir/index.lock")).unwrap();
+    }
 
-        // 2. Info-only repo: nothing to fix, still prints healthy and info summary.
+    #[test]
+    fn smart_doctor_fix_info_only_repo_reports_healthy_and_info_summary() {
         let info_only = Sandbox::new(&[("dir/a.txt", b"a\n")]).initialized();
         info_only.run("rm dir");
         info_only.run("commit -m opaque");
@@ -256,8 +257,10 @@ mod tests {
             ),
             "{out}"
         );
+    }
 
-        // 3. Non-fixable warning only: nothing to fix automatically, skips mutation::run.
+    #[test]
+    fn smart_doctor_fix_non_fixable_warning_skips_mutation() {
         let unfixable = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
         unfixable.git("update-index --skip-worktree -- base.txt");
         unfixable.write(".overgit/gitdir/index.lock", b"stale lock\n");
@@ -267,8 +270,10 @@ mod tests {
             "{out}"
         );
         assert!(!unfixable.root.join(".overgit/local/mutation.json").exists());
+    }
 
-        // 4. Orphan overlay file: skipped without --rebuild, repaired with --rebuild.
+    #[test]
+    fn smart_doctor_fix_orphan_overlay_file_requires_rebuild() {
         let orphan = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
         orphan.write("orphan", b"payload\n");
         orphan.overlay("add --force orphan");
@@ -290,8 +295,10 @@ mod tests {
             "{with_rebuild}"
         );
         assert!(with_rebuild.contains("healthy"), "{with_rebuild}");
+    }
 
-        // 5. Fixable + non-fixable warnings together.
+    #[test]
+    fn smart_doctor_fix_mixed_fixable_and_non_fixable_warnings() {
         let mixed =
             Sandbox::new(&[("base.txt", b"base\n"), ("other.txt", b"other\n")]).initialized();
         mixed.commit_file("owned.txt", b"saved\n", "own");

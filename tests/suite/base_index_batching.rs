@@ -83,16 +83,21 @@ fi"#;
     #[test]
     fn transient_index_lock_retries_even_when_large_stdin_hits_broken_pipe() {
         let sandbox = Sandbox::new(&[("f", b"base\n")]).initialized();
-        let long_dir = "a".repeat(80);
-        // > 80 KB of NUL-delimited paths guarantees BrokenPipe if git exits before reading stdin.
-        let names: Vec<String> = (0..900)
-            .map(|i| format!("{long_dir}/file_{i:04}.txt"))
+        let d = "a".repeat(220);
+        // 130 3-level long paths (~675 B each) => ~85.8 KiB NUL-delimited stdin (> 64 KiB pipe buffer).
+        let names: Vec<String> = (0..130)
+            .map(|i| format!("{d}/{d}/{d}/file_{i:03}.txt"))
             .collect();
+        let total_stdin_bytes: usize = names.iter().map(|n| n.len() + 1).sum();
+        assert!(
+            total_stdin_bytes > 80 * 1024,
+            "expected > 80 KiB stdin to guarantee BrokenPipe, got {total_stdin_bytes}"
+        );
         for name in &names {
             sandbox.write(name, b"b\n");
         }
         sandbox.commit_base(&["--all"], "many long paths");
-        sandbox.run(&["rm", &long_dir]);
+        sandbox.run(&["rm", &d]);
         sandbox.run("commit -m 'hide long dir'");
 
         let marker = sandbox.temporary.path().join("failed-once-large");

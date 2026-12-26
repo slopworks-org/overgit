@@ -20,102 +20,200 @@ fn initializing_in_a_populated_base_submodule_refuses_before_creating_metadata()
     repo.assert_paths(&[], &["sub/.overgit"]);
 }
 
-#[test]
-fn all_single_leaf_ownership_layouts_round_trip_through_detach_and_release() {
+fn assert_single_leaf_ownership_layout(
+    tracked: bool,
+    mask: &str,
+    entry: &str,
+    double_detach: bool,
+) {
     let path = "dir/note";
-    for tracked in [false, true] {
-        for mask in ["none", "pattern", "opaque"] {
-            for entry in ["none", "file", "delete"] {
-                if entry == "delete" && (!tracked || mask != "none") {
-                    continue;
-                }
-                let mut files: Vec<(&str, &[u8])> = vec![("dir/anchor", b"anchor")];
-                if tracked {
-                    files.push((path, b"base"));
-                }
-                let repo = Sandbox::new(&files).initialized();
-                let base_tree = repo.git("write-tree");
-                match mask {
-                    "pattern" => {
-                        repo.run("rm --pattern note");
-                    }
-                    "opaque" => {
-                        repo.run("rm dir");
-                    }
-                    _ => {}
-                }
-                if entry == "file" {
-                    repo.own_file(path, b"private");
-                } else if entry == "delete" {
-                    repo.run(&["rm", path]);
-                } else if !tracked {
-                    repo.write(path, b"untracked");
-                }
-                let visible = if entry == "file" {
-                    Some(b"private".as_slice())
-                } else if !tracked {
-                    Some(b"untracked".as_slice())
-                } else if entry == "delete" || mask != "none" {
-                    None
-                } else {
-                    Some(b"base".as_slice())
-                };
-                let owned = entry != "none" || (tracked && mask != "none");
-                let mounted = repo.ownership_state();
-                for pass in 0..2 {
-                    if pass == 1 {
-                        repo.run("attach");
-                    }
-                    assert_eq!(std::fs::read(repo.root.join(path)).ok().as_deref(), visible);
-                    assert_eq!(repo.ownership_state(), mounted);
-                    assert_eq!(repo.git("write-tree"), base_tree);
-                    assert_eq!(
-                        repo.overlay("ls-files -- dir/note").is_empty(),
-                        entry != "file"
-                    );
-                    if tracked {
-                        assert_eq!(
-                            repo.git("ls-files -v -- dir/note")[0],
-                            if owned { b'S' } else { b'H' }
-                        );
-                    }
-                    repo.cli(&["which", path], i32::from(!owned));
-                    repo.run("attach --dry-run");
-                    if pass == 0 {
-                        repo.run("detach");
-                        repo.run("detach");
-                        let detached = if tracked {
-                            Some(b"base".as_slice())
-                        } else if entry == "none" {
-                            Some(b"untracked".as_slice())
-                        } else {
-                            None
-                        };
-                        assert_eq!(
-                            std::fs::read(repo.root.join(path)).ok().as_deref(),
-                            detached
-                        );
-                        if tracked {
-                            assert_eq!(repo.git("ls-files -v -- dir/note")[0], b'H');
-                        }
-                        repo.cli("attach --dry-run", 4);
-                    }
-                }
-                repo.run("untrack --all");
-                assert_eq!(manifest(&repo.root), json!({"version":2, "entries":{}}));
-                assert_eq!(repo.git("write-tree"), base_tree);
-                repo.assert_file("dir/anchor", b"anchor");
-                if tracked {
-                    repo.assert_file(path, b"base");
-                } else if entry == "file" {
-                    repo.assert_paths(&[], &[path]);
-                } else {
-                    repo.assert_file(path, b"untracked");
-                }
+    let mut files: Vec<(&str, &[u8])> = vec![("dir/anchor", b"anchor")];
+    if tracked {
+        files.push((path, b"base"));
+    }
+    let repo = Sandbox::new(&files).initialized();
+    let base_tree = repo.git("write-tree");
+    match mask {
+        "pattern" => {
+            repo.run("rm --pattern note");
+        }
+        "opaque" => {
+            repo.run("rm dir");
+        }
+        _ => {}
+    }
+    if entry == "file" {
+        repo.own_file(path, b"private");
+    } else if entry == "delete" {
+        repo.run(&["rm", path]);
+    } else if !tracked {
+        repo.write(path, b"untracked");
+    }
+    let visible = if entry == "file" {
+        Some(b"private".as_slice())
+    } else if !tracked {
+        Some(b"untracked".as_slice())
+    } else if entry == "delete" || mask != "none" {
+        None
+    } else {
+        Some(b"base".as_slice())
+    };
+    let owned = entry != "none" || (tracked && mask != "none");
+    let mounted = repo.ownership_state();
+    for pass in 0..2 {
+        if pass == 1 {
+            repo.run("attach");
+        }
+        assert_eq!(std::fs::read(repo.root.join(path)).ok().as_deref(), visible);
+        assert_eq!(repo.ownership_state(), mounted);
+        assert_eq!(repo.git("write-tree"), base_tree);
+        assert_eq!(
+            repo.overlay("ls-files -- dir/note").is_empty(),
+            entry != "file"
+        );
+        if tracked {
+            assert_eq!(
+                repo.git("ls-files -v -- dir/note")[0],
+                if owned { b'S' } else { b'H' }
+            );
+        }
+        repo.cli(&["which", path], i32::from(!owned));
+        repo.run("attach --dry-run");
+        if pass == 0 {
+            repo.run("detach");
+            if double_detach {
+                repo.run("detach");
             }
+            let detached = if tracked {
+                Some(b"base".as_slice())
+            } else if entry == "none" {
+                Some(b"untracked".as_slice())
+            } else {
+                None
+            };
+            assert_eq!(
+                std::fs::read(repo.root.join(path)).ok().as_deref(),
+                detached
+            );
+            if tracked {
+                assert_eq!(repo.git("ls-files -v -- dir/note")[0], b'H');
+            }
+            repo.cli("attach --dry-run", 4);
         }
     }
+    repo.run("untrack --all");
+    assert_eq!(manifest(&repo.root), json!({"version":2, "entries":{}}));
+    assert_eq!(repo.git("write-tree"), base_tree);
+    repo.assert_file("dir/anchor", b"anchor");
+    if tracked {
+        repo.assert_file(path, b"base");
+    } else if entry == "file" {
+        repo.assert_paths(&[], &[path]);
+    } else {
+        repo.assert_file(path, b"untracked");
+    }
 }
+
+macro_rules! single_leaf_layout_test {
+    ($name:ident, tracked = $tracked:expr, mask = $mask:expr, entry = $entry:expr, double_detach = $double_detach:expr) => {
+        #[test]
+        fn $name() {
+            assert_single_leaf_ownership_layout($tracked, $mask, $entry, $double_detach);
+        }
+    };
+}
+
+single_leaf_layout_test!(
+    single_leaf_layout_untracked_none_none,
+    tracked = false,
+    mask = "none",
+    entry = "none",
+    double_detach = false
+);
+single_leaf_layout_test!(
+    single_leaf_layout_untracked_none_file,
+    tracked = false,
+    mask = "none",
+    entry = "file",
+    double_detach = true
+);
+single_leaf_layout_test!(
+    single_leaf_layout_untracked_pattern_none,
+    tracked = false,
+    mask = "pattern",
+    entry = "none",
+    double_detach = false
+);
+single_leaf_layout_test!(
+    single_leaf_layout_untracked_pattern_file,
+    tracked = false,
+    mask = "pattern",
+    entry = "file",
+    double_detach = false
+);
+single_leaf_layout_test!(
+    single_leaf_layout_untracked_opaque_none,
+    tracked = false,
+    mask = "opaque",
+    entry = "none",
+    double_detach = false
+);
+single_leaf_layout_test!(
+    single_leaf_layout_untracked_opaque_file,
+    tracked = false,
+    mask = "opaque",
+    entry = "file",
+    double_detach = false
+);
+single_leaf_layout_test!(
+    single_leaf_layout_tracked_none_none,
+    tracked = true,
+    mask = "none",
+    entry = "none",
+    double_detach = false
+);
+single_leaf_layout_test!(
+    single_leaf_layout_tracked_none_file,
+    tracked = true,
+    mask = "none",
+    entry = "file",
+    double_detach = true
+);
+single_leaf_layout_test!(
+    single_leaf_layout_tracked_none_delete,
+    tracked = true,
+    mask = "none",
+    entry = "delete",
+    double_detach = false
+);
+single_leaf_layout_test!(
+    single_leaf_layout_tracked_pattern_none,
+    tracked = true,
+    mask = "pattern",
+    entry = "none",
+    double_detach = false
+);
+single_leaf_layout_test!(
+    single_leaf_layout_tracked_pattern_file,
+    tracked = true,
+    mask = "pattern",
+    entry = "file",
+    double_detach = false
+);
+single_leaf_layout_test!(
+    single_leaf_layout_tracked_opaque_none,
+    tracked = true,
+    mask = "opaque",
+    entry = "none",
+    double_detach = false
+);
+single_leaf_layout_test!(
+    single_leaf_layout_tracked_opaque_file,
+    tracked = true,
+    mask = "opaque",
+    entry = "file",
+    double_detach = false
+);
 
 #[test]
 fn a_lossy_display_name_does_not_confer_ownership_on_a_distinct_git_path() {

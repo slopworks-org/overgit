@@ -10,7 +10,10 @@ use std::{
     ffi::{OsStr, OsString},
     fs,
     io::Write as _,
-    os::unix::fs::{PermissionsExt as _, symlink},
+    os::unix::{
+        ffi::OsStrExt as _,
+        fs::{MetadataExt as _, PermissionsExt as _, symlink},
+    },
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
     sync::OnceLock,
@@ -20,7 +23,8 @@ use tempfile::TempDir;
 
 pub const OVERGIT: &str = env!("CARGO_BIN_EXE_overgit");
 const TEST_GITCONFIG: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/gitconfig");
-const TEMPLATE_CACHE_VERSION: &[u8] = b"overgit-test-template-v2\0";
+const TEMPLATE_CACHE_VERSION: &[u8] = b"overgit-test-template-v3\0";
+const SINGLE_F_FIXTURE: &[(&str, &[u8])] = &[("f", b"base\n")];
 
 fn temp_root() -> &'static Path {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
@@ -117,27 +121,34 @@ fn hex_encode(bytes: &[u8]) -> String {
     out
 }
 
+fn hash_file_metadata(hasher: &mut Sha256, path: &Path) {
+    let canonical = fs::canonicalize(path).unwrap();
+    let meta = fs::metadata(&canonical).unwrap();
+    hasher.update(canonical.as_os_str().as_bytes());
+    hasher.update([0]);
+    hasher.update(meta.len().to_le_bytes());
+    hasher.update(meta.dev().to_le_bytes());
+    // Omit inode: Cargo may re-clone the uplifted binary with a new inode and preserved mtime.
+    let modified = meta
+        .modified()
+        .unwrap()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default();
+    hasher.update(modified.as_secs().to_le_bytes());
+    hasher.update(modified.subsec_nanos().to_le_bytes());
+    hasher.update([0]);
+}
+
 fn template_cache_root() -> &'static Path {
     static CACHE_ROOT: OnceLock<PathBuf> = OnceLock::new();
     CACHE_ROOT.get_or_init(|| {
         let mut hasher = Sha256::new();
         hasher.update(TEMPLATE_CACHE_VERSION);
 
-        let mut binary = fs::File::open(OVERGIT).unwrap();
-        std::io::copy(&mut binary, &mut hasher).unwrap();
-        hasher.update([0]);
+        hash_file_metadata(&mut hasher, Path::new(OVERGIT));
 
-        let git_version = command("git", temp_root())
-            .arg("--version")
-            .output()
-            .unwrap();
-        assert!(
-            git_version.status.success(),
-            "git --version failed: {}",
-            git_version.stderr_text()
-        );
-        hasher.update(&git_version.stdout);
-        hasher.update([0]);
+        let real_git = find_executable_git(&test_path()).expect("git executable not found");
+        hash_file_metadata(&mut hasher, &real_git);
 
         hasher.update(fs::read(TEST_GITCONFIG).unwrap());
 
@@ -148,17 +159,89 @@ fn template_cache_root() -> &'static Path {
     })
 }
 
-fn fixture_key(kind: &[u8], files: &[(&str, &[u8])]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(kind);
-    hasher.update([0]);
-    for (path, data) in files {
-        hasher.update(u64::try_from(path.len()).unwrap().to_le_bytes());
-        hasher.update(path.as_bytes());
-        hasher.update(u64::try_from(data.len()).unwrap().to_le_bytes());
-        hasher.update(data);
-    }
-    hex_encode(&hasher.finalize())
+fn base_empty_template() -> &'static Path {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        ensure_cached_template("base-empty", |staging| {
+            let payload = staging.join("template");
+            fs::create_dir(&payload).unwrap();
+            checked(
+                sandbox_command("git", &payload, staging, false)
+                    .args(["init", "--initial-branch=main"]),
+                0,
+            );
+            checked(
+                sandbox_command("git", &payload, staging, false).args([
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "base",
+                ]),
+                0,
+            );
+        })
+    })
+}
+
+fn base_single_f_template() -> &'static Path {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        ensure_cached_template("base-single-f", |staging| {
+            let payload = staging.join("template");
+            copy_dir_all(base_empty_template(), &payload);
+            for (path, data) in SINGLE_F_FIXTURE {
+                write(&payload, path, data);
+            }
+            checked(
+                sandbox_command("git", &payload, staging, false).args(["add", "--all"]),
+                0,
+            );
+            checked(
+                sandbox_command("git", &payload, staging, false).args([
+                    "commit",
+                    "--amend",
+                    "--allow-empty",
+                    "-m",
+                    "base",
+                ]),
+                0,
+            );
+        })
+    })
+}
+
+fn overlay_layer_template() -> &'static Path {
+    static PATH: OnceLock<PathBuf> = OnceLock::new();
+    PATH.get_or_init(|| {
+        ensure_cached_template("overlay-layer", |staging| {
+            let work = staging.join("work");
+            copy_dir_all(base_empty_template(), &work);
+            checked(
+                sandbox_command(OVERGIT, &work, staging, false).arg("init"),
+                0,
+            );
+            let payload = staging.join("template");
+            fs::create_dir_all(payload.join(".git/info")).unwrap();
+            fs::rename(work.join(".overgit"), payload.join(".overgit")).unwrap();
+            fs::rename(
+                work.join(".git/info/exclude"),
+                payload.join(".git/info/exclude"),
+            )
+            .unwrap();
+        })
+    })
+}
+
+fn can_use_overlay_layer(files: &[(&str, &[u8])]) -> bool {
+    files.iter().all(|(path, _)| {
+        let first = Path::new(path).components().next();
+        let is_git_or_overlay = matches!(
+            first,
+            Some(std::path::Component::Normal(name)) if name == ".git" || name == ".overgit"
+        );
+        let is_gitignore = Path::new(path).file_name() == Some(OsStr::new(".gitignore"));
+        !is_git_or_overlay && !is_gitignore
+    })
 }
 
 fn backdate_tree(dir: &Path, mtime: SystemTime) {
@@ -447,46 +530,42 @@ pub struct Sandbox {
     pub temporary: TempDir,
     pub root: PathBuf,
     local_only: bool,
-    init_cache_key: Option<String>,
+    can_overlay_init: bool,
     pristine: std::cell::Cell<bool>,
 }
 impl Sandbox {
     pub fn new(files: &[(&str, &[u8])]) -> Self {
         let temporary = tempfile::tempdir_in(temp_root()).unwrap();
         let root = temporary.path().join("base");
-        let raw_key = fixture_key(b"sandbox-raw", files);
-        let init_key = fixture_key(b"sandbox-init", files);
-        let cached = ensure_cached_template(&raw_key, |staging| {
-            let payload = staging.join("template");
-            fs::create_dir(&payload).unwrap();
-            checked(
-                sandbox_command("git", &payload, staging, false)
-                    .args(["init", "--initial-branch=main"]),
-                0,
-            );
+        if files.is_empty() {
+            copy_dir_all(base_empty_template(), &root);
+        } else if files == SINGLE_F_FIXTURE {
+            copy_dir_all(base_single_f_template(), &root);
+        } else {
+            copy_dir_all(base_empty_template(), &root);
             for (path, data) in files {
-                write(&payload, path, data);
+                write(&root, path, data);
             }
             checked(
-                sandbox_command("git", &payload, staging, false).args(["add", "--all"]),
+                sandbox_command("git", &root, temporary.path(), false).args(["add", "--all"]),
                 0,
             );
             checked(
-                sandbox_command("git", &payload, staging, false).args([
+                sandbox_command("git", &root, temporary.path(), false).args([
                     "commit",
+                    "--amend",
                     "--allow-empty",
                     "-m",
                     "base",
                 ]),
                 0,
             );
-        });
-        copy_dir_all(&cached, &root);
+        }
         Self {
             temporary,
             root,
             local_only: false,
-            init_cache_key: Some(init_key),
+            can_overlay_init: can_use_overlay_layer(files),
             pristine: std::cell::Cell::new(true),
         }
     }
@@ -500,28 +579,21 @@ impl Sandbox {
     }
     pub fn without_transports(mut self) -> Self {
         self.local_only = true;
-        self.init_cache_key = None;
         self
     }
     pub fn init(&self) {
         self.pristine.set(false);
         self.run("init");
     }
-    pub fn initialized(mut self) -> Self {
-        if self.pristine.get()
-            && let Some(init_key) = self.init_cache_key.take()
-        {
-            let source_root = &self.root;
-            let cached = ensure_cached_template(&init_key, |staging| {
-                let payload = staging.join("template");
-                copy_dir_all(source_root, &payload);
-                checked(
-                    sandbox_command(OVERGIT, &payload, staging, false).arg("init"),
-                    0,
-                );
-            });
-            fs::remove_dir_all(&self.root).unwrap();
-            copy_dir_all(&cached, &self.root);
+    pub fn initialized(self) -> Self {
+        if self.pristine.get() && self.can_overlay_init && !self.root.join(".overgit").exists() {
+            let layer = overlay_layer_template();
+            copy_dir_all(&layer.join(".overgit"), &self.root.join(".overgit"));
+            fs::copy(
+                layer.join(".git/info/exclude"),
+                self.root.join(".git/info/exclude"),
+            )
+            .unwrap();
             self.pristine.set(false);
             return self;
         }
@@ -710,8 +782,7 @@ pub struct Pair {
 }
 impl Pair {
     pub fn new() -> Self {
-        let key = fixture_key(b"pair", &[]);
-        let cached = ensure_cached_template(&key, |staging| {
+        let cached = ensure_cached_template("pair-init", |staging| {
             let sandbox =
                 Sandbox::new(&[("f", b"base\n"), ("unrelated", b"base only\n")]).initialized();
             sandbox.commit_file("f", b"common overlay\n", "common overlay");

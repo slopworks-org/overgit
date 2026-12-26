@@ -1,8 +1,15 @@
 use crate::support;
 
-use std::{fs, os::unix::process::ExitStatusExt as _};
+use std::{
+    fs,
+    os::unix::{
+        fs::{PermissionsExt as _, symlink},
+        process::ExitStatusExt as _,
+    },
+};
 use support::{
     OVERGIT, OutputExt as _, Pair, Sandbox, checked, cli_code, command, with_git_wrapper,
+    with_input,
 };
 
 #[test]
@@ -335,4 +342,255 @@ fn clone_retry_and_isolated_pull_honor_the_user_default_remote_name() {
         );
     }
     support::assert_file(&dest, "note", b"shared");
+}
+
+#[test]
+fn commit_ignores_non_executable_hooks_and_hook_named_directories() {
+    let repo = Sandbox::new(&[]).initialized();
+    repo.own_file("owned", b"ok\n");
+
+    let hooks_dir = repo.root.join(".overgit/gitdir/hooks");
+    fs::create_dir_all(&hooks_dir).unwrap();
+
+    // Non-executable pre-commit and reference-transaction hooks must not be bridged or executed.
+    let pre = hooks_dir.join("pre-commit");
+    fs::write(&pre, b"#!/bin/sh\nexit 99\n").unwrap();
+    fs::set_permissions(&pre, fs::Permissions::from_mode(0o644)).unwrap();
+
+    let ref_tx = hooks_dir.join("reference-transaction");
+    fs::write(&ref_tx, b"#!/bin/sh\nexit 98\n").unwrap();
+    fs::set_permissions(&ref_tx, fs::Permissions::from_mode(0o644)).unwrap();
+
+    // An executable directory named like a hook must also be ignored.
+    let post_commit_dir = hooks_dir.join("post-commit");
+    fs::create_dir(&post_commit_dir).unwrap();
+    fs::set_permissions(&post_commit_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+    repo.run("commit --no-all -m ignore-non-exec");
+    assert_eq!(repo.overlay("show HEAD:owned"), b"ok\n");
+}
+
+struct ReferenceHookBridge {
+    repo: Sandbox,
+    bridge_dir: std::path::PathBuf,
+    original_hooks: std::path::PathBuf,
+    bridge_hook: std::path::PathBuf,
+    overlay_git_dir: std::path::PathBuf,
+    valid_commit: String,
+    valid_tree: String,
+    bad_commit: String,
+}
+
+impl ReferenceHookBridge {
+    fn new() -> Self {
+        let repo = Sandbox::new(&[]).initialized();
+        repo.commit_file("owned", b"valid\n", "valid");
+        let valid_commit = String::from_utf8_lossy(&repo.overlay("rev-parse HEAD"))
+            .trim()
+            .to_owned();
+        let valid_tree = String::from_utf8_lossy(&repo.overlay("rev-parse HEAD^{tree}"))
+            .trim()
+            .to_owned();
+
+        let overlay_dir = repo.root.join(".overgit/gitdir");
+        let bad_blob_out = with_input(
+            repo.command("git")
+                .env("GIT_DIR", &overlay_dir)
+                .args(["hash-object", "-w", "--stdin"]),
+            b"{invalid",
+        );
+        bad_blob_out.assert_success();
+        let bad_blob = bad_blob_out.stdout_text().trim().to_owned();
+
+        let overgit_subtree_out = with_input(
+            repo.command("git")
+                .env("GIT_DIR", &overlay_dir)
+                .arg("mktree"),
+            format!("100644 blob {bad_blob}\tmanifest.json\n").as_bytes(),
+        );
+        overgit_subtree_out.assert_success();
+        let overgit_subtree = overgit_subtree_out.stdout_text().trim().to_owned();
+
+        let bad_tree_out = with_input(
+            repo.command("git")
+                .env("GIT_DIR", &overlay_dir)
+                .arg("mktree"),
+            format!("040000 tree {overgit_subtree}\t.overgit\n").as_bytes(),
+        );
+        bad_tree_out.assert_success();
+        let bad_tree = bad_tree_out.stdout_text().trim().to_owned();
+
+        let bad_commit_out = with_input(
+            repo.command("git").env("GIT_DIR", &overlay_dir).args([
+                "commit-tree",
+                &bad_tree,
+                "-p",
+                &valid_commit,
+            ]),
+            b"forbidden\n",
+        );
+        bad_commit_out.assert_success();
+        let bad_commit = bad_commit_out.stdout_text().trim().to_owned();
+
+        let bridge_dir = repo.temporary.path().join("hook-bridge");
+        let original_hooks = repo.temporary.path().join("empty-original-hooks");
+        assert!(fs::create_dir_all(&bridge_dir).is_ok());
+        assert!(fs::create_dir_all(&original_hooks).is_ok());
+        let bridge_hook = bridge_dir.join("reference-transaction");
+        assert!(symlink(OVERGIT, &bridge_hook).is_ok());
+        let overlay_git_dir = overlay_dir.canonicalize().unwrap_or(overlay_dir);
+
+        Self {
+            repo,
+            bridge_dir,
+            original_hooks,
+            bridge_hook,
+            overlay_git_dir,
+            valid_commit,
+            valid_tree,
+            bad_commit,
+        }
+    }
+
+    fn run(
+        &self,
+        phase: &str,
+        stdin: &[u8],
+        with_root: bool,
+        git_dir: &std::path::Path,
+        validated_tree: Option<&str>,
+        replace_base: Option<&str>,
+    ) -> std::process::Output {
+        let mut cmd = command(&self.bridge_hook.to_string_lossy(), &self.repo.root);
+        cmd.env("OVERGIT_COMMIT_ORIGINAL_HOOKS", &self.original_hooks)
+            .env("OVERGIT_COMMIT_HOOK_BRIDGE", &self.bridge_dir)
+            .env("GIT_DIR", git_dir)
+            .env("OVERGIT_EXPECTED_GIT_DIR", &self.overlay_git_dir)
+            .arg(phase);
+        if with_root {
+            cmd.env("OVERGIT_COMMIT_WORKTREE", &self.repo.root);
+        }
+        if let Some(tree) = validated_tree {
+            cmd.env("OVERGIT_VALIDATED_TREE", tree);
+        }
+        if let Some(base) = replace_base {
+            cmd.env("GIT_REPLACE_REF_BASE", base);
+        }
+        with_input(&mut cmd, stdin)
+    }
+}
+
+#[test]
+fn reference_transaction_hook_bridge_gates_phases_and_fast_path() {
+    let bridge = ReferenceHookBridge::new();
+    let zero = "0".repeat(40);
+    let bad_head = format!("{} {} HEAD\n", bridge.valid_commit, bridge.bad_commit);
+    let valid_head = format!("{zero} {} HEAD\n", bridge.valid_commit);
+    let deletion = format!("{} {zero} refs/heads/old\n", bridge.valid_commit);
+
+    // Non-"prepared" phases skip validation completely even with a forbidden commit and no ROOT.
+    for phase in ["committed", "aborted"] {
+        bridge
+            .run(
+                phase,
+                bad_head.as_bytes(),
+                false,
+                &bridge.overlay_git_dir,
+                None,
+                None,
+            )
+            .assert_success();
+    }
+
+    // "prepared" with matching VALIDATED_TREE takes fast path and succeeds WITHOUT ROOT.
+    bridge
+        .run(
+            "prepared",
+            valid_head.as_bytes(),
+            false,
+            &bridge.overlay_git_dir,
+            Some(&bridge.valid_tree),
+            None,
+        )
+        .assert_success();
+
+    // "prepared" with deletion-only record skips both fast-path rev-parse and Repo::discover WITHOUT ROOT.
+    bridge
+        .run(
+            "prepared",
+            deletion.as_bytes(),
+            false,
+            &bridge.overlay_git_dir,
+            Some("not-a-valid-oid"),
+            None,
+        )
+        .assert_success();
+
+    // "prepared" with mismatching VALIDATED_TREE falls back to full validation and rejects forbidden commit.
+    let rejected = bridge.run(
+        "prepared",
+        bad_head.as_bytes(),
+        true,
+        &bridge.overlay_git_dir,
+        Some(&bridge.valid_tree),
+        None,
+    );
+    assert!(
+        !rejected.status.success(),
+        "expected forbidden HEAD commit to be rejected"
+    );
+}
+
+#[test]
+fn reference_transaction_hook_bridge_filters_fallback_refs_and_other_repos() {
+    let bridge = ReferenceHookBridge::new();
+    let zero = "0".repeat(40);
+    let bad_branch = format!(
+        "{} {} refs/heads/main\n",
+        bridge.valid_commit, bridge.bad_commit
+    );
+    let bad_tag = format!("{zero} {} refs/tags/other\n", bridge.bad_commit);
+
+    // Unrelated ref succeeds under fallback validation while overlay branch fails.
+    bridge
+        .run(
+            "prepared",
+            bad_tag.as_bytes(),
+            true,
+            &bridge.overlay_git_dir,
+            Some(&bridge.valid_tree),
+            Some("refs/custom-replace/"),
+        )
+        .assert_success();
+
+    let rejected_branch = bridge.run(
+        "prepared",
+        bad_branch.as_bytes(),
+        true,
+        &bridge.overlay_git_dir,
+        Some(&bridge.valid_tree),
+        Some("refs/custom-replace/"),
+    );
+    assert!(
+        !rejected_branch.status.success(),
+        "expected forbidden overlay branch commit to be rejected"
+    );
+
+    // A different repository's GIT_DIR (base .git) during fallback is not validated against overlay rules.
+    let base_git_dir = bridge.repo.root.join(".git").canonicalize().unwrap();
+    let base_head = String::from_utf8(bridge.repo.git("rev-parse HEAD"))
+        .unwrap()
+        .trim()
+        .to_owned();
+    let base_record = format!("{zero} {base_head} HEAD\n");
+    bridge
+        .run(
+            "prepared",
+            base_record.as_bytes(),
+            true,
+            &base_git_dir,
+            None,
+            None,
+        )
+        .assert_success();
 }

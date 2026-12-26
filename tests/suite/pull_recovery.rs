@@ -1,4 +1,3 @@
-mod support;
 #[cfg(test)]
 mod tests {
     use crate::support::assert_file;

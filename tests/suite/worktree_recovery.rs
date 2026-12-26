@@ -1,4 +1,3 @@
-mod support;
 #[cfg(test)]
 mod tests {
     use crate::support::{Pair, cli_code as cli};

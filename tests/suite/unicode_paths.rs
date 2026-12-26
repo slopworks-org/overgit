@@ -1,5 +1,5 @@
 #![cfg(test)]
-mod support;
+use crate::support;
 use std::{fs, os::unix::fs::MetadataExt as _, path::Path};
 use support::{Sandbox, assert_file, cli_code, clone_base, git_ok, run};
 

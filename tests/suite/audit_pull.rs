@@ -1,4 +1,3 @@
-mod support;
 #[cfg(test)]
 mod tests {
     use crate::support::{OutputExt as _, Pair, assert_file, cli_code as cli, git_ok as git};

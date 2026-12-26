@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 use anyhow::{Result, bail};
 use sha2::{Digest as _, Sha256};
 use std::{

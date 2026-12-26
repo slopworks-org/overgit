@@ -1,4 +1,4 @@
-mod support;
+use crate::support;
 
 use std::{fs, os::unix::process::ExitStatusExt as _};
 use support::{OutputExt as _, Sandbox, checked, manifest};

@@ -1,5 +1,3 @@
-mod support;
-
 #[cfg(test)]
 mod tests {
     use crate::support::{OutputExt as _, Sandbox, clone_base, git_ok, row};

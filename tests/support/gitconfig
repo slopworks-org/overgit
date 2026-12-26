@@ -4,3 +4,11 @@
 [gc]
 	auto = 0
 	autoDetach = false
+[core]
+	fsync = none
+[commit]
+	gpgSign = false
+[tag]
+	gpgSign = false
+[advice]
+	detachedHead = false

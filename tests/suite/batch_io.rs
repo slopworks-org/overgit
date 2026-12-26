@@ -1,6 +1,6 @@
 #![cfg(test)]
 //! Real-Git regression and subprocess-bound tests for batched Git I/O.
-mod support;
+use crate::support;
 
 use std::{
     collections::BTreeMap,

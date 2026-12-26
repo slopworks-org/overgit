@@ -1,5 +1,6 @@
 [tools]
 rust = { version = "1.92.0", profile = "minimal", components = ["rustfmt", "clippy"] }
+"github:nextest-rs/nextest" = "cargo-nextest-0.9.151"
 
 [tasks.fmt]
 description = "Check Rust formatting"
@@ -7,7 +8,7 @@ run = "cargo fmt --all -- --check"
 
 [tasks.test]
 description = "Run locked workspace tests"
-run = "cargo test --workspace --locked"
+run = "cargo nextest run --workspace --locked"
 
 [tasks.clippy]
 description = "Run Clippy with warnings denied"
@@ -19,12 +20,12 @@ run = [{ task = "fmt" }, { task = "test" }, { task = "clippy" }]
 
 [tasks.mutants]
 description = "Run full mutation tests locally (pass extra cargo-mutants flags after --)"
-tools = { "cargo:cargo-mutants" = "27.1.0", "github:nextest-rs/nextest" = "cargo-nextest-0.9.151" }
+tools = { "cargo:cargo-mutants" = "27.1.0" }
 run = "cargo mutants"
 
 [tasks.mutants-diff]
 description = "Run mutation tests on Rust changes relative to origin/main (override with MUTANTS_BASE)"
-tools = { "cargo:cargo-mutants" = "27.1.0", "github:nextest-rs/nextest" = "cargo-nextest-0.9.151" }
+tools = { "cargo:cargo-mutants" = "27.1.0" }
 run = '''
 #!/usr/bin/env bash
 set -euo pipefail

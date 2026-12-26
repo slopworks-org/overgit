@@ -1,4 +1,3 @@
-mod support;
 #[cfg(test)]
 mod tests {
     use crate::support::assert_file;
@@ -10,7 +9,7 @@ mod tests {
         path::{Path, PathBuf},
     };
     impl Sandbox {
-        fn own(&self) {
+        fn own_tracked(&self) {
             self.commit_file("tracked.txt", b"overlay\n", "overlay");
         }
     }
@@ -26,7 +25,7 @@ mod tests {
     #[test]
     fn base_info_parent_symlink_is_rejected_before_any_external_write() {
         let sandbox = Sandbox::new(&[("tracked.txt", b"base\n")]).initialized();
-        sandbox.own();
+        sandbox.own_tracked();
         let outside = redirect_directory(&sandbox, ".git/info", "base-info");
         let before = fs::read(outside.join("exclude")).unwrap();
         sandbox.cli("attach", 1);
@@ -96,7 +95,7 @@ mod tests {
             .unwrap();
         hidden.assert_success();
         sandbox.git("commit -m 'raw name'");
-        sandbox.own();
+        sandbox.own_tracked();
         sandbox.run("detach");
         sandbox.assert_file("tracked.txt", b"base\n");
         sandbox.run("attach");
@@ -107,7 +106,7 @@ mod tests {
     #[test]
     fn passthrough_preserves_git_quiet_color_and_wildcard_options() {
         let sandbox = Sandbox::new(&[("tracked.txt", b"base\n")]).initialized();
-        sandbox.own();
+        sandbox.own_tracked();
         sandbox.write("tracked.txt", b"modified\n");
         let quiet = sandbox.cli("diff --quiet", 1);
         assert!(quiet.stdout.is_empty());
@@ -120,7 +119,7 @@ mod tests {
     #[test]
     fn passthrough_inherits_user_prompt_and_external_diff_environment() {
         let sandbox = Sandbox::new(&[("tracked.txt", b"base\n")]).initialized();
-        sandbox.own();
+        sandbox.own_tracked();
         let log = sandbox.temporary.path().join("git-calls");
         let output = sandbox.wrapped_cli(r#"printf '%s|%s|%s\n' "$*" "${GIT_TERMINAL_PROMPT-unset}" "${GIT_EXTERNAL_DIFF-unset}" >> "$WRAPPER_LOG""#)
             .args(["git", "status", "--porcelain"])
@@ -145,7 +144,7 @@ mod tests {
     #[test]
     fn attach_refuses_dirty_file_and_directory_obstruction_unless_forced() {
         let sandbox = Sandbox::new(&[("tracked.txt", b"base\n")]).initialized();
-        sandbox.own();
+        sandbox.own_tracked();
         sandbox.write("tracked.txt", b"unexpected edit\n");
         sandbox.cli("attach", 1);
         sandbox.assert_file("tracked.txt", b"unexpected edit\n");

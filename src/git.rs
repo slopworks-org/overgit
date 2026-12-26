@@ -240,7 +240,23 @@ mod pipe_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::{INDEX_LOCK_BACKOFF_MS, index_lock_backoff_ms};
+    use super::{
+        INDEX_LOCK_BACKOFF_MS, RefTransaction, command, index_lock_backoff_ms,
+        is_index_lock_contention, run, text,
+    };
+    use anyhow::Result;
+    use std::{
+        os::unix::process::ExitStatusExt as _,
+        process::{Command, Output},
+    };
+
+    fn fake_output(code: i32, stderr: &[u8]) -> Output {
+        Output {
+            status: std::process::ExitStatus::from_raw(code << 8),
+            stdout: Vec::new(),
+            stderr: stderr.to_vec(),
+        }
+    }
 
     #[test]
     fn index_lock_backoff_uses_default_or_valid_override() {
@@ -250,5 +266,66 @@ mod tests {
         assert_eq!(index_lock_backoff_ms(Some("0")), [0; 5]);
         assert_eq!(index_lock_backoff_ms(Some("")), INDEX_LOCK_BACKOFF_MS);
         assert_eq!(index_lock_backoff_ms(Some("abc")), INDEX_LOCK_BACKOFF_MS);
+    }
+
+    #[test]
+    fn index_lock_contention_requires_exit_128_and_all_phrases() {
+        assert!(is_index_lock_contention(&fake_output(
+            128,
+            b"fatal: Unable to create '/repo/.git/index.lock': File exists.\n",
+        )));
+        assert!(!is_index_lock_contention(&fake_output(
+            1,
+            b"fatal: Unable to create '/repo/.git/index.lock': File exists.\n",
+        )));
+        assert!(!is_index_lock_contention(&fake_output(
+            128,
+            b"fatal: cannot open '/repo/.git/index.lock': File exists.\n",
+        )));
+        assert!(!is_index_lock_contention(&fake_output(
+            128,
+            b"fatal: Unable to create '/repo/.git/HEAD.lock': File exists.\n",
+        )));
+        assert!(!is_index_lock_contention(&fake_output(
+            128,
+            b"fatal: Unable to create '/repo/.git/index.lock': Permission denied.\n",
+        )));
+    }
+
+    #[test]
+    fn ref_transaction_drop_reaps_child_and_releases_ref_lock() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        run(root, ["init"])?;
+        run(root, ["config", "user.name", "Test"])?;
+        run(root, ["config", "user.email", "test@example.com"])?;
+        run(root, ["commit", "--allow-empty", "-m", "init"])?;
+        let head = text(run(root, ["rev-parse", "HEAD"])?)?;
+
+        let tx = RefTransaction::prepare(command(root), &format!("verify HEAD {head}\n"))?;
+        let child_pid = tx.child.id();
+        drop(tx);
+
+        let ps = Command::new("ps")
+            .args(["-o", "ppid=", "-p", &child_pid.to_string()])
+            .output()?;
+        let parent_pid = String::from_utf8_lossy(&ps.stdout).trim().to_owned();
+        let still_owned =
+            ps.status.success() && parent_pid.parse::<u32>().ok() == Some(std::process::id());
+        assert!(
+            !still_owned,
+            "RefTransaction::drop left child pid {child_pid} unreaped (ppid={parent_pid:?})"
+        );
+
+        let followup = RefTransaction::prepare(
+            command(root),
+            &format!("create refs/heads/followup {head}\n"),
+        )?;
+        followup.commit()?;
+        assert_eq!(
+            text(run(root, ["rev-parse", "refs/heads/followup"])?)?,
+            head
+        );
+        Ok(())
     }
 }

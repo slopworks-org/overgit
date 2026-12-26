@@ -120,6 +120,13 @@ fn restore_raw(path: &Path, wanted: Option<&Snapshot>) -> Result<()> {
     Ok(())
 }
 pub fn recover(repo: &Repo) -> Result<()> {
+    struct InvalidateOnDrop<'a>(&'a Repo);
+    impl Drop for InvalidateOnDrop<'_> {
+        fn drop(&mut self) {
+            self.0.invalidate_all();
+        }
+    }
+    let _invalidate = InvalidateOnDrop(repo);
     let state: Before = crate::repo::read_json(&repo.local("mutation.json"))?;
     let index = repo.index_path(true)?;
     let _index_guard = GitIndexLock::acquire(&index)?;

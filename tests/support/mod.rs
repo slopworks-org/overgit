@@ -26,17 +26,74 @@ const TEST_GITCONFIG: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support
 const TEMPLATE_CACHE_VERSION: &[u8] = b"overgit-test-template-v3\0";
 const SINGLE_F_FIXTURE: &[(&str, &[u8])] = &[("f", b"base\n")];
 
+#[cfg(target_os = "linux")]
+fn shm_has_adequate_space(mountinfo: &str, meminfo: &str) -> bool {
+    const MIN_SHM_KIB: u64 = 512 * 1024;
+    const MIN_MEM_AVAILABLE_KIB: u64 = 1024 * 1024;
+
+    let size_opt = mountinfo.lines().rev().find_map(|line| {
+        let (left, right) = line.split_once(" - ")?;
+        if left.split_whitespace().nth(4)? != "/dev/shm" {
+            return None;
+        }
+        let super_opts = right.split_whitespace().nth(2)?;
+        super_opts
+            .split(',')
+            .find_map(|opt| opt.strip_prefix("size="))
+    });
+    if let Some(size) = size_opt {
+        let kib = if let Some(n) = size.strip_suffix(['k', 'K']) {
+            n.parse::<u64>().ok()
+        } else if let Some(n) = size.strip_suffix(['m', 'M']) {
+            n.parse::<u64>().ok().and_then(|v| v.checked_mul(1024))
+        } else if let Some(n) = size.strip_suffix(['g', 'G']) {
+            n.parse::<u64>()
+                .ok()
+                .and_then(|v| v.checked_mul(1024 * 1024))
+        } else {
+            None
+        };
+        return kib.is_some_and(|v| v >= MIN_SHM_KIB);
+    }
+    meminfo
+        .lines()
+        .find_map(|line| {
+            let rest = line.strip_prefix("MemAvailable:")?;
+            rest.split_whitespace().next()?.parse::<u64>().ok()
+        })
+        .is_some_and(|v| v >= MIN_MEM_AVAILABLE_KIB)
+}
+
 fn temp_root() -> &'static Path {
     static ROOT: OnceLock<PathBuf> = OnceLock::new();
     ROOT.get_or_init(|| {
+        if std::env::var_os("TMPDIR").is_some_and(|val| !val.is_empty()) {
+            return std::env::temp_dir();
+        }
         #[cfg(target_os = "linux")]
         {
             let shm = Path::new("/dev/shm");
-            if shm.is_dir() && tempfile::tempfile_in(shm).is_ok() {
+            let has_space = fs::read_to_string("/proc/self/mountinfo")
+                .ok()
+                .zip(fs::read_to_string("/proc/meminfo").ok())
+                .is_some_and(|(mountinfo, meminfo)| shm_has_adequate_space(&mountinfo, &meminfo));
+            if has_space && shm.is_dir() && tempfile::tempfile_in(shm).is_ok() {
                 return shm.to_path_buf();
             }
         }
         std::env::temp_dir()
+    })
+}
+
+fn current_uid() -> u32 {
+    static UID: OnceLock<u32> = OnceLock::new();
+    *UID.get_or_init(|| {
+        #[cfg(target_os = "linux")]
+        if let Ok(meta) = fs::metadata("/proc/self") {
+            return meta.uid();
+        }
+        let probe = tempfile::NamedTempFile::new_in(temp_root()).unwrap();
+        probe.as_file().metadata().unwrap().uid()
     })
 }
 
@@ -96,7 +153,7 @@ fn test_path() -> OsString {
 fn empty_git_template_dir() -> &'static Path {
     static DIR: OnceLock<PathBuf> = OnceLock::new();
     DIR.get_or_init(|| {
-        let dir = temp_root().join("overgit-test-git-template");
+        let dir = temp_root().join(format!("overgit-test-git-template-{}", current_uid()));
         fs::create_dir_all(dir.join("hooks")).unwrap();
         fs::create_dir_all(dir.join("info")).unwrap();
         match fs::OpenOptions::new()
@@ -139,6 +196,32 @@ fn hash_file_metadata(hasher: &mut Sha256, path: &Path) {
     hasher.update([0]);
 }
 
+fn prune_stale_templates(cache_parent: &Path, current: &Path) {
+    const MAX_AGE: Duration = Duration::from_secs(3600);
+    let Ok(entries) = fs::read_dir(cache_parent) else {
+        return;
+    };
+    let now = SystemTime::now();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path == current {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        let Ok(modified) = meta.modified() else {
+            continue;
+        };
+        if now.duration_since(modified).is_ok_and(|age| age > MAX_AGE) {
+            drop(fs::remove_dir_all(&path));
+        }
+    }
+}
+
 fn template_cache_root() -> &'static Path {
     static CACHE_ROOT: OnceLock<PathBuf> = OnceLock::new();
     CACHE_ROOT.get_or_init(|| {
@@ -153,8 +236,13 @@ fn template_cache_root() -> &'static Path {
         hasher.update(fs::read(TEST_GITCONFIG).unwrap());
 
         let fingerprint = hex_encode(&hasher.finalize());
-        let root = temp_root().join("overgit-test-templates").join(fingerprint);
+        let cache_parent = temp_root().join(format!("overgit-test-templates-{}", current_uid()));
+        let root = cache_parent.join(fingerprint);
+        let is_new = !root.exists();
         fs::create_dir_all(&root).unwrap();
+        if is_new {
+            prune_stale_templates(&cache_parent, &root);
+        }
         root
     })
 }
@@ -237,9 +325,12 @@ fn can_use_overlay_layer(files: &[(&str, &[u8])]) -> bool {
         let first = Path::new(path).components().next();
         let is_git_or_overlay = matches!(
             first,
-            Some(std::path::Component::Normal(name)) if name == ".git" || name == ".overgit"
+            Some(std::path::Component::Normal(name))
+                if name.eq_ignore_ascii_case(".git") || name.eq_ignore_ascii_case(".overgit")
         );
-        let is_gitignore = Path::new(path).file_name() == Some(OsStr::new(".gitignore"));
+        let is_gitignore = Path::new(path)
+            .file_name()
+            .is_some_and(|name| name.eq_ignore_ascii_case(".gitignore"));
         !is_git_or_overlay && !is_gitignore
     })
 }

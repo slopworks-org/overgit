@@ -283,7 +283,9 @@ impl Repo {
     pub(crate) fn config_path(&self, overlay: bool, key: &str) -> Result<Option<String>> {
         match self.config_entry(overlay, key)? {
             ConfigEntry::Missing => Ok(None),
-            ConfigEntry::Value(bytes) if !bytes.starts_with(b"~") => {
+            ConfigEntry::Value(bytes)
+                if !bytes.starts_with(b"~") && !bytes.starts_with(b"%(prefix)/") =>
+            {
                 Ok(Some(String::from_utf8(bytes)?))
             }
             ConfigEntry::Flag | ConfigEntry::Value(_) => {
@@ -663,12 +665,7 @@ impl Repo {
                 }
             }
             "hooks" => {
-                if self
-                    .config_path(overlay, "core.hooksPath")
-                    .ok()
-                    .flatten()
-                    .is_none()
-                {
+                if matches!(self.config_path(overlay, "core.hooksPath"), Ok(None)) {
                     if !overlay {
                         return Ok(self.common.join("hooks"));
                     }
@@ -1441,6 +1438,7 @@ impl Repo {
             [single] => return Ok(vec![git::text(self.store_blob(single)?)?]),
             _ => {}
         }
+        self.invalidate_overlay_index();
         let mut seen: HashMap<&[u8], usize> = HashMap::with_capacity(payloads.len());
         let mut unique: Vec<&[u8]> = Vec::new();
         let mut index_map = Vec::with_capacity(payloads.len());
@@ -2274,6 +2272,7 @@ fn index_header(header: &[u8]) -> Result<(&str, &str, Option<&str>)> {
     ))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum GitInvocationKind {
     ReadOnly,
     IndexOrObjectOnly,
@@ -2286,16 +2285,50 @@ fn git_invocation_kind(args: &[OsString]) -> GitInvocationKind {
         let Some(s) = arg.to_str() else {
             return GitInvocationKind::Other;
         };
-        if s == "-c" || s == "-C" {
-            let _ = iter.next();
+        if matches!(
+            s,
+            "-C" | "-c"
+                | "--git-dir"
+                | "--work-tree"
+                | "--namespace"
+                | "--super-prefix"
+                | "--exec-path"
+                | "--config-env"
+        ) {
+            if iter.next().is_none() {
+                return GitInvocationKind::Other;
+            }
+            continue;
+        }
+        if matches!(
+            s,
+            "--no-pager"
+                | "--bare"
+                | "--no-replace-objects"
+                | "--literal-pathspecs"
+                | "--glob-pathspecs"
+                | "--noglob-pathspecs"
+                | "--icase-pathspecs"
+                | "--no-optional-locks"
+        ) || [
+            "--git-dir=",
+            "--work-tree=",
+            "--namespace=",
+            "--super-prefix=",
+            "--exec-path=",
+            "--config-env=",
+        ]
+        .iter()
+        .any(|prefix| s.starts_with(prefix))
+        {
             continue;
         }
         if s.starts_with('-') {
-            continue;
+            return GitInvocationKind::Other;
         }
         return match s {
-            "rev-parse" | "symbolic-ref" | "ls-files" | "ls-tree" | "cat-file" | "diff"
-            | "status" | "for-each-ref" | "show-ref" | "merge-base" | "rev-list" | "show"
+            "rev-parse" | "ls-files" | "ls-tree" | "cat-file" | "diff" | "status"
+            | "for-each-ref" | "show-ref" | "merge-base" | "rev-list" | "show"
             | "check-ref-format" | "check-ignore" | "check-attr" | "fsck" => {
                 GitInvocationKind::ReadOnly
             }
@@ -2391,5 +2424,88 @@ fn read_loose_ref_oid(common: &Path, ref_name: &str) -> Option<String> {
         std::str::from_utf8(line).ok().map(str::to_owned)
     } else {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{GitInvocationKind, git_invocation_kind};
+    use std::{ffi::OsString, os::unix::ffi::OsStringExt as _};
+
+    fn args(items: &[&str]) -> Vec<OsString> {
+        items.iter().map(OsString::from).collect()
+    }
+
+    #[test]
+    fn git_invocation_kind_classifies_commands_and_global_flags() {
+        assert_eq!(
+            git_invocation_kind(&args(&["symbolic-ref", "HEAD", "refs/heads/x"])),
+            GitInvocationKind::Other
+        );
+        assert_eq!(
+            git_invocation_kind(&args(&["symbolic-ref", "--quiet", "--short", "HEAD"])),
+            GitInvocationKind::Other
+        );
+        assert_eq!(
+            git_invocation_kind(&args(&["--git-dir", "foo", "status"])),
+            GitInvocationKind::ReadOnly
+        );
+        assert_eq!(
+            git_invocation_kind(&args(&[
+                "--git-dir=foo",
+                "--work-tree=bar",
+                "--no-pager",
+                "--no-optional-locks",
+                "-c",
+                "core.quotePath=false",
+                "rev-parse",
+                "HEAD",
+            ])),
+            GitInvocationKind::ReadOnly
+        );
+        assert_eq!(
+            git_invocation_kind(&args(&["-x", "status"])),
+            GitInvocationKind::Other
+        );
+        assert_eq!(
+            git_invocation_kind(&args(&["--unknown-flag", "status"])),
+            GitInvocationKind::Other
+        );
+        assert_eq!(
+            git_invocation_kind(&args(&["--unknown=val", "status"])),
+            GitInvocationKind::Other
+        );
+        assert_eq!(
+            git_invocation_kind(&args(&["--git-dir"])),
+            GitInvocationKind::Other
+        );
+        assert_eq!(
+            git_invocation_kind(&[OsString::from_vec(vec![0xff]), OsString::from("status")]),
+            GitInvocationKind::Other
+        );
+        assert_eq!(
+            git_invocation_kind(&args(&["worktree", "list"])),
+            GitInvocationKind::ReadOnly
+        );
+        assert_eq!(
+            git_invocation_kind(&args(&["worktree", "remove", "wt"])),
+            GitInvocationKind::Other
+        );
+        assert_eq!(
+            git_invocation_kind(&args(&["hash-object", "-w", "--stdin"])),
+            GitInvocationKind::IndexOrObjectOnly
+        );
+        assert_eq!(
+            git_invocation_kind(&args(&["update-index", "--add", "f"])),
+            GitInvocationKind::IndexOrObjectOnly
+        );
+        assert_eq!(
+            git_invocation_kind(&args(&["commit", "-m", "msg"])),
+            GitInvocationKind::Other
+        );
+        assert_eq!(
+            git_invocation_kind(&args(&["config", "core.bare", "false"])),
+            GitInvocationKind::Other
+        );
     }
 }

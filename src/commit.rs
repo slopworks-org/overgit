@@ -7,6 +7,7 @@ use std::{
     fs,
     io::{Read as _, Seek as _, Write as _},
     os::unix::{
+        ffi::OsStrExt as _,
         fs::{PermissionsExt as _, symlink},
         process::CommandExt as _,
     },
@@ -134,7 +135,69 @@ fn collect_non_zero_new_oids(input: &[u8]) -> Option<BTreeSet<&str>> {
     Some(oids)
 }
 
+fn common_dir_may_have_replace_refs(git_dir: &Path) -> bool {
+    let common = match fs::symlink_metadata(git_dir.join("commondir")) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => git_dir.to_path_buf(),
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+            let Ok(bytes) = fs::read(git_dir.join("commondir")) else {
+                return true;
+            };
+            let raw = bytes.strip_suffix(b"\n").unwrap_or(&bytes);
+            let raw = raw.strip_suffix(b"\r").unwrap_or(raw);
+            if raw.is_empty() {
+                return true;
+            }
+            let target = Path::new(OsStr::from_bytes(raw));
+            if target.is_absolute() {
+                target.to_path_buf()
+            } else {
+                git_dir.join(target)
+            }
+        }
+        Err(_) | Ok(_) => return true,
+    };
+    for dir in [&common, git_dir] {
+        match fs::symlink_metadata(dir.join("reftable")) {
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            _ => return true,
+        }
+    }
+    let replace_dir = common.join("refs/replace");
+    match fs::symlink_metadata(&replace_dir) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+            let Ok(mut entries) = fs::read_dir(&replace_dir) else {
+                return true;
+            };
+            if entries.next().is_some() {
+                return true;
+            }
+        }
+        _ => return true,
+    }
+    let packed_refs = common.join("packed-refs");
+    match fs::symlink_metadata(&packed_refs) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {
+            let Ok(bytes) = fs::read(&packed_refs) else {
+                return true;
+            };
+            if bytes
+                .windows(b"refs/replace/".len())
+                .any(|w| w == b"refs/replace/")
+            {
+                return true;
+            }
+        }
+        _ => return true,
+    }
+    false
+}
+
 fn validated_tree_matches(non_zero_oids: &BTreeSet<&str>) -> bool {
+    if env::var_os("GIT_REPLACE_REF_BASE").is_some() {
+        return false;
+    }
     let (Some(git_dir), Some(expected_dir), Some(validated_tree)) = (
         env::var_os("GIT_DIR"),
         env::var_os(EXPECTED_GIT_DIR),
@@ -155,6 +218,9 @@ fn validated_tree_matches(non_zero_oids: &BTreeSet<&str>) -> bool {
         return false;
     };
     if actual_canon != expected_canon {
+        return false;
+    }
+    if common_dir_may_have_replace_refs(&actual_canon) {
         return false;
     }
     let mut cmd = Command::new("git");
@@ -197,7 +263,7 @@ fn reference_hook(original: &Path, mut user_hook: Command, phase: &OsStr) -> Res
                 Command::new("git").args(["rev-parse", "--absolute-git-dir"]),
                 None,
             )?)?;
-            if Path::new(&actual) == repo.overlay_git_dir()? {
+            if Path::new(&actual).canonicalize()? == repo.overlay_git_dir()?.canonicalize()? {
                 let branch = repo.overlay_head_ref()?;
                 let mut commits = BTreeSet::new();
                 for record in input.split(|c| *c == b'\n').filter(|r| !r.is_empty()) {

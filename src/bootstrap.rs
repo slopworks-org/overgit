@@ -961,6 +961,7 @@ pub fn worktree_remove(repo: &Repo, path: &Path, force: bool) -> Result<i32> {
     cmd.args(["worktree", "remove"])
         .args(force.then_some("--force"));
     git::checked(cmd.arg("--").arg(&target), None)?;
+    repo.invalidate_base();
     repo.overlay(["worktree", "prune"])?;
     ops::excludes(repo)?;
     crate::say!(

@@ -1116,10 +1116,11 @@ impl Audit<'_> {
             return Ok(());
         };
         if let Some(short) = branch.strip_prefix("refs/heads/")
-            && self
-                .repo
-                .config_get(false, &format!("branch.{short}.remote"))?
-                .is_none()
+            && matches!(
+                self.repo
+                    .config_entry(false, &format!("branch.{short}.remote")),
+                Ok(crate::repo::ConfigEntry::Missing)
+            )
         {
             return Ok(());
         }

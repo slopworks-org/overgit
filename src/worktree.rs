@@ -61,7 +61,7 @@ pub(crate) fn resolve_overlay_common_dir(repo: &Repo) -> Result<PathBuf> {
         let target_meta = optional(fs::symlink_metadata(&target))?
             .with_context(|| format!("worktree admin directory {} is missing", target.display()))?;
         ensure!(
-            !target_meta.file_type().is_symlink() && target_meta.is_dir(),
+            target_meta.is_dir(),
             "invalid worktree admin directory {}",
             target.display()
         );
@@ -107,7 +107,7 @@ pub(crate) fn inspect_overlay_worktrees(
         return Ok(Vec::new());
     };
     ensure!(
-        !wt_meta.file_type().is_symlink() && wt_meta.is_dir(),
+        wt_meta.is_dir(),
         "invalid worktrees directory {}",
         worktrees_dir.display()
     );
@@ -138,7 +138,7 @@ fn classify_worktree_entry(entry: &fs::DirEntry) -> OverlayWorktreeStatus {
             };
         }
     };
-    if meta.file_type().is_symlink() || !meta.is_dir() {
+    if !meta.is_dir() {
         return OverlayWorktreeStatus::InvalidAdminEntry {
             id,
             reason: format!(
@@ -166,51 +166,55 @@ fn classify_worktree_entry(entry: &fs::DirEntry) -> OverlayWorktreeStatus {
         }
     };
 
-    match fs::symlink_metadata(&target) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let Some(parent) = target.parent() else {
-                return OverlayWorktreeStatus::InvalidAdminEntry {
-                    id,
-                    reason: format!("gitfile {} has no parent directory", target.display()),
-                };
-            };
-            match fs::symlink_metadata(parent) {
-                Err(err) if err.kind() == io::ErrorKind::NotFound => {
-                    if locked {
-                        OverlayWorktreeStatus::UnreachableLocked {
-                            id,
-                            reason: lock_reason,
-                        }
-                    } else {
-                        OverlayWorktreeStatus::UnreachableUnlocked {
-                            id,
-                            admin_dir,
-                            target,
-                        }
+    if let Some(parent) = target.parent() {
+        match fs::symlink_metadata(parent) {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                if locked {
+                    OverlayWorktreeStatus::UnreachableLocked {
+                        id,
+                        reason: lock_reason,
+                    }
+                } else {
+                    OverlayWorktreeStatus::UnreachableUnlocked {
+                        id,
+                        admin_dir,
+                        target,
                     }
                 }
-                Ok(_) => OverlayWorktreeStatus::ReachableInvalid {
-                    id,
-                    reason: format!(
-                        "gitfile {} is missing while directory {} still exists",
-                        target.display(),
-                        parent.display()
-                    ),
-                },
-                Err(err) => OverlayWorktreeStatus::InvalidAdminEntry {
-                    id,
-                    reason: format!(
-                        "cannot inspect parent directory {}: {err}",
-                        parent.display()
-                    ),
-                },
             }
+            Err(err) => OverlayWorktreeStatus::InvalidAdminEntry {
+                id,
+                reason: format!(
+                    "cannot inspect parent directory {}: {err}",
+                    parent.display()
+                ),
+            },
+            Ok(_) => match fs::symlink_metadata(&target) {
+                Ok(target_meta) => classify_reachable_entry(id, &admin_dir, &target, &target_meta),
+                Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                    OverlayWorktreeStatus::ReachableInvalid {
+                        id,
+                        reason: format!(
+                            "gitfile {} is missing while directory {} still exists",
+                            target.display(),
+                            parent.display()
+                        ),
+                    }
+                }
+                Err(error) => OverlayWorktreeStatus::InvalidAdminEntry {
+                    id,
+                    reason: format!("cannot inspect gitfile {}: {error}", target.display()),
+                },
+            },
         }
-        Err(error) => OverlayWorktreeStatus::InvalidAdminEntry {
-            id,
-            reason: format!("cannot inspect gitfile {}: {error}", target.display()),
-        },
-        Ok(target_meta) => classify_reachable_entry(id, &admin_dir, &target, &target_meta),
+    } else {
+        match fs::symlink_metadata(&target) {
+            Ok(target_meta) => classify_reachable_entry(id, &admin_dir, &target, &target_meta),
+            Err(error) => OverlayWorktreeStatus::InvalidAdminEntry {
+                id,
+                reason: format!("cannot inspect gitfile {}: {error}", target.display()),
+            },
+        }
     }
 }
 
@@ -309,7 +313,7 @@ fn read_lock_state(admin_dir: &Path) -> Result<(bool, Option<String>)> {
     let Some(meta) = optional(fs::symlink_metadata(&locked_path))? else {
         return Ok((false, None));
     };
-    let reason = if meta.is_file() && !meta.file_type().is_symlink() {
+    let reason = if meta.is_file() {
         fs::read_to_string(&locked_path)
             .ok()
             .map(|text| text.trim().to_owned())
@@ -362,7 +366,7 @@ fn is_broken_external_checkout(admin_dir: &Path, overgit_dir: &Path) -> Result<b
     let nested_manifest = nested_dir.join("manifest.json");
     let has_nested_manifest = matches!(
         optional(fs::symlink_metadata(&nested_dir))?,
-        Some(meta) if meta.is_dir() && !meta.file_type().is_symlink()
+        Some(meta) if meta.is_dir()
     ) && matches!(
         optional(fs::symlink_metadata(&nested_manifest))?,
         Some(meta) if !meta.file_type().is_symlink()
@@ -389,7 +393,7 @@ fn verify_still_stale_unlocked(entry: &StaleWorktree) -> Result<()> {
     let meta = fs::symlink_metadata(&entry.admin_dir)
         .with_context(|| format!("cannot inspect {}", entry.admin_dir.display()))?;
     ensure!(
-        !meta.file_type().is_symlink() && meta.is_dir(),
+        meta.is_dir(),
         "worktree admin entry {} is no longer a regular directory",
         entry.admin_dir.display()
     );
@@ -404,39 +408,38 @@ fn verify_still_stale_unlocked(entry: &StaleWorktree) -> Result<()> {
         "worktree {} changed target; refusing to prune",
         entry.id.display()
     );
-    match fs::symlink_metadata(&entry.target) {
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {
-            let parent = entry.target.parent().with_context(|| {
-                format!("gitfile {} has no parent directory", entry.target.display())
-            })?;
-            match fs::symlink_metadata(parent) {
-                Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-                Ok(_) => anyhow::bail!(
-                    "parent directory {} still exists for worktree {}; refusing to prune",
-                    parent.display(),
-                    entry.id.display()
-                ),
-                Err(err) => Err(err).with_context(|| {
-                    format!(
-                        "cannot verify parent directory {} for worktree {}",
-                        parent.display(),
-                        entry.id.display()
-                    )
-                }),
-            }
-        }
-        Ok(_) => anyhow::bail!(
-            "worktree {} is now reachable at {}; refusing to prune",
-            entry.id.display(),
-            entry.target.display()
-        ),
-        Err(error) => Err(error).with_context(|| {
+    let parent = entry
+        .target
+        .parent()
+        .with_context(|| format!("gitfile {} has no parent directory", entry.target.display()))?;
+    match fs::symlink_metadata(parent) {
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err).with_context(|| {
             format!(
-                "cannot verify target {} for worktree {}",
-                entry.target.display(),
+                "cannot verify parent directory {} for worktree {}",
+                parent.display(),
                 entry.id.display()
             )
         }),
+        Ok(_) => match fs::symlink_metadata(&entry.target) {
+            Ok(_) => anyhow::bail!(
+                "worktree {} is now reachable at {}; refusing to prune",
+                entry.id.display(),
+                entry.target.display()
+            ),
+            Err(error) if error.kind() == io::ErrorKind::NotFound => anyhow::bail!(
+                "parent directory {} still exists for worktree {}; refusing to prune",
+                parent.display(),
+                entry.id.display()
+            ),
+            Err(error) => Err(error).with_context(|| {
+                format!(
+                    "cannot verify target {} for worktree {}",
+                    entry.target.display(),
+                    entry.id.display()
+                )
+            }),
+        },
     }
 }
 
@@ -595,4 +598,352 @@ pub fn prune(repo: &Repo, dry_run: bool) -> Result<i32> {
         }
     }
     Ok(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        OverlayWorktreeStatus, StaleWorktree, inspect_overlay_worktrees,
+        is_broken_external_checkout, prune_stale_unlocked, read_lock_state, render_locked_entries,
+        verify_still_stale_unlocked,
+    };
+    use crate::{format::RenderConfig, git};
+    use anyhow::{Context as _, Result};
+    use std::{ffi::OsString, fs, os::unix::fs::symlink, path::Path};
+
+    fn write_admin_entry(common: &Path, name: &str, target: &Path) -> Result<std::path::PathBuf> {
+        let admin_dir = common.join("worktrees").join(name);
+        fs::create_dir_all(&admin_dir)?;
+        fs::write(admin_dir.join("gitdir"), format!("{}\n", target.display()))?;
+        Ok(admin_dir)
+    }
+
+    #[test]
+    fn inspect_classifies_non_directory_admin_entry_and_parent_or_target_errors() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let common = dir.path().join("common");
+        let worktrees = common.join("worktrees");
+        fs::create_dir_all(&worktrees)?;
+
+        // Regular file in worktrees/ is not a regular directory.
+        fs::write(worktrees.join("a-file"), b"not a dir\n")?;
+
+        // Grandparent is a regular file -> symlink_metadata(parent) returns NotADirectory.
+        let grandparent_blocker = dir.path().join("grandparent-file");
+        fs::write(&grandparent_blocker, b"blocker\n")?;
+        write_admin_entry(
+            &common,
+            "b-parent-err",
+            &grandparent_blocker.join("child/gitdir"),
+        )?;
+
+        // Parent is a regular file -> symlink_metadata(parent) is Ok, symlink_metadata(target) returns NotADirectory.
+        let parent_blocker = dir.path().join("parent-file");
+        fs::write(&parent_blocker, b"blocker\n")?;
+        write_admin_entry(&common, "c-target-err", &parent_blocker.join("gitdir"))?;
+
+        // Parent directory exists, gitfile is missing -> ReachableInvalid (not InvalidAdminEntry).
+        let existing_parent = dir.path().join("existing-parent");
+        fs::create_dir(&existing_parent)?;
+        write_admin_entry(
+            &common,
+            "d-missing-gitfile",
+            &existing_parent.join("gitdir"),
+        )?;
+
+        let statuses = inspect_overlay_worktrees(&common)?;
+        assert_eq!(statuses.len(), 4);
+
+        match &statuses[0] {
+            OverlayWorktreeStatus::InvalidAdminEntry { id, reason } => {
+                assert_eq!(id, "a-file");
+                assert!(reason.contains("is not a regular directory"), "{reason}");
+            }
+            other => anyhow::bail!("expected InvalidAdminEntry for a-file, got {other:?}"),
+        }
+        match &statuses[1] {
+            OverlayWorktreeStatus::InvalidAdminEntry { id, reason } => {
+                assert_eq!(id, "b-parent-err");
+                assert!(
+                    reason.contains("cannot inspect parent directory"),
+                    "{reason}"
+                );
+            }
+            other => anyhow::bail!("expected InvalidAdminEntry for b-parent-err, got {other:?}"),
+        }
+        match &statuses[2] {
+            OverlayWorktreeStatus::InvalidAdminEntry { id, reason } => {
+                assert_eq!(id, "c-target-err");
+                assert!(reason.contains("cannot inspect gitfile"), "{reason}");
+            }
+            other => anyhow::bail!("expected InvalidAdminEntry for c-target-err, got {other:?}"),
+        }
+        match &statuses[3] {
+            OverlayWorktreeStatus::ReachableInvalid { id, reason } => {
+                assert_eq!(id, "d-missing-gitfile");
+                assert!(reason.contains("is missing while directory"), "{reason}");
+            }
+            other => {
+                anyhow::bail!("expected ReachableInvalid for d-missing-gitfile, got {other:?}")
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn read_lock_state_handles_regular_whitespace_symlink_and_directory_locks() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+
+        let unlocked = dir.path().join("unlocked");
+        fs::create_dir(&unlocked)?;
+        assert_eq!(read_lock_state(&unlocked)?, (false, None));
+
+        let with_reason = dir.path().join("with-reason");
+        fs::create_dir(&with_reason)?;
+        fs::write(with_reason.join("locked"), b"  offline \n")?;
+        assert_eq!(
+            read_lock_state(&with_reason)?,
+            (true, Some("offline".to_owned()))
+        );
+
+        let whitespace = dir.path().join("whitespace");
+        fs::create_dir(&whitespace)?;
+        fs::write(whitespace.join("locked"), b"   \n\t ")?;
+        assert_eq!(read_lock_state(&whitespace)?, (true, None));
+
+        let empty = dir.path().join("empty");
+        fs::create_dir(&empty)?;
+        fs::write(empty.join("locked"), b"")?;
+        assert_eq!(read_lock_state(&empty)?, (true, None));
+
+        let target_reason = dir.path().join("outside-reason");
+        fs::write(&target_reason, b"do not read\n")?;
+        let symlinked = dir.path().join("symlinked");
+        fs::create_dir(&symlinked)?;
+        symlink(&target_reason, symlinked.join("locked"))?;
+        assert_eq!(read_lock_state(&symlinked)?, (true, None));
+
+        let dir_lock = dir.path().join("dir-lock");
+        fs::create_dir_all(dir_lock.join("locked"))?;
+        assert_eq!(read_lock_state(&dir_lock)?, (true, None));
+        Ok(())
+    }
+
+    #[test]
+    fn is_broken_external_checkout_checks_manifest_nested_layout_and_core_worktree() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let base_worktree = dir.path().join("base");
+        let overgit_dir = base_worktree.join(".overgit");
+        fs::create_dir_all(&overgit_dir)?;
+        let admin_dir = dir.path().join("admin");
+        git::run(dir.path(), ["init", "--bare", &admin_dir.to_string_lossy()])?;
+
+        // 1. manifest.json present -> not broken.
+        fs::write(overgit_dir.join("manifest.json"), b"{}\n")?;
+        assert!(!is_broken_external_checkout(&admin_dir, &overgit_dir)?);
+        fs::remove_file(overgit_dir.join("manifest.json"))?;
+
+        // 2. core.worktree unset (exit code 1) -> broken.
+        assert!(is_broken_external_checkout(&admin_dir, &overgit_dir)?);
+
+        // 3. core.worktree pointing to base worktree (not overgit_dir) -> not broken.
+        git::checked(
+            git::command(&overgit_dir).env("GIT_DIR", &admin_dir).args([
+                "config",
+                "core.worktree",
+                &base_worktree.to_string_lossy(),
+            ]),
+            None,
+        )?;
+        assert!(!is_broken_external_checkout(&admin_dir, &overgit_dir)?);
+
+        // 4. .overgit/.overgit exists WITHOUT manifest.json and core.worktree -> base -> not broken.
+        let nested_dir = overgit_dir.join(".overgit");
+        fs::create_dir(&nested_dir)?;
+        assert!(!is_broken_external_checkout(&admin_dir, &overgit_dir)?);
+
+        // 5. .overgit/.overgit/manifest.json is a symlink -> not treated as nested manifest.
+        let outside_manifest = dir.path().join("outside-manifest.json");
+        fs::write(&outside_manifest, b"{}\n")?;
+        symlink(&outside_manifest, nested_dir.join("manifest.json"))?;
+        assert!(!is_broken_external_checkout(&admin_dir, &overgit_dir)?);
+        fs::remove_file(nested_dir.join("manifest.json"))?;
+
+        // 6. .overgit/.overgit/manifest.json is a regular file -> broken even if core.worktree -> base.
+        fs::write(nested_dir.join("manifest.json"), b"{}\n")?;
+        assert!(is_broken_external_checkout(&admin_dir, &overgit_dir)?);
+        fs::remove_dir_all(&nested_dir)?;
+
+        // 7. .overgit/.overgit is a symlink to a directory with manifest.json -> ignored.
+        let outside_nested = dir.path().join("outside-nested");
+        fs::create_dir(&outside_nested)?;
+        fs::write(outside_nested.join("manifest.json"), b"{}\n")?;
+        symlink(&outside_nested, &nested_dir)?;
+        assert!(!is_broken_external_checkout(&admin_dir, &overgit_dir)?);
+        fs::remove_file(&nested_dir)?;
+
+        // 8. core.worktree pointing directly to overgit_dir -> broken.
+        git::checked(
+            git::command(&overgit_dir).env("GIT_DIR", &admin_dir).args([
+                "config",
+                "core.worktree",
+                &overgit_dir.to_string_lossy(),
+            ]),
+            None,
+        )?;
+        assert!(is_broken_external_checkout(&admin_dir, &overgit_dir)?);
+        Ok(())
+    }
+
+    #[test]
+    fn verify_and_prune_refuse_changed_state_and_preserve_admin_dir() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let common = dir.path().join("common");
+        let missing_parent = dir.path().join("missing-wt/.overgit");
+        let target = missing_parent.join("gitdir");
+        let admin_dir = write_admin_entry(&common, "stale", &target)?;
+        let entry = StaleWorktree {
+            id: OsString::from("stale"),
+            admin_dir: admin_dir.clone(),
+            target: target.clone(),
+        };
+
+        // Baseline: genuinely stale and unlocked passes verification.
+        verify_still_stale_unlocked(&entry)?;
+
+        // 1. Entry became locked -> Err, admin_dir preserved.
+        fs::write(admin_dir.join("locked"), b"busy\n")?;
+        let err = prune_stale_unlocked(&common, std::slice::from_ref(&entry))
+            .err()
+            .context("expected locked entry to fail")?;
+        assert!(err.to_string().contains("became locked"), "{err:#}");
+        assert!(admin_dir.exists());
+        fs::remove_file(admin_dir.join("locked"))?;
+
+        // 2. gitdir target changed -> Err, admin_dir preserved.
+        let other_target = dir.path().join("other-wt/.overgit/gitdir");
+        fs::write(
+            admin_dir.join("gitdir"),
+            format!("{}\n", other_target.display()),
+        )?;
+        let err = prune_stale_unlocked(&common, std::slice::from_ref(&entry))
+            .err()
+            .context("expected changed target to fail")?;
+        assert!(err.to_string().contains("changed target"), "{err:#}");
+        assert!(admin_dir.exists());
+        fs::write(admin_dir.join("gitdir"), format!("{}\n", target.display()))?;
+
+        // 3. Parent directory reappeared without gitfile -> Err, admin_dir preserved.
+        fs::create_dir_all(&missing_parent)?;
+        let err = prune_stale_unlocked(&common, std::slice::from_ref(&entry))
+            .err()
+            .context("expected reappeared parent to fail")?;
+        assert!(
+            err.to_string().contains("parent directory")
+                && err.to_string().contains("still exists"),
+            "{err:#}"
+        );
+        assert!(admin_dir.exists());
+
+        // 4. Target gitfile reappeared -> Err, admin_dir preserved.
+        fs::write(&target, b"gitdir: /somewhere\n")?;
+        let err = prune_stale_unlocked(&common, std::slice::from_ref(&entry))
+            .err()
+            .context("expected reappeared target to fail")?;
+        assert!(err.to_string().contains("is now reachable"), "{err:#}");
+        assert!(admin_dir.exists());
+        fs::remove_dir_all(dir.path().join("missing-wt"))?;
+
+        // 5. Parent non-NotFound error (grandparent is a regular file) -> Err, admin_dir preserved.
+        let grandparent = dir.path().join("missing-wt");
+        fs::write(&grandparent, b"file\n")?;
+        let err = prune_stale_unlocked(&common, std::slice::from_ref(&entry))
+            .err()
+            .context("expected parent inspection error to fail")?;
+        assert!(
+            err.to_string().contains("cannot verify parent directory"),
+            "{err:#}"
+        );
+        assert!(admin_dir.exists());
+        fs::remove_file(&grandparent)?;
+
+        // 6. Target non-NotFound error (parent is a regular file) -> Err, admin_dir preserved.
+        fs::create_dir_all(&grandparent)?;
+        fs::write(&missing_parent, b"file\n")?;
+        let err = prune_stale_unlocked(&common, std::slice::from_ref(&entry))
+            .err()
+            .context("expected target inspection error to fail")?;
+        assert!(err.to_string().contains("cannot verify target"), "{err:#}");
+        assert!(admin_dir.exists());
+        fs::remove_dir_all(&grandparent)?;
+
+        // 7. Admin entry replaced by a regular file -> Err, preserved.
+        let file_admin = common.join("worktrees/not-dir");
+        fs::write(&file_admin, b"file\n")?;
+        let file_entry = StaleWorktree {
+            id: OsString::from("not-dir"),
+            admin_dir: file_admin.clone(),
+            target: target.clone(),
+        };
+        let err = verify_still_stale_unlocked(&file_entry)
+            .err()
+            .context("expected non-dir admin entry to fail")?;
+        assert!(
+            err.to_string().contains("no longer a regular directory"),
+            "{err:#}"
+        );
+        assert!(file_admin.exists());
+        fs::remove_file(&file_admin)?;
+
+        // 8. Clean stale entry is pruned and empty worktrees/ directory is removed.
+        let pruned = prune_stale_unlocked(&common, std::slice::from_ref(&entry))?;
+        assert_eq!(pruned, vec![OsString::from("stale")]);
+        assert!(!admin_dir.exists());
+        assert!(!common.join("worktrees").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn render_locked_entries_separates_multiple_entries_without_leading_blank_line() -> Result<()> {
+        let cfg = RenderConfig {
+            width: 120,
+            color: false,
+        };
+
+        let mut single = Vec::new();
+        render_locked_entries(
+            &mut single,
+            cfg,
+            &[(OsString::from("wt-a"), Some("offline".to_owned()))],
+        )?;
+        let single_text = String::from_utf8(single)?;
+        assert!(!single_text.starts_with('\n'), "{single_text:?}");
+        assert!(!single_text.contains("\n\n"), "{single_text:?}");
+        assert!(
+            single_text.contains(
+                "skipped: locked overlay worktree \"wt-a\": offline; unlock it before pruning\n"
+            ),
+            "{single_text:?}"
+        );
+
+        let mut pair = Vec::new();
+        render_locked_entries(
+            &mut pair,
+            cfg,
+            &[
+                (OsString::from("wt-a"), Some("offline".to_owned())),
+                (OsString::from("wt-b"), None),
+            ],
+        )?;
+        let pair_text = String::from_utf8(pair)?;
+        assert!(!pair_text.starts_with('\n'), "{pair_text:?}");
+        let blocks: Vec<&str> = pair_text.split("\n\n").collect();
+        assert_eq!(blocks.len(), 2, "{pair_text:?}");
+        assert!(blocks[0].contains("\"wt-a\": offline;"), "{pair_text:?}");
+        assert!(
+            blocks[1].contains("\"wt-b\": unlock it before pruning"),
+            "{pair_text:?}"
+        );
+        Ok(())
+    }
 }

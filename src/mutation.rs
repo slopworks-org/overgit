@@ -413,3 +413,157 @@ pub fn restore_shared_indexes<'a>(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{GitIndexLock, recover, recover_work};
+    use crate::{bootstrap, git, model::Snapshot, repo::Repo};
+    use anyhow::Result;
+    use std::{
+        collections::BTreeMap, fs, os::unix::fs::PermissionsExt as _, path::PathBuf,
+        process::Command,
+    };
+
+    fn test_repo() -> Result<(tempfile::TempDir, Repo)> {
+        let dir = tempfile::tempdir()?;
+        let root = dir.path();
+        git::run(root, ["init", "-b", "main"])?;
+        git::run(root, ["config", "user.name", "Test"])?;
+        git::run(root, ["config", "user.email", "test@example.com"])?;
+        git::run(root, ["commit", "--allow-empty", "-m", "init"])?;
+        bootstrap::init(root, None, "main")?;
+        let repo = Repo::discover(root)?;
+        Ok((dir, repo))
+    }
+
+    #[test]
+    fn recover_invalidates_repo_caches_on_drop() -> Result<()> {
+        let (_dir, repo) = test_repo()?;
+        git::checked(
+            repo.base_cmd().args(["config", "test.cache", "before"]),
+            None,
+        )?;
+        git::checked(
+            repo.overlay_cmd().args(["config", "test.cache", "before"]),
+            None,
+        )?;
+        repo.invalidate_all();
+        assert_eq!(repo.config_get(false, "test.cache")?, Some("before".into()));
+        assert_eq!(repo.config_get(true, "test.cache")?, Some("before".into()));
+        let index_before = repo.cached_base_index()?;
+
+        // Mutate underlying Git state directly so Repo's cached values go stale.
+        git::checked(
+            repo.base_cmd().args(["config", "test.cache", "after"]),
+            None,
+        )?;
+        git::checked(
+            repo.overlay_cmd().args(["config", "test.cache", "after"]),
+            None,
+        )?;
+        fs::write(repo.root.join("extra"), b"extra\n")?;
+        git::checked(repo.base_cmd().args(["add", "extra"]), None)?;
+
+        assert!(recover(&repo).is_err());
+        assert_eq!(repo.config_get(false, "test.cache")?, Some("after".into()));
+        assert_eq!(repo.config_get(true, "test.cache")?, Some("after".into()));
+        assert_ne!(&*repo.cached_base_index()?, &*index_before);
+        Ok(())
+    }
+
+    #[test]
+    fn recover_work_restores_gitignore_before_sibling_files() -> Result<()> {
+        let (_dir, repo) = test_repo()?;
+        fs::create_dir_all(repo.root.join("a/blocked/child"))?;
+        fs::create_dir_all(repo.root.join("z"))?;
+        let work = BTreeMap::from([
+            (
+                "a/blocked".to_owned(),
+                Some(Snapshot::regular(b"blocked\n".to_vec())),
+            ),
+            (
+                "z/.gitignore".to_owned(),
+                Some(Snapshot::regular(b"ignored\n".to_vec())),
+            ),
+        ]);
+        assert!(recover_work(&repo, &work, &BTreeMap::new()).is_err());
+        assert_eq!(fs::read(repo.root.join("z/.gitignore"))?, b"ignored\n");
+        Ok(())
+    }
+
+    #[test]
+    fn recover_work_skips_only_absent_invalid_filename_errors() -> Result<()> {
+        let (_dir, repo) = test_repo()?;
+        let long_name = "a".repeat(300);
+
+        // Absent legacy entry with InvalidFilename is skipped while valid entries recover.
+        let absent_long = BTreeMap::from([
+            (long_name.clone(), None),
+            (
+                "ok".to_owned(),
+                Some(Snapshot::regular(b"restored\n".to_vec())),
+            ),
+        ]);
+        recover_work(&repo, &absent_long, &BTreeMap::new())?;
+        assert_eq!(fs::read(repo.root.join("ok"))?, b"restored\n");
+
+        // Present entry with InvalidFilename must fail rather than being skipped.
+        let present_long =
+            BTreeMap::from([(long_name, Some(Snapshot::regular(b"must-fail\n".to_vec())))]);
+        assert!(recover_work(&repo, &present_long, &BTreeMap::new()).is_err());
+
+        // Absent entry with a non-InvalidFilename error must also fail.
+        fs::write(repo.root.join("blocker"), b"file\n")?;
+        let blocked_absent = BTreeMap::from([("blocker/child".to_owned(), None)]);
+        assert!(recover_work(&repo, &blocked_absent, &BTreeMap::new()).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn recover_work_propagates_non_empty_unrelated_remove_dir_errors() -> Result<()> {
+        struct RestoreMode(PathBuf);
+        impl Drop for RestoreMode {
+            fn drop(&mut self) {
+                drop(fs::set_permissions(
+                    &self.0,
+                    fs::Permissions::from_mode(0o755),
+                ));
+            }
+        }
+        let uid = Command::new("id").arg("-u").output()?;
+        if String::from_utf8_lossy(&uid.stdout).trim() == "0" {
+            return Ok(());
+        }
+        let (_dir, repo) = test_repo()?;
+        let parent = repo.root.join("parent");
+        let child = parent.join("child");
+        fs::create_dir_all(&child)?;
+
+        fs::set_permissions(&parent, fs::Permissions::from_mode(0o555))?;
+        let _restore = RestoreMode(parent);
+
+        let work = BTreeMap::from([("parent/child/removed".to_owned(), None)]);
+        let directories = BTreeMap::from([("parent/child".to_owned(), false)]);
+        assert!(recover_work(&repo, &work, &directories).is_err());
+        assert!(child.is_dir());
+        Ok(())
+    }
+
+    #[test]
+    fn clear_stale_removes_only_matching_witness_inode() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let index = dir.path().join("index");
+        let witness = dir.path().join("overgit-index-guard");
+        let lock = dir.path().join("index.lock");
+
+        fs::write(&witness, b"")?;
+        fs::hard_link(&witness, &lock)?;
+        GitIndexLock::clear_stale(&index)?;
+        assert!(!lock.exists());
+
+        fs::write(&lock, b"foreign")?;
+        GitIndexLock::clear_stale(&index)?;
+        assert_eq!(fs::read(&lock)?, b"foreign");
+        Ok(())
+    }
+}

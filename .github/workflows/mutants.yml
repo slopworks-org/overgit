@@ -1,19 +1,28 @@
 name: Mutation tests
 
 on:
+  workflow_dispatch:
+    inputs:
+      files:
+        description: "Space-separated Rust files under src/ to test (defaults to core modules)"
+        required: false
+        default: "src/commit.rs src/git.rs src/mutation.rs src/worktree.rs"
+        type: string
   pull_request:
     branches: [main]
+    types: [labeled]
 
 concurrency:
-  group: mutants-${{ github.event.pull_request.number }}
+  group: mutants-${{ github.event.pull_request.number || github.ref_name }}
   cancel-in-progress: true
 
 permissions:
   contents: read
 
 jobs:
-  mutants-diff:
-    name: Mutation diff
+  mutants:
+    name: Mutation tests
+    if: github.event_name == 'workflow_dispatch' || github.event.label.name == 'mutants'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
@@ -21,35 +30,80 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Check for Rust source changes
-        id: diff
+      - name: Determine mutation scope
+        id: scope
         env:
+          EVENT_NAME: ${{ github.event_name }}
           BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          INPUT_FILES: ${{ inputs.files }}
         run: |
-          merge_base="$(git merge-base "$BASE_SHA" HEAD)"
-          changed="$(git diff --name-only --diff-filter=d "$merge_base" HEAD -- ':(glob)src/**/*.rs')"
-          if [ -n "$changed" ]; then
-            echo "has_rust_changes=true" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            merge_base="$(git merge-base "$BASE_SHA" HEAD)"
+            changed="$(git diff --name-only --diff-filter=d "$merge_base" HEAD -- ':(glob)src/**/*.rs')"
+            if [ -n "$changed" ]; then
+              echo "should_run=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "should_run=false" >> "$GITHUB_OUTPUT"
+              echo "No Rust source files changed under \`src/\`; skipped mutation testing." >> "$GITHUB_STEP_SUMMARY"
+            fi
           else
-            echo "has_rust_changes=false" >> "$GITHUB_OUTPUT"
-            echo "No Rust source files changed under \`src/\`; skipped mutation testing." >> "$GITHUB_STEP_SUMMARY"
+            files="${INPUT_FILES:-src/commit.rs src/git.rs src/mutation.rs src/worktree.rs}"
+            read -ra selected <<< "$files"
+            if [ "${#selected[@]}" -eq 0 ]; then
+              echo "No target files specified." >&2
+              exit 1
+            fi
+            for f in "${selected[@]}"; do
+              case "$f" in
+                *..*)
+                  echo "Invalid file path '$f': path traversal is not allowed" >&2
+                  exit 1
+                  ;;
+                src/*.rs) ;;
+                *)
+                  echo "Invalid file path '$f': must match src/*.rs" >&2
+                  exit 1
+                  ;;
+              esac
+              if [ ! -f "$f" ]; then
+                echo "Target file not found: $f" >&2
+                exit 1
+              fi
+            done
+            echo "should_run=true" >> "$GITHUB_OUTPUT"
           fi
 
       - uses: jdx/mise-action@138657d3802327733c2c415677eb495ff96a46ca # v5.6.0
-        if: steps.diff.outputs.has_rust_changes == 'true'
+        if: steps.scope.outputs.should_run == 'true'
         with:
           version: 2026.9.15
 
-      - name: Run mutation tests on PR diff
-        if: steps.diff.outputs.has_rust_changes == 'true'
+      - name: Run mutation tests
+        if: steps.scope.outputs.should_run == 'true'
         env:
           CARGO_INCREMENTAL: "1"
           GITHUB_TOKEN: ${{ github.token }}
+          NEXTEST_TEST_THREADS: "2"
+          EVENT_NAME: ${{ github.event_name }}
           MUTANTS_BASE: ${{ github.event.pull_request.base.sha }}
+          INPUT_FILES: ${{ inputs.files }}
         run: |
           set +e
-          mise run mutants-diff -- --annotations=github --no-times
-          status=$?
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            summary_label="PR diff"
+            mise run mutants-diff -- -j 2 --annotations=github --no-times
+            status=$?
+          else
+            summary_label="manual"
+            files="${INPUT_FILES:-src/commit.rs src/git.rs src/mutation.rs src/worktree.rs}"
+            read -ra selected <<< "$files"
+            file_args=()
+            for f in "${selected[@]}"; do
+              file_args+=(--file "$f")
+            done
+            mise run mutants -- "${file_args[@]}" -j 2 --annotations=github --no-times
+            status=$?
+          fi
           set -e
 
           out_dir="target/mutants/mutants.out"
@@ -63,7 +117,7 @@ jobs:
             unviable="$(count_lines "$out_dir/unviable.txt")"
 
             {
-              echo "### Mutation test summary (PR diff)"
+              echo "### Mutation test summary ($summary_label)"
               echo ""
               echo "| Outcome | Count |"
               echo "| --- | ---: |"
@@ -87,7 +141,7 @@ jobs:
               fi
             } >> "$GITHUB_STEP_SUMMARY"
           elif [ "$status" -eq 0 ]; then
-            echo "No testable mutants found in changed Rust files." >> "$GITHUB_STEP_SUMMARY"
+            echo "No testable mutants found in selected Rust files." >> "$GITHUB_STEP_SUMMARY"
           fi
 
           # Exit codes: 0 = all caught, 2 = missed mutants, 3 = timeouts.
@@ -98,7 +152,7 @@ jobs:
           esac
 
       - name: Upload mutation test results
-        if: always() && steps.diff.outputs.has_rust_changes == 'true'
+        if: always() && steps.scope.outputs.should_run == 'true'
         uses: actions/upload-artifact@v7
         with:
           name: mutants-out

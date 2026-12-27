@@ -265,26 +265,12 @@ fn merge(
     } else {
         ours.mode.clone()
     };
-    let directory = tempfile::tempdir()?;
-    let files = ["ours", "base", "upstream"].map(|name| directory.path().join(name));
-    for (path, snapshot) in files.iter().zip([ours, base, theirs]) {
-        fs::write(path, &snapshot.data)?;
-    }
-    let mut command = git::command(&repo.root);
-    command.args([
-        "merge-file",
-        "-p",
-        "-L",
-        "overlay",
-        "-L",
-        "fork point",
-        "-L",
-        "base",
-    ]);
-    if style != "merge" {
-        command.arg(format!("--{style}"));
-    }
-    let output = git::output(command.args(files), None)?;
+    let output = git::merge_file(
+        git::command(&repo.root),
+        ["overlay", "fork point", "base"],
+        [&ours.data, &base.data, &theirs.data],
+        Some(style),
+    )?;
     let code = output
         .status
         .code()
@@ -838,15 +824,6 @@ fn abort_inner(repo: &Repo, announce: bool) -> Result<i32> {
     Ok(0)
 }
 
-fn markers_remain(data: &[u8]) -> bool {
-    data.split(|byte| *byte == b'\n').any(|line| {
-        [b"<<<<<<<", b"=======", b">>>>>>>"].iter().any(|marker| {
-            line.starts_with(*marker)
-                && (line.len() == 7 || line.get(7).is_some_and(u8::is_ascii_whitespace))
-        })
-    })
-}
-
 fn valid_decision(pending: &Pending, decision: Option<&str>) -> bool {
     match decision {
         None => matches!(pending.situation, Situation::Conflict),
@@ -870,7 +847,7 @@ fn resolved(
         None => {
             let work = repo.work(path)?.context("resolved file is missing")?;
             ensure!(
-                force || !markers_remain(&work.data),
+                force || !git::markers_remain(&work.data),
                 "conflict markers remain at {path:?}; edit them or use --force"
             );
             Ok((Some(work), None))
@@ -953,14 +930,6 @@ fn report_still_pending(path: &str, situation: &Situation) {
             crate::say!("still pending {shown}");
         }
     }
-}
-
-fn format_path_list(paths: &[String]) -> String {
-    paths
-        .iter()
-        .map(|p| crate::format::display_path(p).into_owned())
-        .collect::<Vec<_>>()
-        .join(", ")
 }
 
 fn resolved_entry(decision: Option<&str>, pending: &Pending) -> Entry {
@@ -1059,7 +1028,7 @@ pub fn resolve(repo: &Repo, paths: &[String], decision: Option<&str>, force: boo
         finish(repo)?;
         crate::say!(
             "resolved {}; sync complete",
-            format_path_list(&resolved_clean)
+            crate::format::format_path_list(&resolved_clean)
         );
         Ok(0)
     } else {
@@ -1072,7 +1041,7 @@ pub fn resolve(repo: &Repo, paths: &[String], decision: Option<&str>, force: boo
             };
             crate::say!(
                 "resolved {} ({remaining} {noun} remaining)",
-                format_path_list(&resolved_clean)
+                crate::format::format_path_list(&resolved_clean)
             );
         }
         Ok(3)

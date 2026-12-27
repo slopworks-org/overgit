@@ -5,7 +5,6 @@ mod doctor;
 mod format;
 mod git;
 mod inspect;
-mod inspection;
 mod model;
 mod mutation;
 mod ops;

@@ -2,10 +2,7 @@ use crate::{
     git,
     model::{MANIFEST, Manifest},
     ops,
-    repo::{
-        LEGACY_OVERLAY_GIT_DIR, OVERLAY_GIT_DIR, Repo, atomic_write, ensure_not_symlink,
-        read_gitfile_target,
-    },
+    repo::{OVERLAY_GIT_DIR, Repo, atomic_write, ensure_not_symlink, read_gitfile_target},
 };
 use anyhow::{Context as _, Result, ensure};
 use std::{
@@ -98,22 +95,25 @@ pub fn configure(repo: &Repo) -> Result<()> {
             _ => {}
         }
     }
-    let mut modified = false;
-    if local.get(b"core.bare".as_slice()).map(Vec::as_slice) != Some(b"false") {
-        repo.overlay(["config", "core.bare", "false"])?;
-        modified = true;
-    }
-    if local
-        .get(b"extensions.worktreeconfig".as_slice())
-        .map(Vec::as_slice)
-        != Some(b"true")
-    {
-        repo.overlay(["config", "extensions.worktreeConfig", "true"])?;
-        modified = true;
+    for (key_lower, key, val) in [
+        (b"core.bare".as_slice(), "core.bare", "false"),
+        (
+            b"extensions.worktreeconfig",
+            "extensions.worktreeConfig",
+            "true",
+        ),
+        (
+            b"status.showuntrackedfiles",
+            "status.showUntrackedFiles",
+            "no",
+        ),
+    ] {
+        if local.get(key_lower).map(Vec::as_slice) != Some(val.as_bytes()) {
+            repo.overlay(["config", key, val])?;
+        }
     }
     if wt.get(b"core.worktree".as_slice()).map(Vec::as_slice) != Some(worktree.as_bytes()) {
         repo.overlay(["config", "--worktree", "core.worktree", worktree])?;
-        modified = true;
     }
     // core.worktree is per checkout, never shared with linked overlay worktrees.
     if local.contains_key(b"core.worktree".as_slice()) {
@@ -126,18 +126,6 @@ pub fn configure(repo: &Repo) -> Result<()> {
             result.status.success() || result.status.code() == Some(5),
             "cannot remove shared overlay core.worktree"
         );
-        modified = true;
-    }
-    if local
-        .get(b"status.showuntrackedfiles".as_slice())
-        .map(Vec::as_slice)
-        != Some(b"no")
-    {
-        repo.overlay(["config", "status.showUntrackedFiles", "no"])?;
-        modified = true;
-    }
-    if modified {
-        repo.invalidate_overlay();
     }
     if let Some((path, content)) = overlay_excludes(repo)? {
         atomic_write(&path, &content)?;
@@ -286,91 +274,43 @@ fn gitfile_target_if_valid(path: &Path) -> Result<Option<PathBuf>> {
     Ok(Some(resolved))
 }
 
-fn has_git_object_and_ref_dirs(dir: &Path) -> Result<bool> {
-    let Some(meta) = crate::repo::optional(fs::symlink_metadata(dir))? else {
-        return Ok(false);
-    };
-    ensure!(
-        !meta.file_type().is_symlink(),
-        "refusing symlink at {}",
-        dir.display()
-    );
-    if !meta.is_dir() {
-        return Ok(false);
-    }
-    let objects = dir.join("objects");
-    let Some(objects_meta) = crate::repo::optional(fs::symlink_metadata(&objects))? else {
-        return Ok(false);
-    };
-    ensure!(
-        !objects_meta.file_type().is_symlink(),
-        "refusing symlink at {}",
-        objects.display()
-    );
-    if !objects_meta.is_dir() {
-        return Ok(false);
-    }
-    let mut has_refs = false;
-    for name in ["refs", "reftable"] {
-        let entry = dir.join(name);
-        if let Some(entry_meta) = crate::repo::optional(fs::symlink_metadata(&entry))? {
-            ensure!(
-                !entry_meta.file_type().is_symlink(),
-                "refusing symlink at {}",
-                entry.display()
-            );
-            has_refs |= entry_meta.is_dir();
-        }
-    }
-    Ok(has_refs)
-}
-
-fn is_git_dir(path: &Path) -> Result<bool> {
+fn non_symlink_meta(path: &Path) -> Result<Option<fs::Metadata>> {
     let Some(meta) = crate::repo::optional(fs::symlink_metadata(path))? else {
-        return Ok(false);
+        return Ok(None);
     };
     ensure!(
         !meta.file_type().is_symlink(),
         "refusing symlink at {}",
         path.display()
     );
-    if !meta.is_dir() {
+    Ok(Some(meta))
+}
+
+fn has_git_object_and_ref_dirs(dir: &Path) -> Result<bool> {
+    if !non_symlink_meta(dir)?.is_some_and(|m| m.is_dir())
+        || !non_symlink_meta(&dir.join("objects"))?.is_some_and(|m| m.is_dir())
+    {
         return Ok(false);
     }
-    let head = path.join("HEAD");
-    let Some(head_meta) = crate::repo::optional(fs::symlink_metadata(&head))? else {
-        return Ok(false);
-    };
-    ensure!(
-        !head_meta.file_type().is_symlink(),
-        "refusing symlink at {}",
-        head.display()
-    );
-    if !head_meta.is_file() {
+    let mut has_refs = false;
+    for name in ["refs", "reftable"] {
+        has_refs |= non_symlink_meta(&dir.join(name))?.is_some_and(|m| m.is_dir());
+    }
+    Ok(has_refs)
+}
+
+fn is_git_dir(path: &Path) -> Result<bool> {
+    if !non_symlink_meta(path)?.is_some_and(|m| m.is_dir())
+        || !non_symlink_meta(&path.join("HEAD"))?.is_some_and(|m| m.is_file())
+    {
         return Ok(false);
     }
-    let commondir = path.join("commondir");
-    if let Some(commondir_meta) = crate::repo::optional(fs::symlink_metadata(&commondir))? {
-        ensure!(
-            !commondir_meta.file_type().is_symlink(),
-            "refusing symlink at {}",
-            commondir.display()
-        );
-        if commondir_meta.is_file() {
-            let bytes = fs::read(&commondir)?;
-            let raw = bytes.trim_ascii_end();
-            if !raw.is_empty() {
-                let target = Path::new(OsStr::from_bytes(raw));
-                let common = if target.is_absolute() {
-                    target.to_path_buf()
-                } else {
-                    path.join(target)
-                };
-                ensure_not_symlink(&common)?;
-                if has_git_object_and_ref_dirs(&common)? {
-                    return Ok(true);
-                }
-            }
+    if non_symlink_meta(&path.join("commondir"))?.is_some_and(|m| m.is_file())
+        && let Some(common) = crate::repo::read_commondir(path)?
+    {
+        ensure_not_symlink(&common)?;
+        if has_git_object_and_ref_dirs(&common)? {
+            return Ok(true);
         }
     }
     has_git_object_and_ref_dirs(path)
@@ -851,7 +791,7 @@ pub fn worktree_add(
 }
 
 fn relocate_worktree_gitfile(child: &Repo) -> Result<()> {
-    let legacy_gitfile = child.root.join(LEGACY_OVERLAY_GIT_DIR);
+    let legacy_gitfile = child.root.join(".overgit/.git");
     let preferred_gitfile = child.root.join(OVERLAY_GIT_DIR);
     let worktree_git_dir = read_gitfile_target(&legacy_gitfile)?;
     ensure!(
@@ -961,7 +901,6 @@ pub fn worktree_remove(repo: &Repo, path: &Path, force: bool) -> Result<i32> {
     cmd.args(["worktree", "remove"])
         .args(force.then_some("--force"));
     git::checked(cmd.arg("--").arg(&target), None)?;
-    repo.invalidate_base();
     repo.overlay(["worktree", "prune"])?;
     ops::excludes(repo)?;
     crate::say!(

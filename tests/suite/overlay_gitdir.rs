@@ -1,8 +1,7 @@
 #[cfg(test)]
 mod tests {
     use crate::support::{
-        OutputExt as _, Sandbox, assert_file, checked, cli, cli_code, clone_base, command, git_ok,
-        row, write,
+        OutputExt as _, Sandbox, assert_file, checked, cli, cli_code, command, git_ok, row, write,
     };
     use std::{
         fs,
@@ -29,45 +28,6 @@ mod tests {
             Path::new(toplevel.trim()).canonicalize().unwrap(),
             canonical
         );
-    }
-
-    fn convert_main_to_legacy(root: &Path) {
-        let preferred = root.join(".overgit/gitdir");
-        let legacy = root.join(".overgit/.git");
-        fs::rename(&preferred, &legacy).unwrap();
-    }
-
-    fn make_legacy_pair(sandbox: &Sandbox, linked_name: &str) -> PathBuf {
-        sandbox.commit_file("owned.txt", b"overlay content\n", "own");
-        let linked = sandbox.temporary.path().join(linked_name);
-        sandbox.run(&["worktree", "add", linked.to_str().unwrap(), "-b", "topic"]);
-        let child_preferred = linked.join(".overgit/gitdir");
-        let child_legacy = linked.join(".overgit/.git");
-        let raw_gitfile = fs::read_to_string(&child_preferred).unwrap();
-        let old_admin_dir = PathBuf::from(raw_gitfile.trim().strip_prefix("gitdir: ").unwrap());
-        let id = old_admin_dir.file_name().unwrap().to_owned();
-
-        // Move main from .overgit/gitdir -> .overgit/.git and child from .overgit/gitdir -> .overgit/.git.
-        convert_main_to_legacy(&sandbox.root);
-        let new_admin_dir = sandbox.root.join(".overgit/.git/worktrees").join(&id);
-        fs::rename(&child_preferred, &child_legacy).unwrap();
-        fs::write(
-            &child_legacy,
-            format!("gitdir: {}\n", new_admin_dir.display()),
-        )
-        .unwrap();
-        fs::write(
-            new_admin_dir.join("gitdir"),
-            format!("{}\n", child_legacy.canonicalize().unwrap().display()),
-        )
-        .unwrap();
-        // Reset info/exclude to old legacy pattern so doctor --fix also upgrades excludes.
-        fs::write(
-            sandbox.root.join(".overgit/.git/info/exclude"),
-            b"/.git\n/.overgit/.git/\n/.overgit/local/\n",
-        )
-        .unwrap();
-        linked
     }
 
     #[test]
@@ -153,35 +113,11 @@ mod tests {
     }
 
     #[test]
-    fn legacy_overlay_gitdir_remains_functional_for_normal_commands_and_hooks() {
-        let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
-        let linked = make_legacy_pair(&sandbox, "legacy-linked");
-
-        for root in [&sandbox.root, &linked] {
-            cli_code(root, "status", 0);
-            write(root, "extra.txt", b"legacy extra\n");
-            cli_code(root, "add extra.txt", 0);
-            cli_code(root, "commit -m 'legacy commit'", 0);
-            fs::remove_file(root.join("extra.txt")).unwrap();
-            cli_code(root, "attach", 0);
-            assert_file(root, "extra.txt", b"legacy extra\n");
-            cli_code(root, "base status --short", 0);
-            cli_code(root, "git rev-parse --git-dir", 0);
-        }
-
-        sandbox.run("hooks install");
-        fs::remove_file(sandbox.root.join("owned.txt")).unwrap();
-        git_ok(&sandbox.root, "checkout -b legacy-hook-test");
-        sandbox.assert_file("owned.txt", b"overlay content\n");
-    }
-
-    #[test]
-    fn doctor_fix_migrates_standalone_main_refreshes_stale_hooks_and_updates_excludes() {
+    fn doctor_fix_refreshes_stale_hooks_and_updates_excludes() {
         let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
         sandbox.commit_file("owned.txt", b"overlay\n", "own");
-        convert_main_to_legacy(&sandbox.root);
         fs::write(
-            sandbox.root.join(".overgit/.git/info/exclude"),
+            sandbox.root.join(".overgit/gitdir/info/exclude"),
             b"/.git\n/.overgit/.git/\n/.overgit/local/\n",
         )
         .unwrap();
@@ -198,13 +134,6 @@ mod tests {
         assert!(
             row(
                 &before,
-                &serde_json::json!({"code": "legacy-overlay-gitdir", "fixable": true})
-            )
-            .is_some()
-        );
-        assert!(
-            row(
-                &before,
                 &serde_json::json!({"code": "stale-managed-hooks", "fixable": true})
             )
             .is_some()
@@ -214,15 +143,12 @@ mod tests {
         assert!(fix_out.as_array().unwrap().is_empty());
 
         assert!(sandbox.root.join(".overgit/gitdir").is_dir());
-        assert!(!sandbox.root.join(".overgit/.git").exists());
-        assert_not_nested_git_repo(&sandbox.root);
         assert!(!sandbox.root.join(".git/hooks/post-merge").exists());
         assert!(!sandbox.root.join(".git/hooks/post-rewrite").exists());
 
         let refreshed_hook =
             fs::read_to_string(sandbox.root.join(".git/hooks/post-checkout")).unwrap();
         assert!(refreshed_hook.contains(".overgit/gitdir"));
-        assert!(refreshed_hook.contains(".overgit/.git"));
         assert!(refreshed_hook.contains("attach >/dev/null"));
         assert!(!refreshed_hook.contains("apply >/dev/null"));
         assert!(refreshed_hook.contains("echo user-body"));
@@ -230,209 +156,10 @@ mod tests {
         let exclude =
             fs::read_to_string(sandbox.root.join(".overgit/gitdir/info/exclude")).unwrap();
         assert!(exclude.contains("/.overgit/gitdir\n"));
-        assert!(exclude.contains("/.overgit/.git\n"));
 
-        // Verify the refreshed hook works after migration.
         fs::remove_file(sandbox.root.join("owned.txt")).unwrap();
-        git_ok(&sandbox.root, "checkout -b after-migrate");
+        git_ok(&sandbox.root, "checkout -b after-refresh");
         sandbox.assert_file("owned.txt", b"overlay\n");
-    }
-
-    #[test]
-    fn doctor_fix_migrates_main_and_linked_worktree_together() {
-        let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
-        let linked = make_legacy_pair(&sandbox, "linked-migrate");
-
-        sandbox.run("doctor --fix");
-        assert!(sandbox.root.join(".overgit/gitdir").is_dir());
-        assert!(!sandbox.root.join(".overgit/.git").exists());
-        assert!(linked.join(".overgit/gitdir").is_file());
-        assert!(!linked.join(".overgit/.git").exists());
-        assert_not_nested_git_repo(&sandbox.root);
-        assert_not_nested_git_repo(&linked);
-
-        cli_code(&linked, "doctor", 0);
-        cli_code(&linked, "status", 0);
-        write(&linked, "linked-file.txt", b"from linked\n");
-        cli_code(&linked, "add linked-file.txt", 0);
-        cli_code(&linked, "commit -m 'post-migrate linked'", 0);
-
-        let list = sandbox.run("worktree list").stdout_text().into_owned();
-        assert!(list.contains("linked-migrate"));
-        sandbox.run("git worktree prune");
-        assert!(
-            String::from_utf8(sandbox.overlay("worktree list"))
-                .unwrap()
-                .contains("linked-migrate/.overgit/gitdir")
-        );
-        sandbox.run(&["worktree", "remove", linked.to_str().unwrap()]);
-        assert!(!linked.exists());
-    }
-
-    #[test]
-    fn doctor_fix_auto_prunes_unlocked_stale_worktree_and_migrates_reachable_worktree() {
-        let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
-        let stale = make_legacy_pair(&sandbox, "deleted-linked");
-        let stale_admin_id = fs::read_to_string(stale.join(".overgit/.git"))
-            .unwrap()
-            .trim()
-            .strip_prefix("gitdir: ")
-            .unwrap()
-            .rsplit('/')
-            .next()
-            .unwrap()
-            .to_owned();
-
-        // Add a second reachable linked worktree using legacy .overgit/.git layout.
-        let reachable = sandbox.temporary.path().join("reachable-linked");
-        sandbox.run(&["worktree", "add", reachable.to_str().unwrap(), "-b", "keep"]);
-        let reach_preferred = reachable.join(".overgit/gitdir");
-        let reach_legacy = reachable.join(".overgit/.git");
-        let reach_admin_raw = fs::read_to_string(&reach_preferred).unwrap();
-        let reach_id = PathBuf::from(reach_admin_raw.trim().strip_prefix("gitdir: ").unwrap())
-            .file_name()
-            .unwrap()
-            .to_owned();
-        let reach_admin = sandbox.root.join(".overgit/.git/worktrees").join(&reach_id);
-        fs::rename(&reach_preferred, &reach_legacy).unwrap();
-        fs::write(
-            &reach_legacy,
-            format!("gitdir: {}\n", reach_admin.display()),
-        )
-        .unwrap();
-        fs::write(
-            reach_admin.join("gitdir"),
-            format!("{}\n", reach_legacy.canonicalize().unwrap().display()),
-        )
-        .unwrap();
-
-        // Delete the stale unlocked worktree directory.
-        fs::remove_dir_all(&stale).unwrap();
-
-        let before = sandbox.cli("doctor --porcelain", 4).json();
-        let finding = row(
-            &before,
-            &serde_json::json!({"code": "legacy-overlay-gitdir"}),
-        )
-        .unwrap();
-        assert_eq!(finding["fixable"], true, "{before}");
-        assert!(
-            finding["message"]
-                .as_str()
-                .unwrap()
-                .contains("stale unlocked worktree"),
-            "{finding}"
-        );
-
-        let fix_out = sandbox.run("doctor --fix").stdout_text().into_owned();
-        assert!(
-            fix_out.contains("fixed: pruned 1 stale overlay worktree"),
-            "{fix_out}"
-        );
-        assert!(
-            fix_out.contains("fixed: migrated .overgit/.git to .overgit/gitdir"),
-            "{fix_out}"
-        );
-        assert!(fix_out.contains("healthy"), "{fix_out}");
-
-        assert!(sandbox.root.join(".overgit/gitdir").is_dir());
-        assert!(!sandbox.root.join(".overgit/.git").exists());
-        assert!(
-            !sandbox
-                .root
-                .join(".overgit/gitdir/worktrees")
-                .join(&stale_admin_id)
-                .exists()
-        );
-        assert!(reachable.join(".overgit/gitdir").is_file());
-        assert!(!reachable.join(".overgit/.git").exists());
-        assert_not_nested_git_repo(&sandbox.root);
-        assert_not_nested_git_repo(&reachable);
-
-        cli_code(&reachable, "doctor", 0);
-        cli_code(&reachable, "status", 0);
-        assert_file(&reachable, "owned.txt", b"overlay content\n");
-    }
-
-    #[test]
-    fn doctor_fix_skips_main_migration_when_linked_worktree_is_locked_and_unreachable() {
-        let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
-        let linked = make_legacy_pair(&sandbox, "locked-linked");
-        let admin_id = PathBuf::from(
-            fs::read_to_string(linked.join(".overgit/.git"))
-                .unwrap()
-                .trim()
-                .strip_prefix("gitdir: ")
-                .unwrap(),
-        )
-        .file_name()
-        .unwrap()
-        .to_owned();
-        sandbox.run(&[
-            "git",
-            "worktree",
-            "lock",
-            "--reason",
-            "external drive",
-            linked.join(".overgit").to_str().unwrap(),
-        ]);
-        fs::remove_dir_all(&linked).unwrap();
-
-        let before = sandbox.cli("doctor --porcelain", 4).json();
-        let finding = row(
-            &before,
-            &serde_json::json!({"code": "legacy-overlay-gitdir"}),
-        )
-        .unwrap();
-        assert_eq!(finding["fixable"], false, "{before}");
-        let hint = finding["hint"].as_str().unwrap();
-        assert!(hint.contains("overgit git worktree unlock"), "{hint}");
-        assert!(hint.contains("overgit worktree prune"), "{hint}");
-
-        let after = sandbox.cli("doctor --fix --porcelain", 4).json();
-        assert!(
-            row(
-                &after,
-                &serde_json::json!({"code": "legacy-overlay-gitdir", "fixable": false})
-            )
-            .is_some()
-        );
-        assert!(sandbox.root.join(".overgit/.git").is_dir());
-        assert!(!sandbox.root.join(".overgit/gitdir").exists());
-        assert!(
-            sandbox
-                .root
-                .join(".overgit/.git/worktrees")
-                .join(&admin_id)
-                .join("locked")
-                .exists()
-        );
-    }
-
-    #[test]
-    fn doctor_fix_skips_main_migration_when_reachable_worktree_gitfile_is_invalid() {
-        let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
-        let linked = make_legacy_pair(&sandbox, "invalid-gitfile-linked");
-        fs::write(linked.join(".overgit/.git"), b"corrupt gitfile\n").unwrap();
-
-        let before = sandbox.cli("doctor --porcelain", 4).json();
-        let finding = row(
-            &before,
-            &serde_json::json!({"code": "legacy-overlay-gitdir"}),
-        )
-        .unwrap();
-        assert_eq!(finding["fixable"], false, "{before}");
-
-        let after = sandbox.cli("doctor --fix --porcelain", 4).json();
-        assert!(
-            row(
-                &after,
-                &serde_json::json!({"code": "legacy-overlay-gitdir", "fixable": false})
-            )
-            .is_some()
-        );
-        assert!(sandbox.root.join(".overgit/.git").is_dir());
-        assert!(!sandbox.root.join(".overgit/gitdir").exists());
     }
 
     #[test]
@@ -551,31 +278,9 @@ mod tests {
     }
 
     #[test]
-    fn doctor_fix_on_standalone_linked_worktree_updates_admin_gitdir_safely() {
-        let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
-        let linked = make_legacy_pair(&sandbox, "standalone-linked");
-
-        cli_code(&linked, "doctor --fix", 0);
-        assert!(linked.join(".overgit/gitdir").is_file());
-        assert!(!linked.join(".overgit/.git").exists());
-        assert!(sandbox.root.join(".overgit/.git").is_dir());
-        assert!(!sandbox.root.join(".overgit/gitdir").exists());
-        assert_not_nested_git_repo(&linked);
-
-        // Main remains valid and can later migrate cleanly too.
-        sandbox.run("status");
-        sandbox.run("doctor --fix");
-        assert!(sandbox.root.join(".overgit/gitdir").is_dir());
-        assert!(!sandbox.root.join(".overgit/.git").exists());
-        cli_code(&linked, "doctor", 0);
-        cli_code(&linked, "status", 0);
-    }
-
-    #[test]
     fn external_worktree_checkout_inside_overgit_is_diagnosed_and_never_clobbered() {
         let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
         sandbox.commit_file("owned.txt", b"overlay\n", "own");
-        convert_main_to_legacy(&sandbox.root);
 
         for no_checkout in [false, true] {
             let wt_name = if no_checkout {
@@ -596,7 +301,7 @@ mod tests {
             let ext_overgit = ext_wt.join(".overgit");
             args.extend(["-b", &ext_branch, ext_overgit.to_str().unwrap(), "HEAD"]);
             checked(
-                command("git", &sandbox.root.join(".overgit/.git")).args(&args),
+                command("git", &sandbox.root.join(".overgit/gitdir")).args(&args),
                 0,
             );
             assert!(!ext_wt.join(".overgit/manifest.json").exists());
@@ -610,7 +315,6 @@ mod tests {
             assert_eq!(finding["severity"], "warning");
             assert_eq!(finding["fixable"], false);
 
-            // Place a sentinel file under .overgit and run doctor --fix; nothing must be modified or migrated.
             let sentinel = ext_wt.join(".overgit/user-sentinel");
             fs::write(&sentinel, b"preserve me\n").unwrap();
             let fix_report = cli_code(&ext_wt, "doctor --fix --porcelain", 4).json();
@@ -631,7 +335,7 @@ mod tests {
                 vec!["attach"],
                 vec![
                     "clone",
-                    sandbox.root.join(".overgit/.git").to_str().unwrap(),
+                    sandbox.root.join(".overgit/gitdir").to_str().unwrap(),
                 ],
             ] {
                 let err = cli(&ext_wt, &failing_cmd);
@@ -643,7 +347,6 @@ mod tests {
                 );
             }
 
-            // Hook apply failure on base checkout also reports external worktree diagnostic.
             sandbox.run("hooks install");
             let hook_out = command("git", &ext_wt)
                 .args(["checkout", "-b", &format!("hook-{wt_name}")])
@@ -659,57 +362,24 @@ mod tests {
     }
 
     #[test]
-    fn conflicting_gitdir_and_legacy_dot_git_are_reported_and_both_preserved() {
+    fn symlinks_at_gitdir_are_rejected() {
         let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
-        sandbox.commit_file("owned.txt", b"overlay\n", "own");
-        let outside = sandbox.temporary.path().join("legacy-copy");
-        clone_base(sandbox.temporary.path(), &sandbox.root, &outside);
-        fs::rename(outside.join(".git"), sandbox.root.join(".overgit/.git")).unwrap();
+        let outside = sandbox.temporary.path().join("outside-gitdir");
+        fs::create_dir(&outside).unwrap();
+        fs::write(outside.join("sentinel"), b"untouched\n").unwrap();
+        let target = sandbox.root.join(".overgit/gitdir");
+        fs::remove_dir_all(&target).unwrap();
+        symlink(&outside, &target).unwrap();
 
-        let report = sandbox.cli("doctor --porcelain", 4).json();
-        assert!(
-            row(
-                &report,
-                &serde_json::json!({"code": "overlay-gitdir-conflict"})
-            )
-            .is_some()
-        );
-
-        let after = sandbox.cli("doctor --fix --porcelain", 4).json();
-        assert!(
-            row(
-                &after,
-                &serde_json::json!({"code": "overlay-gitdir-conflict"})
-            )
-            .is_some()
-        );
-        assert!(sandbox.root.join(".overgit/gitdir").is_dir());
-        assert!(sandbox.root.join(".overgit/.git").is_dir());
-    }
-
-    #[test]
-    fn symlinks_at_gitdir_and_legacy_dot_git_are_rejected() {
-        for relative in [".overgit/gitdir", ".overgit/.git"] {
-            let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
-            let outside = sandbox.temporary.path().join("outside-gitdir");
-            fs::create_dir(&outside).unwrap();
-            fs::write(outside.join("sentinel"), b"untouched\n").unwrap();
-            let target = sandbox.root.join(relative);
-            if target.exists() {
-                fs::remove_dir_all(&target).unwrap();
-            }
-            symlink(&outside, &target).unwrap();
-
-            for args in ["status", "doctor", "doctor --fix"] {
-                let out = sandbox.cli(args, 1);
-                assert!(
-                    out.stderr_text().contains("symlink"),
-                    "{relative} {args}: {}",
-                    out.stderr_text()
-                );
-            }
-            assert_file(&outside, "sentinel", b"untouched\n");
+        for args in ["status", "doctor", "doctor --fix"] {
+            let out = sandbox.cli(args, 1);
+            assert!(
+                out.stderr_text().contains("symlink"),
+                "{args}: {}",
+                out.stderr_text()
+            );
         }
+        assert_file(&outside, "sentinel", b"untouched\n");
     }
 
     #[test]
@@ -843,101 +513,6 @@ mod tests {
         assert!(!git_ok(&sandbox.root, "stash list").is_empty());
         sandbox.run("base stash pop");
         assert_file(&sandbox.root, "base.txt", b"modified\n");
-    }
-
-    #[test]
-    fn doctor_fix_in_legacy_main_skips_migration_when_broken_external_worktree_attached() {
-        for no_checkout in [false, true] {
-            let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
-            sandbox.commit_file("owned.txt", b"overlay\n", "own");
-            convert_main_to_legacy(&sandbox.root);
-
-            let wt_name = if no_checkout {
-                "broken-ext-nocheckout"
-            } else {
-                "broken-ext"
-            };
-            let ext_wt = sandbox.temporary.path().join(wt_name);
-            git_ok(
-                &sandbox.root,
-                &["worktree", "add", ext_wt.to_str().unwrap(), "-b", wt_name],
-            );
-            let mut args = vec!["worktree", "add"];
-            if no_checkout {
-                args.push("--no-checkout");
-            }
-            let ext_overgit = ext_wt.join(".overgit");
-            args.extend(["-b", "ov-ext", ext_overgit.to_str().unwrap(), "HEAD"]);
-            checked(
-                command("git", &sandbox.root.join(".overgit/.git")).args(&args),
-                0,
-            );
-
-            let report = sandbox.cli("doctor --fix --porcelain", 4).json();
-            assert!(
-                row(
-                    &report,
-                    &serde_json::json!({"code": "legacy-overlay-gitdir", "fixable": false})
-                )
-                .is_some(),
-                "{report}"
-            );
-            assert!(sandbox.root.join(".overgit/.git").is_dir());
-            assert!(!sandbox.root.join(".overgit/gitdir").exists());
-            assert!(ext_overgit.join(".git").is_file());
-            assert!(!ext_overgit.join("gitdir").exists());
-        }
-    }
-
-    #[test]
-    fn doctor_fix_migrates_legacy_worktrees_with_relative_paths() {
-        for standalone_first in [false, true] {
-            let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
-            let linked = make_legacy_pair(&sandbox, "relative-linked");
-            let main_legacy = sandbox.root.join(".overgit/.git");
-            checked(
-                command("git", &main_legacy).args(["config", "worktree.useRelativePaths", "true"]),
-                0,
-            );
-            checked(
-                command("git", &main_legacy).args([
-                    "worktree",
-                    "repair",
-                    linked.join(".overgit").to_str().unwrap(),
-                ]),
-                0,
-            );
-            let wt_entries: Vec<_> = fs::read_dir(main_legacy.join("worktrees"))
-                .unwrap()
-                .map(|entry| entry.unwrap().path())
-                .collect();
-            assert_eq!(wt_entries.len(), 1);
-            let admin_gitdir = fs::read_to_string(wt_entries[0].join("gitdir")).unwrap();
-            assert!(
-                !Path::new(admin_gitdir.trim()).is_absolute(),
-                "expected relative admin gitdir, got {admin_gitdir:?}"
-            );
-
-            if standalone_first {
-                cli_code(&linked, "doctor --fix", 0);
-                assert!(linked.join(".overgit/gitdir").is_file());
-                assert!(!linked.join(".overgit/.git").exists());
-            }
-
-            sandbox.run("doctor --fix");
-            assert!(sandbox.root.join(".overgit/gitdir").is_dir());
-            assert!(!sandbox.root.join(".overgit/.git").exists());
-            assert!(linked.join(".overgit/gitdir").is_file());
-            assert!(!linked.join(".overgit/.git").exists());
-            assert_not_nested_git_repo(&sandbox.root);
-            assert_not_nested_git_repo(&linked);
-
-            cli_code(&linked, "doctor", 0);
-            cli_code(&linked, "status", 0);
-            write(&linked, "rel.txt", b"relative\n");
-            cli_code(&linked, "add rel.txt", 0);
-            cli_code(&linked, "commit -m 'relative migrated'", 0);
-        }
     }
 
     #[test]
@@ -1075,20 +650,12 @@ mod tests {
     }
 
     #[test]
-    fn symlinked_locked_file_prevents_pruning_in_prune_and_doctor_fix() {
+    fn symlinked_locked_file_prevents_pruning() {
         let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
-        let linked = make_legacy_pair(&sandbox, "dangling-lock");
-        let admin_id = PathBuf::from(
-            fs::read_to_string(linked.join(".overgit/.git"))
-                .unwrap()
-                .trim()
-                .strip_prefix("gitdir: ")
-                .unwrap(),
-        )
-        .file_name()
-        .unwrap()
-        .to_owned();
-        let admin_dir = sandbox.root.join(".overgit/.git/worktrees").join(&admin_id);
+        sandbox.commit_file("owned.txt", b"overlay content\n", "own");
+        let linked = sandbox.temporary.path().join("dangling-lock");
+        sandbox.run(&["worktree", "add", linked.to_str().unwrap(), "-b", "topic"]);
+        let admin_dir = read_linked_admin_dir(&linked);
         symlink("/does/not/exist/lock", admin_dir.join("locked")).unwrap();
         fs::remove_dir_all(&linked).unwrap();
 
@@ -1104,36 +671,15 @@ mod tests {
                 .file_type()
                 .is_symlink()
         );
-
-        let doctor = sandbox.cli("doctor --fix --porcelain", 4).json();
-        assert!(
-            row(
-                &doctor,
-                &serde_json::json!({"code": "legacy-overlay-gitdir", "fixable": false})
-            )
-            .is_some(),
-            "{doctor}"
-        );
-        assert!(sandbox.root.join(".overgit/.git").is_dir());
-        assert!(admin_dir.exists());
     }
 
     #[test]
-    fn worktree_prune_and_doctor_never_prune_on_non_not_found_target_error() {
+    fn worktree_prune_never_prunes_on_non_not_found_target_error() {
         let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
-        let linked = make_legacy_pair(&sandbox, "not-a-dir-linked");
-        let admin_id = PathBuf::from(
-            fs::read_to_string(linked.join(".overgit/.git"))
-                .unwrap()
-                .trim()
-                .strip_prefix("gitdir: ")
-                .unwrap(),
-        )
-        .file_name()
-        .unwrap()
-        .to_owned();
-        let admin_dir = sandbox.root.join(".overgit/.git/worktrees").join(&admin_id);
-        // Replace the linked worktree directory with a regular file so stat("<linked>/.overgit/.git") returns NotADirectory.
+        sandbox.commit_file("owned.txt", b"overlay content\n", "own");
+        let linked = sandbox.temporary.path().join("not-a-dir-linked");
+        sandbox.run(&["worktree", "add", linked.to_str().unwrap(), "-b", "topic"]);
+        let admin_dir = read_linked_admin_dir(&linked);
         fs::remove_dir_all(&linked).unwrap();
         fs::write(&linked, b"regular file blocking path\n").unwrap();
 
@@ -1142,18 +688,6 @@ mod tests {
             prune_out.contains("no stale overlay worktrees to prune"),
             "{prune_out}"
         );
-        assert!(admin_dir.exists());
-
-        let doctor = sandbox.cli("doctor --fix --porcelain", 4).json();
-        assert!(
-            row(
-                &doctor,
-                &serde_json::json!({"code": "legacy-overlay-gitdir", "fixable": false})
-            )
-            .is_some(),
-            "{doctor}"
-        );
-        assert!(sandbox.root.join(".overgit/.git").is_dir());
         assert!(admin_dir.exists());
     }
 
@@ -1209,22 +743,13 @@ mod tests {
     }
 
     #[test]
-    fn legacy_worktree_with_remaining_overgit_dir_is_never_auto_pruned() {
+    fn worktree_with_remaining_overgit_dir_is_never_pruned() {
         let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
-        let linked = make_legacy_pair(&sandbox, "partial-legacy");
-        let admin_id = PathBuf::from(
-            fs::read_to_string(linked.join(".overgit/.git"))
-                .unwrap()
-                .trim()
-                .strip_prefix("gitdir: ")
-                .unwrap(),
-        )
-        .file_name()
-        .unwrap()
-        .to_owned();
-        let admin_dir = sandbox.root.join(".overgit/.git/worktrees").join(&admin_id);
-        // Delete only the .overgit/.git file while keeping .overgit/ directory and local data intact.
-        fs::remove_file(linked.join(".overgit/.git")).unwrap();
+        sandbox.commit_file("owned.txt", b"overlay content\n", "own");
+        let linked = sandbox.temporary.path().join("partial-linked");
+        sandbox.run(&["worktree", "add", linked.to_str().unwrap(), "-b", "topic"]);
+        let admin_dir = read_linked_admin_dir(&linked);
+        fs::remove_file(linked.join(".overgit/gitdir")).unwrap();
         fs::write(linked.join(".overgit/keep-me"), b"data\n").unwrap();
 
         let prune_out = sandbox.run("worktree prune").stdout_text().into_owned();
@@ -1232,19 +757,6 @@ mod tests {
             prune_out.contains("no stale overlay worktrees to prune"),
             "{prune_out}"
         );
-        assert!(admin_dir.exists());
-        assert_file(&linked, ".overgit/keep-me", b"data\n");
-
-        let doctor = sandbox.cli("doctor --fix --porcelain", 4).json();
-        assert!(
-            row(
-                &doctor,
-                &serde_json::json!({"code": "legacy-overlay-gitdir", "fixable": false})
-            )
-            .is_some(),
-            "{doctor}"
-        );
-        assert!(sandbox.root.join(".overgit/.git").is_dir());
         assert!(admin_dir.exists());
         assert_file(&linked, ".overgit/keep-me", b"data\n");
     }

@@ -2,7 +2,7 @@
 mod tests {
     use crate::support::{OutputExt as _, Sandbox, clone_base, git_ok, row};
     use serde_json::Value;
-    use std::{fs, path::PathBuf};
+    use std::fs;
 
     fn assert_no_misleading_fix_hint(report: &Value) {
         for finding in report.as_array().unwrap() {
@@ -16,46 +16,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    fn make_legacy_pair_with_locked_broken_worktree(sandbox: &Sandbox) -> PathBuf {
-        sandbox.commit_file("owned.txt", b"overlay content\n", "own");
-        let linked = sandbox.temporary.path().join("broken-linked");
-        sandbox.run(&["worktree", "add", linked.to_str().unwrap(), "-b", "topic"]);
-        let child_preferred = linked.join(".overgit/gitdir");
-        let child_legacy = linked.join(".overgit/.git");
-        let raw_gitfile = fs::read_to_string(&child_preferred).unwrap();
-        let old_admin_dir = PathBuf::from(raw_gitfile.trim().strip_prefix("gitdir: ").unwrap());
-        let id = old_admin_dir.file_name().unwrap().to_owned();
-
-        fs::rename(
-            sandbox.root.join(".overgit/gitdir"),
-            sandbox.root.join(".overgit/.git"),
-        )
-        .unwrap();
-        let new_admin_dir = sandbox.root.join(".overgit/.git/worktrees").join(&id);
-        fs::rename(&child_preferred, &child_legacy).unwrap();
-        fs::write(
-            &child_legacy,
-            format!("gitdir: {}\n", new_admin_dir.display()),
-        )
-        .unwrap();
-        fs::write(
-            new_admin_dir.join("gitdir"),
-            format!("{}\n", child_legacy.canonicalize().unwrap().display()),
-        )
-        .unwrap();
-        // Lock the overlay linked worktree before deleting its directory so migration is genuinely blocked.
-        sandbox.run(&[
-            "git",
-            "worktree",
-            "lock",
-            "--reason",
-            "keep",
-            linked.join(".overgit").to_str().unwrap(),
-        ]);
-        fs::remove_dir_all(&linked).unwrap();
-        linked
     }
 
     fn setup_upstream_changes(sandbox: &Sandbox, paths: &[&str]) {
@@ -79,60 +39,6 @@ mod tests {
         sandbox.git(&["remote", "add", "origin", upstream.to_str().unwrap()]);
         sandbox.git("fetch origin");
         sandbox.git("branch --set-upstream-to=origin/main main");
-    }
-
-    #[test]
-    fn blocked_legacy_overlay_gitdir_gives_actionable_hint_and_clear_skip_reason() {
-        let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
-        make_legacy_pair_with_locked_broken_worktree(&sandbox);
-
-        let human = sandbox.cli("doctor", 4).stdout_text().into_owned();
-        let human_flat = human.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(human.contains("warning: legacy-overlay-gitdir"), "{human}");
-        assert!(!human_flat.contains("run doctor --fix"), "{human}");
-        assert!(!human_flat.contains("run overgit doctor --fix"), "{human}");
-        assert!(
-            human_flat.contains("overgit git worktree unlock <path>")
-                && human_flat.contains("overgit worktree prune")
-                && human_flat.contains("then retry overgit doctor --fix"),
-            "{human}"
-        );
-
-        let porcelain = sandbox.cli("doctor --porcelain", 4).json();
-        let finding = row(
-            &porcelain,
-            &serde_json::json!({"code": "legacy-overlay-gitdir"}),
-        )
-        .unwrap();
-        assert_eq!(finding["fixable"], false);
-        assert_no_misleading_fix_hint(&porcelain);
-
-        let fix_human = sandbox.cli("doctor --fix", 4).stdout_text().into_owned();
-        assert!(
-            fix_human.contains("fix: nothing to fix automatically"),
-            "{fix_human}"
-        );
-        assert!(
-            fix_human.contains(
-                "skipped: legacy-overlay-gitdir \".overgit/.git\": blocked; see warning below"
-            ),
-            "{fix_human}"
-        );
-        // Blocker details appear once in warning:, not duplicated in skipped:.
-        assert_eq!(
-            fix_human.matches("is locked and unreachable").count(),
-            1,
-            "{fix_human}"
-        );
-        let fix_flat = fix_human.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(!fix_flat.contains("run doctor --fix"), "{fix_human}");
-        assert!(
-            !fix_flat.contains("run overgit doctor --fix"),
-            "{fix_human}"
-        );
-        assert!(sandbox.root.join(".overgit/.git").is_dir());
-        assert!(!sandbox.root.join(".overgit/gitdir").exists());
-        assert!(!sandbox.root.join(".overgit/local/mutation.json").exists());
     }
 
     #[test]
@@ -520,7 +426,7 @@ mod tests {
     #[test]
     fn doctor_color_and_narrow_columns_wrapping_behave_cleanly() {
         let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
-        make_legacy_pair_with_locked_broken_worktree(&sandbox);
+        setup_upstream_changes(&sandbox, &["a.txt", "b.txt"]);
         sandbox.git("update-index --skip-worktree -- base.txt");
 
         let plain = sandbox
@@ -566,10 +472,6 @@ mod tests {
         );
         assert!(
             color_text.contains("\x1b[36mhint:\x1b[0m"),
-            "{color_text:?}"
-        );
-        assert!(
-            color_text.contains("\x1b[1movergit worktree prune\x1b[0m"),
             "{color_text:?}"
         );
 

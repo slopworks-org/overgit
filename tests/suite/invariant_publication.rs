@@ -481,7 +481,7 @@ impl ReferenceHookBridge {
 }
 
 #[test]
-fn reference_transaction_hook_bridge_gates_phases_and_fast_path() {
+fn reference_transaction_hook_bridge_gates_phases() {
     let bridge = ReferenceHookBridge::new();
     let zero = "0".repeat(40);
     let bad_head = format!("{} {} HEAD\n", bridge.valid_commit, bridge.bad_commit);
@@ -502,37 +502,27 @@ fn reference_transaction_hook_bridge_gates_phases_and_fast_path() {
             .assert_success();
     }
 
-    // "prepared" with matching VALIDATED_TREE takes fast path and succeeds WITHOUT ROOT.
-    bridge
-        .run(
-            "prepared",
-            valid_head.as_bytes(),
-            false,
-            &bridge.overlay_git_dir,
-            Some(&bridge.valid_tree),
-            None,
-        )
-        .assert_success();
+    // "prepared" validates valid commits and deletion-only records.
+    for payload in [valid_head.as_bytes(), deletion.as_bytes()] {
+        bridge
+            .run(
+                "prepared",
+                payload,
+                true,
+                &bridge.overlay_git_dir,
+                None,
+                None,
+            )
+            .assert_success();
+    }
 
-    // "prepared" with deletion-only record skips both fast-path rev-parse and Repo::discover WITHOUT ROOT.
-    bridge
-        .run(
-            "prepared",
-            deletion.as_bytes(),
-            false,
-            &bridge.overlay_git_dir,
-            Some("not-a-valid-oid"),
-            None,
-        )
-        .assert_success();
-
-    // "prepared" with mismatching VALIDATED_TREE falls back to full validation and rejects forbidden commit.
+    // "prepared" rejects forbidden commits.
     let rejected = bridge.run(
         "prepared",
         bad_head.as_bytes(),
         true,
         &bridge.overlay_git_dir,
-        Some(&bridge.valid_tree),
+        None,
         None,
     );
     assert!(

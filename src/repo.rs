@@ -49,6 +49,7 @@ struct RepoCache {
     overlay_verified: bool,
     idle_verified: bool,
     config: [Option<ConfigMap>; 2],
+    in_repo_attributes_file: Option<bool>,
     base_index: Option<Rc<Vec<u8>>>,
     base_index_rows: CachedRows,
 }
@@ -166,18 +167,26 @@ impl Repo {
         cache.metadata_verified = false;
         cache.idle_verified = false;
         cache.config[0] = None;
+        cache.in_repo_attributes_file = None;
         cache.base_index = None;
         cache.base_index_rows = CachedRows::Unparsed;
     }
     pub(crate) fn invalidate_overlay_index(&self) {
-        let mut cache = self.cache.borrow_mut();
-        cache.metadata_verified = false;
+        self.cache.borrow_mut().metadata_verified = false;
+        if let Some(inspection) = &self.inspection {
+            inspection.invalidate_overlay_index();
+        }
     }
     pub(crate) fn invalidate_overlay(&self) {
-        let mut cache = self.cache.borrow_mut();
-        cache.metadata_verified = false;
-        cache.overlay_verified = false;
-        cache.config[1] = None;
+        {
+            let mut cache = self.cache.borrow_mut();
+            cache.metadata_verified = false;
+            cache.overlay_verified = false;
+            cache.config[1] = None;
+        }
+        if let Some(inspection) = &self.inspection {
+            inspection.invalidate_overlay_index();
+        }
     }
     pub(crate) fn invalidate_all(&self) {
         self.invalidate_base();
@@ -1386,6 +1395,42 @@ impl Repo {
             Some(data),
         )
     }
+    fn has_in_repo_attributes_file(&self) -> bool {
+        if let Some(cached) = self.cache.borrow().in_repo_attributes_file {
+            return cached;
+        }
+        let Ok(attributes_file) = self.config_path(false, "core.attributesFile") else {
+            return true;
+        };
+        let result = if let Some(configured) = attributes_file {
+            let joined = self.root.join(&configured);
+            let mut normalized = PathBuf::new();
+            for component in joined.components() {
+                match component {
+                    Component::ParentDir => {
+                        normalized.pop();
+                    }
+                    Component::CurDir => {}
+                    other => normalized.push(other.as_os_str()),
+                }
+            }
+            normalized.starts_with(&self.root)
+                || joined
+                    .canonicalize()
+                    .is_ok_and(|resolved| resolved.starts_with(&self.root))
+        } else {
+            false
+        };
+        self.cache.borrow_mut().in_repo_attributes_file = Some(result);
+        result
+    }
+    fn affects_base_attributes(&self, path: &str) -> bool {
+        Path::new(path)
+            .file_name()
+            .and_then(OsStr::to_str)
+            .is_some_and(|name| name.eq_ignore_ascii_case(".gitattributes"))
+            || self.has_in_repo_attributes_file()
+    }
     pub(crate) fn for_replacement_pass<'a>(
         &self,
         paths: impl IntoIterator<Item = &'a str>,
@@ -1401,31 +1446,8 @@ impl Repo {
                 return std::borrow::Cow::Borrowed(self);
             }
         }
-        if count <= 1 {
+        if count <= 1 || self.has_in_repo_attributes_file() {
             return std::borrow::Cow::Borrowed(self);
-        }
-        let Ok(attributes_file) = self.config_path(false, "core.attributesFile") else {
-            return std::borrow::Cow::Borrowed(self);
-        };
-        if let Some(configured) = attributes_file {
-            let joined = self.root.join(&configured);
-            let mut normalized = PathBuf::new();
-            for component in joined.components() {
-                match component {
-                    Component::ParentDir => {
-                        normalized.pop();
-                    }
-                    Component::CurDir => {}
-                    other => normalized.push(other.as_os_str()),
-                }
-            }
-            if normalized.starts_with(&self.root)
-                || joined
-                    .canonicalize()
-                    .is_ok_and(|resolved| resolved.starts_with(&self.root))
-            {
-                return std::borrow::Cow::Borrowed(self);
-            }
         }
         std::borrow::Cow::Owned(self.for_inspection())
     }
@@ -1668,6 +1690,27 @@ impl Repo {
     pub fn unstage_path(&self, path: &str) -> Result<()> {
         self.overlay(["update-index", "--force-remove", "--", path])?;
         Ok(())
+    }
+    pub(crate) fn unstage_many<'a>(&self, paths: impl IntoIterator<Item = &'a str>) -> Result<()> {
+        let paths: Vec<_> = paths.into_iter().collect();
+        match paths.as_slice() {
+            [] => Ok(()),
+            [path] => self.unstage_path(path),
+            _ => {
+                let mut input = Vec::new();
+                for path in paths {
+                    input.extend_from_slice(path.as_bytes());
+                    input.push(0);
+                }
+                git::checked(
+                    self.overlay_cmd()
+                        .args(["update-index", "--force-remove", "-z", "--stdin"]),
+                    Some(&input),
+                )?;
+                self.invalidate_overlay_index();
+                Ok(())
+            }
+        }
     }
     pub fn flag_bytes(&self, index: Option<&Path>) -> Result<Vec<u8>> {
         let mut command = self.base_cmd();
@@ -1922,6 +1965,11 @@ impl Repo {
                     "directory obstruction at {path:?}; remove it or use --force to overwrite"
                 );
                 remove_obstruction(&absolute, meta.is_dir())?;
+                if let Some(cache) = &self.inspection
+                    && (meta.is_dir() || self.affects_base_attributes(path))
+                {
+                    cache.invalidate_base_attributes();
+                }
             } else if let Some(current) = read_snapshot(&absolute)?
                 && Some(&current) != value
                 && !force
@@ -1939,9 +1987,21 @@ impl Repo {
         value: Option<&Snapshot>,
     ) -> Result<()> {
         match value {
-            Some(value) => write_snapshot(absolute, value)?,
+            Some(value) => {
+                write_snapshot(absolute, value)?;
+                if let Some(cache) = &self.inspection
+                    && self.affects_base_attributes(path)
+                {
+                    cache.invalidate_base_attributes();
+                }
+            }
             None => match fs::remove_file(absolute) {
                 Ok(()) => {
+                    if let Some(cache) = &self.inspection
+                        && self.affects_base_attributes(path)
+                    {
+                        cache.invalidate_base_attributes();
+                    }
                     if let Some(root) = parents(path).find(|p| self.file_or_directory(p)) {
                         self.prune_parents(path, root)?;
                     }

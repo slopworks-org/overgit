@@ -131,21 +131,27 @@ fn run_fix(repo: &Repo, rebuild: bool) -> Result<(Vec<Problem>, FixReport)> {
 }
 
 fn run_mutation_repair(repo: &Repo, rebuild: bool) -> Result<()> {
-    let mut paths: BTreeSet<_> = repo
-        .index(true)?
-        .keys()
-        .filter(|path| path.as_str() != MANIFEST)
-        .cloned()
-        .collect();
-    if let Some(manifest) = load_manifest(repo, rebuild, &mut Vec::new())? {
-        paths.extend(repo.managed_files(&manifest)?.into_keys());
-    }
+    let paths = {
+        let inspect = repo.for_inspection();
+        let mut paths: BTreeSet<_> = inspect
+            .index(true)?
+            .keys()
+            .filter(|path| path.as_str() != MANIFEST)
+            .cloned()
+            .collect();
+        if let Some(manifest) = load_manifest(&inspect, rebuild, &mut Vec::new())? {
+            paths.extend(inspect.managed_files(&manifest)?.into_keys());
+        }
+        paths
+    };
     let repo = &repo.with_layout(&paths);
     let paths: Vec<_> = paths
         .into_iter()
         .filter(|path| crate::model::validate_path(path).is_ok() && repo.work(path).is_ok())
         .collect();
-    mutation::run(repo, &paths, || examine(repo, true, rebuild))?;
+    mutation::run(repo, &paths, || {
+        examine(&repo.for_inspection(), true, rebuild)
+    })?;
     Ok(())
 }
 
@@ -607,6 +613,8 @@ fn examine(repo: &Repo, fix: bool, rebuild: bool) -> Result<Vec<Problem>> {
         repo,
         fix,
         problems: Vec::new(),
+        to_stage: Vec::new(),
+        to_unstage: Vec::new(),
     };
     audit.context()?;
     if repo.has_conflicting_overlay_dirs() {
@@ -688,6 +696,17 @@ fn examine(repo: &Repo, fix: bool, rebuild: bool) -> Result<Vec<Problem>> {
             );
         }
     }
+    if audit.fix {
+        audit.repo.stage_many(
+            audit
+                .to_stage
+                .iter()
+                .map(|(path, value)| (path.as_str(), value)),
+        )?;
+        audit
+            .repo
+            .unstage_many(audit.to_unstage.iter().map(String::as_str))?;
+    }
     audit.check_excludes(&manifest)?;
     Ok(audit.problems)
 }
@@ -760,6 +779,8 @@ struct Audit<'a> {
     repo: &'a Repo,
     fix: bool,
     problems: Vec<Problem>,
+    to_stage: Vec<(String, Snapshot)>,
+    to_unstage: Vec<String>,
 }
 
 impl Audit<'_> {
@@ -925,11 +946,12 @@ impl Audit<'_> {
         staged: &BTreeSet<String>,
     ) -> Result<()> {
         let flags = self.repo.flag_bytes(None)?;
-        let mut need_skip = Vec::new();
+        let mut flag_updates: BTreeMap<&str, git::IndexFlags> = BTreeMap::new();
         for (path, tag) in git::flag_records(&flags) {
-            let flags = git::IndexFlags::from(tag);
+            let current = git::IndexFlags::from(tag);
+            let mut desired = current;
             let owned = files.contains_key(path);
-            if flags.assume {
+            if current.assume {
                 let can_fix = owned && !staged.contains(path) && self.repo.work(path).is_ok();
                 let hint = if can_fix {
                     "run overgit doctor --fix to clear this flag"
@@ -945,11 +967,10 @@ impl Audit<'_> {
                         .with_hint(hint),
                 );
                 if self.fix && can_fix {
-                    self.repo
-                        .base(["update-index", "--no-assume-unchanged", "--", path])?;
+                    desired.assume = false;
                 }
             }
-            if flags.skip {
+            if current.skip {
                 if !owned {
                     self.report(findings::UNOWNED_SKIP.at(path));
                 }
@@ -963,11 +984,14 @@ impl Audit<'_> {
                 }
                 self.report(finding);
                 if self.fix && can_fix {
-                    need_skip.push(path);
+                    desired.skip = true;
                 }
             }
+            if desired.assume != current.assume || desired.skip != current.skip {
+                flag_updates.insert(path, desired);
+            }
         }
-        self.repo.skip_many(need_skip, true)?;
+        self.repo.set_base_flags(flag_updates, None)?;
         Ok(())
     }
 
@@ -1034,7 +1058,8 @@ impl Audit<'_> {
                     .tree_snapshot(path, true)?
                     .or(self.repo.work(path)?);
                 if let Some(value) = &indexed {
-                    self.repo.stage(path, value)?;
+                    value.validate()?;
+                    self.to_stage.push((path.to_owned(), value.clone()));
                 }
             }
             if indexed.is_none() {
@@ -1056,7 +1081,7 @@ impl Audit<'_> {
             }
             self.report(finding);
             if self.fix && clean_staged {
-                self.repo.unstage_path(path)?;
+                self.to_unstage.push(path.to_owned());
             }
         }
         let work = self.repo.work(path)?;
@@ -1152,13 +1177,25 @@ impl Audit<'_> {
         if !self.repo.detached() || files.is_empty() {
             return Ok(());
         }
+        let mut flags_map: Option<BTreeMap<String, u8>> = None;
         for (path, kind) in files {
             let expected = self.repo.mounted_file(path, *kind)?;
             if self.repo.work(path)? != expected {
                 return Ok(());
             }
-            let flags = self.repo.base(["ls-files", "-v", "-z", "--", path])?;
-            if !flags.is_empty() && !matches!(flags.first(), Some(b'S' | b's')) {
+            let map = if let Some(map) = &flags_map {
+                map
+            } else {
+                let bytes = self.repo.flag_bytes(None)?;
+                let mut map = BTreeMap::new();
+                for (name, tag) in git::flag_records(&bytes) {
+                    map.entry(name.to_owned()).or_insert(tag);
+                }
+                flags_map.insert(map)
+            };
+            if let Some(&tag) = map.get(path.as_str())
+                && !git::IndexFlags::from(tag).skip
+            {
                 return Ok(());
             }
         }

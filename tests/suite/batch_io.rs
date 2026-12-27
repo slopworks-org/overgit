@@ -10,18 +10,23 @@ use std::{
 };
 use support::{OutputExt as _, Sandbox, checked};
 
-fn trace_git_commands(repo: &Sandbox, args: &[&str], expected_code: i32) -> BTreeMap<String, u32> {
+fn trace_git_commands_with_env(
+    repo: &Sandbox,
+    args: &[&str],
+    expected_code: i32,
+    envs: &[(&str, &Path)],
+) -> BTreeMap<String, u32> {
     let trace = repo
         .temporary
         .path()
         .join(format!("trace-{}.jsonl", args.join("_").replace('/', "-")));
     drop(fs::remove_file(&trace));
-    checked(
-        repo.command(support::OVERGIT)
-            .args(args)
-            .env("GIT_TRACE2_EVENT", &trace),
-        expected_code,
-    );
+    let mut cmd = repo.command(support::OVERGIT);
+    cmd.args(args).env("GIT_TRACE2_EVENT", &trace);
+    for (key, value) in envs {
+        cmd.env(key, value);
+    }
+    checked(&mut cmd, expected_code);
     let mut counts = BTreeMap::new();
     for line in fs::read_to_string(&trace).unwrap().lines() {
         let event: serde_json::Value = serde_json::from_str(line).unwrap();
@@ -32,6 +37,10 @@ fn trace_git_commands(repo: &Sandbox, args: &[&str], expected_code: i32) -> BTre
         }
     }
     counts
+}
+
+fn trace_git_commands(repo: &Sandbox, args: &[&str], expected_code: i32) -> BTreeMap<String, u32> {
+    trace_git_commands_with_env(repo, args, expected_code, &[])
 }
 
 #[test]
@@ -806,4 +815,397 @@ fn smudge_filter_replace_ref_evicts_shared_overlay_oid_from_cache() {
     repo.assert_file("a.txt", b"shared overlay\n");
     repo.assert_file("b.txt", b"overlay b\n");
     repo.assert_file("c.txt", b"replaced shared\n");
+}
+
+fn setup_broken_doctor_fix_repo(count: usize) -> Sandbox {
+    let repo = Sandbox::new(&[]).initialized();
+    // Create `count` files across each category:
+    // override (worktree-drift + assume-unchanged + owned-skip-missing),
+    // add (overlay-content-missing + worktree-drift),
+    // whiteout (whiteout-tracked + worktree-drift),
+    // opaque (opaque-file-visible), pattern (pattern-file-visible).
+    for i in 0..count {
+        repo.write(
+            &format!("over/f{i:02}.txt"),
+            format!("base over {i}\n").as_bytes(),
+        );
+        repo.write(
+            &format!("del/f{i:02}.txt"),
+            format!("base del {i}\n").as_bytes(),
+        );
+        repo.write(
+            &format!("opaque/f{i:02}.txt"),
+            format!("base opaque {i}\n").as_bytes(),
+        );
+        repo.write(
+            &format!("pat/d{i:02}/SPEC.md"),
+            format!("base spec {i}\n").as_bytes(),
+        );
+    }
+    repo.git("add --all");
+    repo.git("commit -m 'base files'");
+
+    for i in 0..count {
+        repo.write(
+            &format!("over/f{i:02}.txt"),
+            format!("overlay over {i}\n").as_bytes(),
+        );
+        repo.write(
+            &format!("add/f{i:02}.txt"),
+            format!("overlay add {i}\n").as_bytes(),
+        );
+        repo.write(
+            &format!("missing/f{i:02}.txt"),
+            format!("overlay missing {i}\n").as_bytes(),
+        );
+    }
+    repo.run("add over add missing");
+    let dels: Vec<String> = (0..count).map(|i| format!("del/f{i:02}.txt")).collect();
+    let mut rm_args = vec!["rm"];
+    rm_args.extend(dels.iter().map(String::as_str));
+    repo.run(&rm_args);
+    repo.run("rm opaque");
+    repo.run("rm --pattern SPEC.md");
+    repo.run("commit --no-all -m 'own files'");
+
+    // Induce fixable findings across every category on every file.
+    for i in 0..count {
+        let over = format!("over/f{i:02}.txt");
+        let add = format!("add/f{i:02}.txt");
+        let missing = format!("missing/f{i:02}.txt");
+        let del = format!("del/f{i:02}.txt");
+        let opq = format!("opaque/f{i:02}.txt");
+        let pat = format!("pat/d{i:02}/SPEC.md");
+
+        repo.write(&over, format!("base over {i}\n").as_bytes());
+        repo.git(&["update-index", "--no-skip-worktree", "--", &over]);
+        repo.git(&["update-index", "--assume-unchanged", "--", &over]);
+        fs::remove_file(repo.root.join(&add)).unwrap();
+        repo.overlay(&["update-index", "--force-remove", "--", &missing]);
+        repo.write(&del, format!("base del {i}\n").as_bytes());
+        repo.overlay(&["add", "--force", "--", &del]);
+        repo.write(&opq, format!("base opaque {i}\n").as_bytes());
+        repo.write(&pat, format!("base spec {i}\n").as_bytes());
+    }
+    repo
+}
+
+#[test]
+fn git_trace2_subprocess_counts_are_constant_for_doctor_fix_repair() {
+    let repo_small = setup_broken_doctor_fix_repo(2);
+    let counts_small = trace_git_commands(&repo_small, &["doctor", "--fix"], 0);
+    assert!(
+        repo_small
+            .run("doctor --porcelain")
+            .json()
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["severity"] != "warning")
+    );
+    for i in 0..2 {
+        repo_small.assert_file(
+            &format!("over/f{i:02}.txt"),
+            format!("overlay over {i}\n").as_bytes(),
+        );
+        repo_small.assert_file(
+            &format!("add/f{i:02}.txt"),
+            format!("overlay add {i}\n").as_bytes(),
+        );
+        repo_small.assert_file(
+            &format!("missing/f{i:02}.txt"),
+            format!("overlay missing {i}\n").as_bytes(),
+        );
+        assert!(
+            !repo_small
+                .overlay(&["ls-files", "--", &format!("missing/f{i:02}.txt")])
+                .is_empty()
+        );
+        assert!(
+            repo_small
+                .overlay(&["ls-files", "--", &format!("del/f{i:02}.txt")])
+                .is_empty()
+        );
+        assert!(!repo_small.root.join(format!("del/f{i:02}.txt")).exists());
+        assert!(!repo_small.root.join(format!("opaque/f{i:02}.txt")).exists());
+        assert!(
+            !repo_small
+                .root
+                .join(format!("pat/d{i:02}/SPEC.md"))
+                .exists()
+        );
+    }
+
+    let repo_large = setup_broken_doctor_fix_repo(4);
+    let counts_large = trace_git_commands(&repo_large, &["doctor", "--fix"], 0);
+    assert!(
+        repo_large
+            .run("doctor --porcelain")
+            .json()
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|f| f["severity"] != "warning")
+    );
+    assert_eq!(
+        counts_large, counts_small,
+        "doctor --fix subprocess counts grew when doubling managed files"
+    );
+}
+
+#[test]
+fn git_trace2_subprocess_counts_are_constant_for_detached_doctor_stale_marker() {
+    fn setup_detached_stale(count: usize) -> Sandbox {
+        let repo = Sandbox::new(&[]).initialized();
+        for i in 0..count {
+            repo.write(
+                &format!("over/f{i:02}.txt"),
+                format!("base {i}\n").as_bytes(),
+            );
+        }
+        repo.git("add --all");
+        repo.git("commit -m 'base'");
+        for i in 0..count {
+            repo.write(
+                &format!("over/f{i:02}.txt"),
+                format!("overlay {i}\n").as_bytes(),
+            );
+        }
+        repo.run("add over");
+        repo.run("commit --no-all -m 'own'");
+        // Write a stale detached marker while everything is still attached so
+        // detach_context inspects every managed file and its base flags.
+        repo.write(".overgit/local/detached.json", br#"{"complete":true}"#);
+        repo
+    }
+
+    let small = setup_detached_stale(10);
+    let counts_small = trace_git_commands(&small, &["doctor", "--porcelain"], 4);
+    let findings_small = small.cli("doctor --porcelain", 4).json();
+    assert!(
+        findings_small
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|f| f["code"] == "detach-marker-stale"),
+        "expected detach-marker-stale finding: {findings_small}"
+    );
+
+    let large = setup_detached_stale(20);
+    let counts_large = trace_git_commands(&large, &["doctor", "--porcelain"], 4);
+    assert_eq!(
+        counts_large.get("ls-files").copied().unwrap_or(0),
+        counts_small.get("ls-files").copied().unwrap_or(0),
+        "ls-files count grew from 10 to 20 files: {counts_small:?} vs {counts_large:?}"
+    );
+    assert_eq!(
+        counts_large, counts_small,
+        "detached doctor subprocess counts grew from 10 to 20 files"
+    );
+}
+
+#[test]
+fn doctor_fix_invalidates_base_attributes_when_gitattributes_changes_mid_pass() {
+    // Case 1: opaque-masked `sub/.gitattributes` visible on disk is removed mid-pass
+    // before checking a drifted override `sub/after.txt` whose worktree matches CRLF.
+    {
+        let repo = Sandbox::new(&[
+            (".gitattributes", b"*.txt text eol=crlf\n"),
+            ("sub/!pre.txt", b"x\ny\n"),
+            ("sub/.gitattributes", b"*.txt -eol\n"),
+            ("sub/after.txt", b"line1\nline2\n"),
+        ])
+        .initialized();
+        repo.run("rm --force sub");
+        repo.commit_file("sub/after.txt", b"overlay after\n", "override after");
+
+        // Recreate masked files on disk; `sub/!pre.txt` sorts before `sub/.gitattributes`
+        // so base attribute caching warms while `sub/.gitattributes` is still present.
+        repo.write("sub/!pre.txt", b"x\ny\n");
+        repo.write("sub/.gitattributes", b"*.txt -eol\n");
+        // Drift `sub/after.txt` to CRLF: matches live `cat-file --filters` ONLY after
+        // `sub/.gitattributes` is removed mid-pass.
+        repo.write("sub/after.txt", b"line1\r\nline2\r\n");
+
+        repo.run("doctor --fix");
+        assert!(!repo.root.join("sub/!pre.txt").exists());
+        assert!(!repo.root.join("sub/.gitattributes").exists());
+        let live = repo.git("cat-file --filters --path=sub/after.txt HEAD:sub/after.txt");
+        assert_eq!(live, b"line1\r\nline2\r\n");
+        repo.assert_file("sub/after.txt", b"overlay after\n");
+        assert!(
+            repo.run("doctor --porcelain")
+                .json()
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|f| f["severity"] != "warning")
+        );
+    }
+
+    // Case 2: managed `.gitattributes` restored mid-pass before checking `z.txt`.
+    {
+        let repo = Sandbox::new(&[
+            ("-pre.txt", b"p1\np2\n"),
+            (".gitattributes", b"*.txt -eol\n"),
+            ("z.txt", b"z1\nz2\n"),
+        ])
+        .initialized();
+        repo.write("-pre.txt", b"overlay pre\n");
+        repo.write(".gitattributes", b"*.txt text eol=crlf\n");
+        repo.write("z.txt", b"overlay z\n");
+        repo.run("add -- -pre.txt .gitattributes z.txt");
+        repo.run("commit --no-all -m 'managed gitattributes'");
+
+        // Drift `.gitattributes` back to base (`-eol`) and `z.txt` to CRLF (matches live
+        // `cat-file --filters` ONLY after `.gitattributes` is restored mid-pass).
+        repo.write(".gitattributes", b"*.txt -eol\n");
+        repo.write("z.txt", b"z1\r\nz2\r\n");
+
+        repo.run("doctor --fix");
+        repo.assert_file(".gitattributes", b"*.txt text eol=crlf\n");
+        let live = repo.git("cat-file --filters --path=z.txt HEAD:z.txt");
+        assert_eq!(live, b"z1\r\nz2\r\n");
+        repo.assert_file("z.txt", b"overlay z\n");
+        assert!(
+            repo.run("doctor --porcelain")
+                .json()
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|f| f["severity"] != "warning")
+        );
+    }
+}
+
+#[test]
+fn doctor_fix_clears_assume_unchanged_in_batch_and_preserves_skip_worktree_matrix() {
+    let repo = Sandbox::new(&[
+        ("both.txt", b"base both\n"),
+        ("assume only.txt", b"base assume\n"),
+        ("-dash.txt", b"base dash\n"),
+        ("unowned.txt", b"base unowned\n"),
+        ("masked/staged.txt", b"base masked\n"),
+    ])
+    .initialized();
+    for path in ["both.txt", "assume only.txt", "-dash.txt"] {
+        repo.write(path, format!("overlay {path}\n").as_bytes());
+    }
+    repo.run("add -- both.txt 'assume only.txt' -dash.txt");
+    repo.run("rm masked");
+    repo.run("commit --no-all -m 'matrix setup'");
+
+    // Stage a base change on a masked file and set assume-unchanged on it and unowned.txt.
+    repo.git("update-index --no-skip-worktree -- masked/staged.txt");
+    repo.write("masked/staged.txt", b"base edit\n");
+    repo.git("add -- masked/staged.txt");
+
+    let tag_for = |r: &Sandbox, path: &str| -> u8 {
+        let out = r.git(&["ls-files", "-v", "-z", "--", path]);
+        assert!(!out.is_empty(), "missing ls-files entry for {path:?}");
+        out[0]
+    };
+
+    // Attached:
+    // - both.txt: skip=true, assume=true -> skip=true, assume=false ('S')
+    // - assume only.txt: skip=false, assume=true -> skip=true, assume=false ('S')
+    // - -dash.txt: skip=false, assume=true -> skip=true, assume=false ('S')
+    // - unowned.txt: assume=true -> unchanged ('h')
+    // - masked/staged.txt: assume=true -> unchanged ('h')
+    repo.git("update-index --no-skip-worktree -- 'assume only.txt' -dash.txt");
+    repo.git(
+        "update-index --assume-unchanged -- both.txt 'assume only.txt' -dash.txt unowned.txt masked/staged.txt",
+    );
+    assert_eq!(tag_for(&repo, "both.txt"), b's');
+    assert_eq!(tag_for(&repo, "assume only.txt"), b'h');
+    assert_eq!(tag_for(&repo, "-dash.txt"), b'h');
+
+    repo.cli("doctor --fix", 4);
+    assert_eq!(tag_for(&repo, "both.txt"), b'S');
+    assert_eq!(tag_for(&repo, "assume only.txt"), b'S');
+    assert_eq!(tag_for(&repo, "-dash.txt"), b'S');
+    assert_eq!(tag_for(&repo, "unowned.txt"), b'h');
+    assert_eq!(tag_for(&repo, "masked/staged.txt"), b'h');
+
+    // Clean up staged masked file so detach works cleanly.
+    repo.git("checkout HEAD -- masked/staged.txt");
+    repo.git("update-index --no-assume-unchanged -- masked/staged.txt");
+    repo.cli("doctor --fix", 4);
+    repo.run("detach");
+
+    // Detached:
+    // - both.txt: skip=true, assume=true -> skip=true, assume=false ('S')
+    // - assume only.txt: skip=false, assume=true -> skip=false, assume=false ('H')
+    // - -dash.txt: skip=false, assume=true -> skip=false, assume=false ('H')
+    repo.git("update-index --skip-worktree -- both.txt");
+    repo.git("update-index --assume-unchanged -- both.txt 'assume only.txt' -dash.txt");
+    assert_eq!(tag_for(&repo, "both.txt"), b's');
+    assert_eq!(tag_for(&repo, "assume only.txt"), b'h');
+    assert_eq!(tag_for(&repo, "-dash.txt"), b'h');
+
+    repo.cli("doctor --fix", 4);
+    assert_eq!(tag_for(&repo, "both.txt"), b'S');
+    assert_eq!(tag_for(&repo, "assume only.txt"), b'H');
+    assert_eq!(tag_for(&repo, "-dash.txt"), b'H');
+    assert_eq!(tag_for(&repo, "unowned.txt"), b'h');
+}
+
+#[test]
+fn tilde_external_attributes_file_keeps_config_subprocess_counts_constant() {
+    fn setup_with_home_attributes(count: usize) -> (Sandbox, std::path::PathBuf) {
+        let repo = setup_broken_doctor_fix_repo(count);
+        let home = repo.temporary.path().join("home");
+        fs::create_dir_all(&home).unwrap();
+        fs::write(home.join(".gitattributes"), b"").unwrap();
+        repo.git("config core.attributesFile ~/.gitattributes");
+        (repo, home)
+    }
+
+    let total = |counts: &BTreeMap<String, u32>| -> u32 { counts.values().sum() };
+
+    let (small, small_home) = setup_with_home_attributes(2);
+    let small_env = [("HOME", small_home.as_path())];
+    let small_fix = trace_git_commands_with_env(&small, &["doctor", "--fix"], 0, &small_env);
+    let small_detach = trace_git_commands_with_env(&small, &["detach"], 0, &small_env);
+    let small_attach = trace_git_commands_with_env(&small, &["attach"], 0, &small_env);
+
+    let (large, large_home) = setup_with_home_attributes(4);
+    let large_env = [("HOME", large_home.as_path())];
+    let large_fix = trace_git_commands_with_env(&large, &["doctor", "--fix"], 0, &large_env);
+    let large_detach = trace_git_commands_with_env(&large, &["detach"], 0, &large_env);
+    let large_attach = trace_git_commands_with_env(&large, &["attach"], 0, &large_env);
+
+    assert_eq!(
+        large_fix.get("config").copied().unwrap_or(0),
+        small_fix.get("config").copied().unwrap_or(0),
+        "doctor --fix config subprocess count grew: {small_fix:?} vs {large_fix:?}"
+    );
+    assert_eq!(
+        total(&large_fix),
+        total(&small_fix),
+        "doctor --fix total subprocess count grew: {small_fix:?} vs {large_fix:?}"
+    );
+    assert_eq!(
+        large_detach.get("config").copied().unwrap_or(0),
+        small_detach.get("config").copied().unwrap_or(0),
+        "detach config subprocess count grew: {small_detach:?} vs {large_detach:?}"
+    );
+    assert_eq!(
+        total(&large_detach),
+        total(&small_detach),
+        "detach total subprocess count grew: {small_detach:?} vs {large_detach:?}"
+    );
+    assert_eq!(
+        large_attach.get("config").copied().unwrap_or(0),
+        small_attach.get("config").copied().unwrap_or(0),
+        "attach config subprocess count grew: {small_attach:?} vs {large_attach:?}"
+    );
+    assert_eq!(
+        total(&large_attach),
+        total(&small_attach),
+        "attach total subprocess count grew: {small_attach:?} vs {large_attach:?}"
+    );
+    assert_eq!(large_fix, small_fix);
+    assert_eq!(large_detach, small_detach);
+    assert_eq!(large_attach, small_attach);
 }

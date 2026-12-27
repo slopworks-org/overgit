@@ -239,9 +239,17 @@ impl Drop for BatchReader {
 }
 
 #[derive(Default)]
+enum CachedOverlayRows {
+    #[default]
+    Unparsed,
+    Malformed,
+    Indexed(IndexRows),
+}
+
+#[derive(Default)]
 pub(crate) struct ReadCache {
-    indexes: [OnceCell<Rc<Vec<u8>>>; 2],
-    rows: [OnceCell<Option<IndexRows>>; 2],
+    overlay_index: RefCell<Option<Rc<Vec<u8>>>>,
+    overlay_rows: RefCell<CachedOverlayRows>,
     head_exists: [OnceCell<bool>; 2],
     trees: [OnceCell<TreeRecords>; 2],
     worktree_roots: OnceCell<Vec<PathBuf>>,
@@ -316,6 +324,31 @@ impl ReadCache {
         self.reset_batch_reader(true);
     }
 
+    pub(crate) fn invalidate_overlay_index(&self) {
+        *self.overlay_index.borrow_mut() = None;
+        *self.overlay_rows.borrow_mut() = CachedOverlayRows::Unparsed;
+        self.reset_batch_reader(true);
+    }
+
+    pub(crate) fn invalidate_base_attributes(&self) {
+        self.base_raw_allowed.set(None);
+        self.path_filters.borrow_mut().clear();
+        *self.attr_checker.borrow_mut() = None;
+        let mut evicted_bytes = 0_usize;
+        self.objects
+            .borrow_mut()
+            .retain(|(overlay, filtered_path, _, _), data| {
+                if !*overlay && !filtered_path.is_empty() {
+                    evicted_bytes += data.len();
+                    false
+                } else {
+                    true
+                }
+            });
+        self.object_bytes
+            .set(self.object_bytes.get().saturating_sub(evicted_bytes));
+    }
+
     fn after_live_filters(&self, repo: &Repo) {
         repo.invalidate_all();
         self.reset_batch_readers();
@@ -355,9 +388,13 @@ impl Repo {
         let mut cmd = self.command(true);
         cmd.args(["ls-files", "--stage", "-z"]);
         if let Some(cache) = &self.inspection {
-            return cache.indexes[1]
-                .get_or_try_init(|| git::checked(&mut cmd, None).map(Rc::new))
-                .cloned();
+            if let Some(bytes) = cache.overlay_index.borrow().as_ref() {
+                return Ok(Rc::clone(bytes));
+            }
+            let bytes = Rc::new(git::checked(&mut cmd, None)?);
+            *cache.overlay_index.borrow_mut() = Some(Rc::clone(&bytes));
+            *cache.overlay_rows.borrow_mut() = CachedOverlayRows::Unparsed;
+            return Ok(bytes);
         }
         if let Some(path) = path {
             cmd.args(["--", path]);
@@ -372,20 +409,38 @@ impl Repo {
         let Some(cache) = &self.inspection else {
             return bytes;
         };
-        let rows = cache.rows[1].get_or_init(|| {
+        let matches_cached =
+            cache.overlay_index.borrow().as_ref().is_some_and(|cached| {
+                cached.as_ptr() == bytes.as_ptr() && cached.len() == bytes.len()
+            });
+        if !matches_cached {
+            return bytes;
+        }
+        let mut rows_slot = cache.overlay_rows.borrow_mut();
+        if matches!(*rows_slot, CachedOverlayRows::Unparsed) {
             let mut rows = BTreeMap::new();
+            let mut valid = true;
             for record in git::records(bytes) {
-                let (_, name) = git::fields(record, "invalid index record").ok()?;
+                let Ok((_, name)) = git::fields(record, "invalid index record") else {
+                    valid = false;
+                    break;
+                };
                 let start = record.as_ptr() as usize - bytes.as_ptr() as usize;
                 rows.entry(name.to_vec()).or_insert(start);
             }
-            Some(rows)
-        });
+            *rows_slot = if valid {
+                CachedOverlayRows::Indexed(rows)
+            } else {
+                CachedOverlayRows::Malformed
+            };
+        }
         // Preserve the original scan's error ordering on malformed listings.
-        rows.as_ref().map_or(bytes, |rows| {
-            rows.get(path.as_bytes())
-                .map_or(&[][..], |&start| &bytes[start..])
-        })
+        match &*rows_slot {
+            CachedOverlayRows::Indexed(rows) => rows
+                .get(path.as_bytes())
+                .map_or(&[][..], |&start| &bytes[start..]),
+            CachedOverlayRows::Unparsed | CachedOverlayRows::Malformed => bytes,
+        }
     }
 
     pub(crate) fn cached_worktree_roots(

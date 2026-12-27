@@ -120,13 +120,6 @@ fn restore_raw(path: &Path, wanted: Option<&Snapshot>) -> Result<()> {
     Ok(())
 }
 pub fn recover(repo: &Repo) -> Result<()> {
-    struct InvalidateOnDrop<'a>(&'a Repo);
-    impl Drop for InvalidateOnDrop<'_> {
-        fn drop(&mut self) {
-            self.0.invalidate_all();
-        }
-    }
-    let _invalidate = InvalidateOnDrop(repo);
     let state: Before = crate::repo::read_json(&repo.local("mutation.json"))?;
     let index = repo.index_path(true)?;
     let _index_guard = GitIndexLock::acquire(&index)?;
@@ -231,27 +224,24 @@ pub(crate) fn recover_work(
     }
     let mut leaves: Vec<_> = work.iter().collect();
     leaves.sort_by_key(|(path, value)| (value.is_some(), !Path::new(path).ends_with(".gitignore")));
-    {
-        let target = repo.for_replacement_pass(work.keys().map(String::as_str));
-        for (path, value) in leaves {
-            let current = match target.work(path) {
-                // Older recovery restores could journal an absent path whose invalid
-                // filename was masked by a missing parent. There are no original bytes
-                // to restore there. Keep any created directories rather than deleting
-                // unjournaled content, and finish recovering the remaining state.
-                Err(error)
-                    if value.is_none()
-                        && error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                            error.kind() == std::io::ErrorKind::InvalidFilename
-                        }) =>
-                {
-                    continue;
-                }
-                other => other?,
-            };
-            if current != *value {
-                target.restore_rollback_leaf(path, value.as_ref())?;
+    for (path, value) in leaves {
+        let current = match repo.work(path) {
+            // Older recovery restores could journal an absent path whose invalid
+            // filename was masked by a missing parent. There are no original bytes
+            // to restore there. Keep any created directories rather than deleting
+            // unjournaled content, and finish recovering the remaining state.
+            Err(error)
+                if value.is_none()
+                    && error.downcast_ref::<std::io::Error>().is_some_and(|error| {
+                        error.kind() == std::io::ErrorKind::InvalidFilename
+                    }) =>
+            {
+                continue;
             }
+            other => other?,
+        };
+        if current != *value {
+            repo.restore_rollback_leaf(path, value.as_ref())?;
         }
     }
     // Recreate empty directories that a mask pruned. Remove newly created parents
@@ -293,7 +283,17 @@ pub(crate) struct GitIndexLock {
     index: PathBuf,
     _file: fs::File,
 }
+fn same_inode(a: &fs::Metadata, b: &fs::Metadata) -> bool {
+    (a.dev(), a.ino()) == (b.dev(), b.ino())
+}
+
 impl GitIndexLock {
+    fn paths(index: &Path) -> (PathBuf, PathBuf) {
+        (
+            index.with_file_name("overgit-index-guard"),
+            index.with_file_name("index.lock"),
+        )
+    }
     pub(crate) fn copy_index(&self) -> Result<(tempfile::NamedTempFile, PathBuf)> {
         let scratch =
             tempfile::NamedTempFile::new_in(self.index.parent().context("index has no parent")?)?;
@@ -301,21 +301,19 @@ impl GitIndexLock {
         Ok((scratch, self.index.clone()))
     }
     fn clear_stale(index: &Path) -> Result<()> {
-        let witness = index.with_file_name("overgit-index-guard");
-        let lock = index.with_file_name("index.lock");
+        let (witness, lock) = Self::paths(index);
         if let (Ok(ours), Ok(held)) = (fs::symlink_metadata(witness), fs::symlink_metadata(lock))
-            && (ours.dev(), ours.ino()) == (held.dev(), held.ino())
+            && same_inode(&ours, &held)
         {
             drop(Self::acquire(index)?);
         }
         Ok(())
     }
     pub(crate) fn acquire(index: &Path) -> Result<Self> {
-        let path = index.with_file_name("index.lock");
+        let (witness, path) = Self::paths(index);
         ensure_not_symlink(&path)?;
         // A killed process leaves Git's lock name behind. A private hard link
         // identifies our inode, and its advisory lock distinguishes a live owner.
-        let witness = index.with_file_name("overgit-index-guard");
         ensure_not_symlink(&witness)?;
         let file = fs::File::options()
             .read(true)
@@ -328,8 +326,7 @@ impl GitIndexLock {
         if let Err(error) = fs::hard_link(&witness, &path) {
             let ours = file.metadata()?;
             if error.kind() != std::io::ErrorKind::AlreadyExists
-                || !fs::symlink_metadata(&path)
-                    .is_ok_and(|m| (m.dev(), m.ino()) == (ours.dev(), ours.ino()))
+                || !fs::symlink_metadata(&path).is_ok_and(|m| same_inode(&m, &ours))
             {
                 return Err(error)
                     .with_context(|| format!("cannot acquire Git index lock {}", path.display()));
@@ -354,26 +351,23 @@ impl Drop for GitIndexLock {
 }
 
 fn recovery_protection(repo: &Repo, state: &Before) -> Result<crate::model::Manifest> {
-    let manifest = if let Ok(manifest) = repo.manifest() {
-        manifest
-    } else {
-        let reader = repo.for_inspection();
-        let mut manifest = crate::model::Manifest::default();
-        for path in state
-            .indexed
-            .keys()
-            .filter(|path| path.as_str() != MANIFEST)
-        {
-            if crate::model::validate_path(path).is_ok() {
-                let base = reader.indexed(path, false)?;
-                manifest
-                    .entries
-                    .insert(path.clone(), crate::model::Entry::owned(base));
-            }
+    if let Ok(manifest) = repo.manifest() {
+        return Ok(manifest);
+    }
+    let mut manifest = crate::model::Manifest::default();
+    for path in state
+        .indexed
+        .keys()
+        .filter(|path| path.as_str() != MANIFEST)
+    {
+        if crate::model::validate_path(path).is_ok() {
+            let base = repo.indexed(path, false)?;
+            manifest
+                .entries
+                .insert(path.clone(), crate::model::Entry::owned(base));
         }
-        manifest.validate()?;
-        manifest
-    };
+    }
+    manifest.validate()?;
     Ok(manifest)
 }
 pub fn shared_indexes<T>(
@@ -416,7 +410,7 @@ pub fn restore_shared_indexes<'a>(
 
 #[cfg(test)]
 mod tests {
-    use super::{GitIndexLock, recover, recover_work};
+    use super::{GitIndexLock, recover_work};
     use crate::{
         bootstrap, git,
         model::{Manifest, Snapshot},
@@ -452,41 +446,6 @@ mod tests {
         crate::commit::initialize(&repo)?;
         let repo = Repo::discover(root)?;
         Ok((dir, repo))
-    }
-
-    #[test]
-    fn recover_invalidates_repo_caches_on_drop() -> Result<()> {
-        let (_dir, repo) = test_repo()?;
-        git::checked(
-            repo.base_cmd().args(["config", "test.cache", "before"]),
-            None,
-        )?;
-        git::checked(
-            repo.overlay_cmd().args(["config", "test.cache", "before"]),
-            None,
-        )?;
-        repo.invalidate_all();
-        assert_eq!(repo.config_get(false, "test.cache")?, Some("before".into()));
-        assert_eq!(repo.config_get(true, "test.cache")?, Some("before".into()));
-        let index_before = repo.cached_base_index()?;
-
-        // Mutate underlying Git state directly so Repo's cached values go stale.
-        git::checked(
-            repo.base_cmd().args(["config", "test.cache", "after"]),
-            None,
-        )?;
-        git::checked(
-            repo.overlay_cmd().args(["config", "test.cache", "after"]),
-            None,
-        )?;
-        fs::write(repo.root.join("extra"), b"extra\n")?;
-        git::checked(repo.base_cmd().args(["add", "extra"]), None)?;
-
-        assert!(recover(&repo).is_err());
-        assert_eq!(repo.config_get(false, "test.cache")?, Some("after".into()));
-        assert_eq!(repo.config_get(true, "test.cache")?, Some("after".into()));
-        assert_ne!(&*repo.cached_base_index()?, &*index_before);
-        Ok(())
     }
 
     #[test]

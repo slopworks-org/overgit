@@ -99,9 +99,6 @@ diagnostics! {
     EXTERNAL_OVERLAY_WORKTREE: WARNING, "external-overlay-worktree",
         "external Git worktree checked out .overgit/ directly instead of mounting onto the base worktree",
         "remove the misplaced .overgit/ checkout or recreate the worktree with overgit worktree add or overgit clone";
-    LEGACY_OVERLAY_GITDIR: REPAIR, "legacy-overlay-gitdir",
-        "overlay uses legacy .overgit/.git layout that external multi-repo tools may treat as a nested repository",
-        FIX;
     MANIFEST_INVALID: REPAIR, "manifest-invalid",
         "working manifest is missing or invalid",
         "run overgit doctor --fix to try valid index and HEAD copies; add --rebuild to infer ownership if no copy survives";
@@ -129,9 +126,6 @@ diagnostics! {
     OVERLAY_EXCLUDE_DRIFT: REPAIR, "overlay-exclude-drift",
         "overlay metadata exclude patterns need repair",
         FIX;
-    OVERLAY_GITDIR_CONFLICT: WARNING, "overlay-gitdir-conflict",
-        "both .overgit/gitdir and legacy .overgit/.git exist",
-        "inspect both directories, preserve any needed commits or refs, and remove the unused one manually";
     OVERLAY_INDEX_INVALID: WARNING, "overlay-index-invalid",
         "",
         "finish the overlay Git operation or restore its index from a safe commit";

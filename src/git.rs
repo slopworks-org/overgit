@@ -155,16 +155,15 @@ fn output_once(cmd: &mut Command, input: Option<&[u8]>) -> Result<Output> {
 
 pub fn output(cmd: &mut Command, input: Option<&[u8]>) -> Result<Output> {
     let mut out = output_once(cmd, input)?;
-    if !is_index_lock_contention(&out) {
-        return Ok(out);
-    }
-    let override_val = std::env::var("OVERGIT_TEST_LOCK_BACKOFF_MS").ok();
-    for delay_ms in index_lock_backoff_ms(override_val.as_deref()) {
-        if !is_index_lock_contention(&out) {
-            break;
+    if is_index_lock_contention(&out) {
+        let override_val = std::env::var("OVERGIT_TEST_LOCK_BACKOFF_MS").ok();
+        for delay_ms in index_lock_backoff_ms(override_val.as_deref()) {
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            out = output_once(cmd, input)?;
+            if !is_index_lock_contention(&out) {
+                break;
+            }
         }
-        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
-        out = output_once(cmd, input)?;
     }
     Ok(out)
 }
@@ -224,14 +223,39 @@ impl From<u8> for IndexFlags {
         }
     }
 }
-impl IndexFlags {
-    pub const ASSUME: [&str; 2] = ["--no-assume-unchanged", "--assume-unchanged"];
-    pub const SKIP: [&str; 2] = ["--no-skip-worktree", "--skip-worktree"];
-}
-
 pub fn flag_records(bytes: &[u8]) -> impl Iterator<Item = (&str, u8)> {
     records(bytes)
         .filter_map(|record| Some((std::str::from_utf8(record.get(2..)?).ok()?, record[0])))
+}
+
+pub fn markers_remain(data: &[u8]) -> bool {
+    data.split(|byte| *byte == b'\n').any(|line| {
+        [b"<<<<<<<", b"=======", b">>>>>>>"].iter().any(|marker| {
+            line.starts_with(*marker)
+                && (line.len() == 7 || line.get(7).is_some_and(u8::is_ascii_whitespace))
+        })
+    })
+}
+
+pub fn merge_file(
+    mut cmd: Command,
+    labels: [&str; 3],
+    payloads: [&[u8]; 3],
+    style: Option<&str>,
+) -> Result<Output> {
+    let dir = tempfile::tempdir()?;
+    let paths = ["ours", "base", "theirs"].map(|name| dir.path().join(name));
+    for (path, data) in paths.iter().zip(payloads) {
+        std::fs::write(path, data)?;
+    }
+    cmd.args(["merge-file", "-p"]);
+    for label in labels {
+        cmd.args(["-L", label]);
+    }
+    if let Some(style) = style.filter(|&s| s != "merge") {
+        cmd.arg(format!("--{style}"));
+    }
+    output(cmd.args(paths), None)
 }
 
 #[cfg(test)]

@@ -72,6 +72,14 @@ impl Entry {
             base: None,
         }
     }
+
+    pub fn has_upstream_change(&self, upstream: Option<&Snapshot>) -> bool {
+        match self.kind {
+            Kind::Add => upstream.is_some(),
+            Kind::Replace => upstream.is_none(),
+            Kind::Override | Kind::Delete => self.base.as_ref() != upstream,
+        }
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -126,6 +134,12 @@ impl Manifest {
         let manifest: Self = serde_json::from_slice(data)?;
         manifest.validate()?;
         Ok(manifest)
+    }
+
+    pub fn to_pretty_bytes(&self) -> Result<Vec<u8>> {
+        let mut bytes = serde_json::to_vec_pretty(self)?;
+        bytes.push(b'\n');
+        Ok(bytes)
     }
 
     pub fn opaque_directory(&self, path: &str) -> Option<&str> {

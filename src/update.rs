@@ -4,7 +4,7 @@ use sha2::{Digest as _, Sha256};
 use std::{
     env, fmt,
     fs::{self, File},
-    io::{self, Write as _},
+    io,
     os::unix::fs::PermissionsExt as _,
     path::{Path, PathBuf},
     process::{Command, Output, Stdio},
@@ -78,14 +78,7 @@ fn read_channel() -> Result<Channel> {
     }
 }
 fn write_channel(channel: Channel) -> Result<()> {
-    let path = channel_path()?;
-    let parent = path.parent().context("invalid update-channel path")?;
-    fs::create_dir_all(parent)?;
-    let mut staged = NamedTempFile::new_in(parent)?;
-    writeln!(staged, "{channel}")?;
-    staged.as_file().sync_all()?;
-    staged.persist(&path).map_err(|e| e.error)?;
-    Ok(())
+    crate::repo::atomic_write(&channel_path()?, format!("{channel}\n").as_bytes())
 }
 fn release_base_url() -> Result<String> {
     let raw = env::var("OVERGIT_UPDATE_BASE_URL").unwrap_or_default();

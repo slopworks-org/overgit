@@ -1,10 +1,10 @@
 use crate::{
-    format::{Style, display_path, println_labeled},
+    format::{Style, format_path_list, println_labeled},
     git,
     model::{Kind, MANIFEST, Manifest, Snapshot, WorkingFiles},
     mutation::{restore_shared_indexes, shared_indexes},
     ops,
-    repo::{Repo, atomic_write, ensure_not_symlink, optional_bytes},
+    repo::{Repo, atomic_write, ensure_not_symlink, optional, optional_bytes},
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -80,53 +80,43 @@ struct BeforeInstall {
 
 type Managed = BTreeMap<String, Kind>;
 
-fn state_path(repo: &Repo) -> Result<PathBuf> {
-    let path = repo.local(PULL_STATE);
-    ensure_not_symlink(&path)?;
-    Ok(path)
-}
-
-fn install_journal_path(repo: &Repo) -> Result<PathBuf> {
-    let path = repo.local(INSTALL_JOURNAL);
+fn local_safe(repo: &Repo, name: &str) -> Result<PathBuf> {
+    let path = repo.local(name);
     ensure_not_symlink(&path)?;
     Ok(path)
 }
 
 fn remove_if_exists(path: &Path) -> Result<()> {
-    match fs::remove_file(path) {
-        Ok(()) => Ok(()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-        Err(error) => Err(error.into()),
-    }
+    optional(fs::remove_file(path))?;
+    Ok(())
+}
+
+fn head_matches(repo: &Repo, expected_head: &str, expected_branch: Option<&str>) -> Result<bool> {
+    Ok(repo.overlay_head()? == expected_head
+        && repo.branch(true, false)?.as_deref() == expected_branch)
 }
 
 fn read_state(repo: &Repo) -> Result<Option<PullState>> {
-    let path = state_path(repo)?;
-    let Some(bytes) = optional_bytes(&path)? else {
+    let Some(bytes) = optional_bytes(&local_safe(repo, PULL_STATE)?)? else {
         return Ok(None);
     };
     let state: PullState =
         serde_json::from_slice(&bytes).context("pull state is corrupt; inspect pull.json")?;
     ensure!(state.version == 2, "unsupported pull state version");
-    Manifest::parse(&state.before.manifest)?;
     for path in &state.materialized {
         crate::model::validate_path(path)?;
     }
-    let repo = &repo.with_layout(state.before.work.keys());
-    repo.validate_work(&state.before.work)?;
+    state.before.validate(repo)?;
     Ok(Some(state))
 }
 
 fn read_install_journal(repo: &Repo) -> Result<Option<BeforeInstall>> {
-    let path = install_journal_path(repo)?;
-    let Some(bytes) = optional_bytes(&path)? else {
+    let Some(bytes) = optional_bytes(&local_safe(repo, INSTALL_JOURNAL)?)? else {
         return Ok(None);
     };
     let journal: BeforeInstall =
         serde_json::from_slice(&bytes).context("pull install journal is corrupt")?;
-    Manifest::parse(&journal.manifest)?;
-    let repo = &repo.with_layout(journal.work.keys());
-    repo.validate_work(&journal.work)?;
+    journal.validate(repo)?;
     Ok(Some(journal))
 }
 
@@ -134,14 +124,13 @@ pub(crate) fn pending_before_manifest(repo: &Repo) -> Result<Option<Manifest>> {
     if let Some(state) = read_state(repo)? {
         return Ok(Some(Manifest::parse(&state.before.manifest)?));
     }
-    if let Some(journal) = read_install_journal(repo)? {
-        return Ok(Some(Manifest::parse(&journal.manifest)?));
-    }
-    Ok(None)
+    read_install_journal(repo)?
+        .map(|j| Manifest::parse(&j.manifest))
+        .transpose()
 }
 
 pub fn state_summary(repo: &Repo) -> Result<Option<serde_json::Value>> {
-    let install_interrupted = install_journal_path(repo)?.exists();
+    let install_interrupted = local_safe(repo, INSTALL_JOURNAL)?.exists();
     if let Some(state) = read_state(repo)? {
         return Ok(Some(serde_json::json!({
             "operation": state.operation,
@@ -220,15 +209,17 @@ pub fn run(repo: &Repo, mut opts: Options, raw_args: &[String]) -> Result<i32> {
         ops::validate_commit_tree_with_manifest(repo, &target, &incoming)?;
         install_commit(
             repo,
-            &previous,
-            &head,
-            &target,
-            branch.as_deref(),
-            &incoming_bytes,
-            &incoming,
-            None,
-            opts.force,
-            &BTreeSet::new(),
+            InstallRequest {
+                previous: &previous,
+                original_head: &head,
+                target_head: &target,
+                branch: branch.as_deref(),
+                manifest_bytes: &incoming_bytes,
+                manifest: &incoming,
+                existing_before: None,
+                force: opts.force,
+                materialized: &BTreeSet::new(),
+            },
         )?;
         crate::say!("Fast-forward to {}", short_oid(&target));
         return Ok(0);
@@ -352,7 +343,6 @@ fn fetch_into_overlay(repo: &Repo, args: &[String], quiet: bool) -> Result<()> {
     }
     cmd.args(args);
     git::checked(&mut cmd, None)?;
-    repo.invalidate_all();
     Ok(())
 }
 
@@ -446,25 +436,18 @@ fn merge_sets(
     ours: &BTreeSet<String>,
     theirs: &BTreeSet<String>,
 ) -> BTreeSet<String> {
-    let mut out = BTreeSet::new();
-    for item in base.iter().chain(ours).chain(theirs) {
-        let (b, o, t) = (
-            base.contains(item),
-            ours.contains(item),
-            theirs.contains(item),
-        );
-        let keep = if o == t {
-            o
-        } else if o == b {
-            t
-        } else {
-            o
-        };
-        if keep {
-            out.insert(item.clone());
-        }
-    }
-    out
+    base.iter()
+        .chain(ours)
+        .chain(theirs)
+        .filter(|item| {
+            if ours.contains(*item) == base.contains(*item) {
+                theirs.contains(*item)
+            } else {
+                ours.contains(*item)
+            }
+        })
+        .cloned()
+        .collect()
 }
 
 fn merge_manifests(base: &Manifest, ours: &Manifest, theirs: &Manifest) -> Option<Manifest> {
@@ -511,46 +494,24 @@ struct MergeTreeResult {
     allowed_paths: BTreeSet<String>,
 }
 
-fn pretty_manifest_bytes(manifest: &Manifest) -> Result<Vec<u8>> {
-    let mut bytes = serde_json::to_vec_pretty(manifest)?;
-    bytes.push(b'\n');
-    Ok(bytes)
-}
-
 fn conflict_mark_manifest(
     repo: &Repo,
     base: &Manifest,
     ours: &Manifest,
     theirs: &Manifest,
 ) -> Result<Vec<u8>> {
-    let base_bytes = pretty_manifest_bytes(base)?;
-    let ours_bytes = pretty_manifest_bytes(ours)?;
-    let theirs_bytes = pretty_manifest_bytes(theirs)?;
-    let dir = tempfile::tempdir()?;
-    let base_path = dir.path().join("base");
-    let ours_path = dir.path().join("ours");
-    let theirs_path = dir.path().join("theirs");
-    fs::write(&base_path, &base_bytes)?;
-    fs::write(&ours_path, &ours_bytes)?;
-    fs::write(&theirs_path, &theirs_bytes)?;
-    let out = git::output(
-        repo.overlay_cmd()
-            .args([
-                "merge-file",
-                "-p",
-                "-L",
-                "ours",
-                "-L",
-                "base",
-                "-L",
-                "theirs",
-            ])
-            .arg(&ours_path)
-            .arg(&base_path)
-            .arg(&theirs_path),
+    let (base_bytes, ours_bytes, theirs_bytes) = (
+        base.to_pretty_bytes()?,
+        ours.to_pretty_bytes()?,
+        theirs.to_pretty_bytes()?,
+    );
+    let out = git::merge_file(
+        repo.overlay_cmd(),
+        ["ours", "base", "theirs"],
+        [&ours_bytes, &base_bytes, &theirs_bytes],
         None,
     )?;
-    if out.status.code().is_some_and(|code| code >= 0) && markers_remain(&out.stdout) {
+    if out.status.code().is_some_and(|code| code >= 0) && git::markers_remain(&out.stdout) {
         return Ok(out.stdout);
     }
     let mut marked = Vec::with_capacity(ours_bytes.len() + theirs_bytes.len() + 48);
@@ -588,28 +549,20 @@ fn update_tree_blobs(repo: &Repo, tree: &str, updates: &[(&str, &str, &[u8])]) -
     }
     let temp = tempfile::NamedTempFile::new()?;
     fs::remove_file(temp.path())?;
-    let mut cmd = repo.overlay_cmd();
-    cmd.env("GIT_INDEX_FILE", temp.path());
-    git::checked(cmd.args(["read-tree", tree]), None)?;
+    let temp_repo = repo.with_overlay_index(temp.path());
+    temp_repo.overlay(["read-tree", tree])?;
     for (path, mode, data) in updates {
         let blob_oid = git::text(repo.store_blob(data)?)?;
-        let mut update = repo.overlay_cmd();
-        update.env("GIT_INDEX_FILE", temp.path());
-        git::checked(
-            update.args([
-                "update-index",
-                "--add",
-                "--cacheinfo",
-                mode,
-                &blob_oid,
-                path,
-            ]),
-            None,
-        )?;
+        temp_repo.overlay([
+            "update-index",
+            "--add",
+            "--cacheinfo",
+            mode,
+            &blob_oid,
+            path,
+        ])?;
     }
-    let mut write = repo.overlay_cmd();
-    write.env("GIT_INDEX_FILE", temp.path());
-    let new_tree = git::text(git::checked(write.arg("write-tree"), None)?)?;
+    let new_tree = git::text(temp_repo.overlay(["write-tree"])?)?;
     drop(fs::remove_file(temp.path()));
     Ok(new_tree)
 }
@@ -744,7 +697,7 @@ fn merge_tree_3way(
     } else if modify_delete.is_empty()
         && let Some(merged) = merge_manifests(&base_manifest, &ours_manifest, &theirs_manifest)
     {
-        let bytes = pretty_manifest_bytes(&merged)?;
+        let bytes = merged.to_pretty_bytes()?;
         tree_updates.push((MANIFEST.to_owned(), "100644".to_owned(), bytes.clone()));
         conflicted.remove(MANIFEST);
         (bytes, merged)
@@ -860,39 +813,57 @@ fn run_merge(
         let commit = commit_tree_merge(repo, &result.tree, head, target, branch.as_deref())?;
         install_commit(
             repo,
-            previous,
-            head,
-            &commit,
-            branch.as_deref(),
-            &result.manifest_bytes,
-            &result.manifest,
-            None,
-            force,
-            &BTreeSet::new(),
+            InstallRequest {
+                previous,
+                original_head: head,
+                target_head: &commit,
+                branch: branch.as_deref(),
+                manifest_bytes: &result.manifest_bytes,
+                manifest: &result.manifest,
+                existing_before: None,
+                force,
+                materialized: &BTreeSet::new(),
+            },
         )?;
         crate::say!("Merged {}", short_oid(target));
         return Ok(0);
     }
-
     let (before, materialized) =
         capture_conflict_before(repo, previous, &result, head, branch.clone(), force)?;
-    let state = PullState {
-        version: 2,
-        started_at_unix: crate::repo::unix_seconds()?,
-        operation: "merge".into(),
-        original_head: head.to_owned(),
-        branch,
-        merge_head: Some(target.to_owned()),
-        current_onto: None,
-        current_commit: None,
-        rebase_todo: Vec::new(),
+    enter_conflict(
+        repo,
+        previous,
+        &result,
+        &PullState {
+            version: 2,
+            started_at_unix: crate::repo::unix_seconds()?,
+            operation: "merge".into(),
+            original_head: head.to_owned(),
+            branch,
+            merge_head: Some(target.to_owned()),
+            current_onto: None,
+            current_commit: None,
+            rebase_todo: Vec::new(),
+            force,
+            materialized,
+            conflicted: result.conflicted.clone(),
+            merged_tree: result.tree.clone(),
+            before,
+        },
         force,
-        materialized,
-        conflicted: result.conflicted.clone(),
-        merged_tree: result.tree.clone(),
-        before,
-    };
-    materialize_conflict(repo, previous, &result, &state, force, &BTreeSet::new())?;
+        &BTreeSet::new(),
+    )
+}
+
+fn enter_conflict(
+    repo: &Repo,
+    previous: &Manifest,
+    result: &MergeTreeResult,
+    state: &PullState,
+    force: bool,
+    previous_materialized: &BTreeSet<String>,
+) -> Result<i32> {
+    materialize_conflict(repo, previous, result, state, force, previous_materialized)?;
     report_conflict(&state.operation, &state.conflicted);
     Ok(3)
 }
@@ -960,15 +931,17 @@ fn run_rebase(
             ops::validate_commit_tree_with_manifest(repo, &final_commit, &incoming)?;
             install_commit(
                 repo,
-                previous,
-                head,
-                &final_commit,
-                branch.as_deref(),
-                &incoming_bytes,
-                &incoming,
-                None,
-                force,
-                &BTreeSet::new(),
+                InstallRequest {
+                    previous,
+                    original_head: head,
+                    target_head: &final_commit,
+                    branch: branch.as_deref(),
+                    manifest_bytes: &incoming_bytes,
+                    manifest: &incoming,
+                    existing_before: None,
+                    force,
+                    materialized: &BTreeSet::new(),
+                },
             )?;
             crate::say!("Rebased onto {}", short_oid(target));
             Ok(0)
@@ -981,25 +954,29 @@ fn run_rebase(
         } => {
             let (before, materialized) =
                 capture_conflict_before(repo, previous, &result, head, branch.clone(), force)?;
-            let state = PullState {
-                version: 2,
-                started_at_unix: crate::repo::unix_seconds()?,
-                operation: "rebase".into(),
-                original_head: head.to_owned(),
-                branch,
-                merge_head: None,
-                current_onto: Some(onto),
-                current_commit: Some(current_commit),
-                rebase_todo: remaining,
+            enter_conflict(
+                repo,
+                previous,
+                &result,
+                &PullState {
+                    version: 2,
+                    started_at_unix: crate::repo::unix_seconds()?,
+                    operation: "rebase".into(),
+                    original_head: head.to_owned(),
+                    branch,
+                    merge_head: None,
+                    current_onto: Some(onto),
+                    current_commit: Some(current_commit),
+                    rebase_todo: remaining,
+                    force,
+                    materialized,
+                    conflicted: result.conflicted.clone(),
+                    merged_tree: result.tree.clone(),
+                    before,
+                },
                 force,
-                materialized,
-                conflicted: result.conflicted.clone(),
-                merged_tree: result.tree.clone(),
-                before,
-            };
-            materialize_conflict(repo, previous, &result, &state, force, &BTreeSet::new())?;
-            report_conflict(&state.operation, &state.conflicted);
-            Ok(3)
+                &BTreeSet::new(),
+            )
         }
     }
 }
@@ -1031,35 +1008,24 @@ fn list_tree_blobs_allowed(
     Ok(blobs)
 }
 
-fn is_obstruction(repo: &Repo, path: &str) -> Result<bool> {
-    let absolute = repo.safe_path(path)?;
-    Ok(crate::repo::optional(fs::symlink_metadata(&absolute))?
-        .is_some_and(|m| m.is_dir() || (!m.is_file() && !m.file_type().is_symlink())))
-}
-
 fn capture_work_path(repo: &Repo, path: &str, force: bool) -> Result<Option<Snapshot>> {
-    match repo.work(path) {
-        Ok(value) => Ok(value),
-        Err(error) => {
-            if force && is_obstruction(repo, path)? {
-                Ok(None)
-            } else {
-                Err(error)
-            }
-        }
-    }
+    repo.work_or_obstruction(path, force).map(|(work, _)| work)
 }
 
-fn capture_conflict_before(
+fn preflight_conflict_paths(
     repo: &Repo,
     previous: &Manifest,
     result: &MergeTreeResult,
-    head: &str,
-    branch: Option<String>,
     force: bool,
-) -> Result<(BeforeInstall, BTreeSet<String>)> {
-    let empty = BTreeSet::new();
-    let (old_files, incoming) = preflight(repo, previous, &result.manifest, force, &empty)?;
+    already_materialized: &BTreeSet<String>,
+) -> Result<BTreeSet<String>> {
+    let (old_files, incoming) = preflight(
+        repo,
+        previous,
+        &result.manifest,
+        force,
+        already_materialized,
+    )?;
     let tree_blobs = list_tree_blobs_allowed(repo, &result.tree, &result.allowed_paths)?;
     let paths: BTreeSet<String> = old_files
         .keys()
@@ -1071,10 +1037,31 @@ fn capture_conflict_before(
     for path in tree_blobs.keys() {
         repo_layout.validate_leaf(path)?;
         if !old_files.contains_key(path) {
-            repo_layout.staged_base_safe(path)?;
+            if already_materialized.contains(path) {
+                repo_layout.assert_base_unstaged(path)?;
+            } else {
+                repo_layout.staged_base_safe(path)?;
+            }
         }
-        check_dirty_path(&repo_layout, path, force)?;
+        check_dirty_path(
+            &repo_layout,
+            path,
+            force || already_materialized.contains(path),
+        )?;
     }
+    Ok(paths)
+}
+
+fn capture_conflict_before(
+    repo: &Repo,
+    previous: &Manifest,
+    result: &MergeTreeResult,
+    head: &str,
+    branch: Option<String>,
+    force: bool,
+) -> Result<(BeforeInstall, BTreeSet<String>)> {
+    let paths = preflight_conflict_paths(repo, previous, result, force, &BTreeSet::new())?;
+    let repo_layout = repo.with_layout(&paths);
     let before = BeforeInstall::capture(
         &repo_layout,
         paths.clone(),
@@ -1084,6 +1071,32 @@ fn capture_conflict_before(
         force,
     )?;
     Ok((before, paths))
+}
+
+fn release_paths<'a>(
+    repo: &Repo,
+    previous: &Manifest,
+    candidates: impl IntoIterator<Item = &'a String>,
+    keep: impl Fn(&str) -> bool,
+    force: bool,
+    materialized: &BTreeSet<String>,
+) -> Result<()> {
+    let mut released = Vec::new();
+    for path in candidates
+        .into_iter()
+        .collect::<BTreeSet<_>>()
+        .into_iter()
+        .filter(|path| !keep(path))
+    {
+        released.push((path, repo.indexed(path, false)?));
+    }
+    released.sort_by_key(|(_, base)| base.is_some());
+    for (path, base) in released {
+        let allow_overwrite = force || materialized.contains(path);
+        repo.replace_managed(previous, path, base.as_ref(), None, allow_overwrite)?;
+        repo.skip(path, false)?;
+    }
+    Ok(())
 }
 
 fn materialize_conflict(
@@ -1117,40 +1130,29 @@ fn materialize_conflict(
     let exclude =
         ops::exclude_bytes_with_extra(repo, Some(&result.manifest), true, &extra_untracked)?;
 
-    crate::repo::write_json(&state_path(repo)?, state)?;
+    crate::repo::write_json(&local_safe(repo, PULL_STATE)?, state)?;
 
     let apply = || -> Result<()> {
         repo.protect(&exclude)?;
         repo.skip_many(all_paths.iter().map(String::as_str), true)?;
         let mut to_write = Vec::new();
         for (path, (mode, oid)) in &tree_blobs {
-            let snapshot = repo.blob(path, true, mode.clone(), oid)?;
-            to_write.push((path.as_str(), snapshot));
+            to_write.push((path.as_str(), repo.blob(path, true, mode.clone(), oid)?));
         }
-        let mut to_remove = Vec::new();
         for (path, kind) in &effective_files {
             if *kind == Kind::Delete && !tree_blobs.contains_key(path) {
-                to_remove.push(path.as_str());
+                let allow_overwrite = force || previous_materialized.contains(path);
+                repo.replace_managed(&result.manifest, path, None, None, allow_overwrite)?;
             }
         }
-        let mut released = Vec::new();
-        let release_candidates: BTreeSet<&String> =
-            old_files.keys().chain(state.materialized.iter()).collect();
-        for path in release_candidates {
-            if !effective_files.contains_key(path) && !tree_blobs.contains_key(path) {
-                released.push((path.as_str(), repo.indexed(path, false)?));
-            }
-        }
-        released.sort_by_key(|(_, base)| base.is_some());
-        for path in to_remove {
-            let allow_overwrite = force || previous_materialized.contains(path);
-            repo.replace_managed(&result.manifest, path, None, None, allow_overwrite)?;
-        }
-        for (path, base) in &released {
-            let allow_overwrite = force || previous_materialized.contains(*path);
-            repo.replace_managed(previous, path, base.as_ref(), None, allow_overwrite)?;
-            repo.skip(path, false)?;
-        }
+        release_paths(
+            repo,
+            previous,
+            old_files.keys().chain(state.materialized.iter()),
+            |path| effective_files.contains_key(path) || tree_blobs.contains_key(path),
+            force,
+            previous_materialized,
+        )?;
         for (path, snapshot) in &to_write {
             let allow_overwrite = force || previous_materialized.contains(*path);
             repo.replace_managed(
@@ -1165,8 +1167,17 @@ fn materialize_conflict(
         Ok(())
     };
     if let Err(error) = apply() {
-        drop(state.before.clone().restore(repo));
-        drop(remove_if_exists(&state_path(repo)?));
+        let restored = crate::mutation::GitIndexLock::acquire(&repo.index_path(true)?)
+            .and_then(|_guard| {
+                let _refs = repo.hold_overlay_head()?;
+                state.before.clone().restore(repo)
+            })
+            .and_then(|()| remove_if_exists(&local_safe(repo, PULL_STATE)?));
+        if let Err(rollback) = restored {
+            return Err(error.context(format!(
+                "pull conflict materialization failed and rollback failed ({rollback:#}); run overgit pull --abort"
+            )));
+        }
         return Err(error);
     }
     Ok(())
@@ -1178,16 +1189,14 @@ fn report_conflict(operation: &str, conflicted: &[String]) {
     }
     let count = conflicted.len();
     let noun = if count == 1 { "path" } else { "paths" };
-    let list = conflicted
-        .iter()
-        .map(|p| display_path(p).into_owned())
-        .collect::<Vec<_>>()
-        .join(", ");
     println_labeled(
         "",
         "conflict:",
         Style::Warning,
-        &format!("pull {operation} has {count} conflicted {noun}: {list}"),
+        &format!(
+            "pull {operation} has {count} conflicted {noun}: {}",
+            format_path_list(conflicted)
+        ),
     );
     println_labeled(
         "  ",
@@ -1195,15 +1204,6 @@ fn report_conflict(operation: &str, conflicted: &[String]) {
         Style::Hint,
         "edit conflicted files, then run overgit pull --continue (or overgit pull --abort)",
     );
-}
-
-fn markers_remain(data: &[u8]) -> bool {
-    data.split(|byte| *byte == b'\n').any(|line| {
-        [b"<<<<<<<", b"=======", b">>>>>>>"].iter().any(|marker| {
-            line.starts_with(*marker)
-                && (line.len() == 7 || line.get(7).is_some_and(u8::is_ascii_whitespace))
-        })
-    })
 }
 
 fn stage_working_tree(repo: &Repo, manifest: &Manifest) -> Result<(Vec<u8>, String)> {
@@ -1258,13 +1258,13 @@ fn remaining_conflict_markers(repo: &Repo, state: &PullState, force: bool) -> Re
     let mut still_conflicted = Vec::new();
     for path in &state.conflicted {
         if path == MANIFEST {
-            if markers_remain(&raw_manifest) {
+            if git::markers_remain(&raw_manifest) {
                 still_conflicted.push(path.clone());
             }
             continue;
         }
         if let Some(work) = repo_layout.work(path)?
-            && markers_remain(&work.data)
+            && git::markers_remain(&work.data)
         {
             still_conflicted.push(path.clone());
         }
@@ -1279,36 +1279,9 @@ fn prepare_rebase_step_conflict(
     state: &mut PullState,
     effective_force: bool,
 ) -> Result<BTreeSet<String>> {
-    let (step_old, step_incoming) = preflight(
-        repo,
-        manifest,
-        &result.manifest,
-        effective_force,
-        &state.materialized,
-    )?;
-    let step_blobs = list_tree_blobs_allowed(repo, &result.tree, &result.allowed_paths)?;
-    let step_paths: BTreeSet<String> = step_old
-        .keys()
-        .chain(step_incoming.keys())
-        .chain(step_blobs.keys())
-        .cloned()
-        .collect();
+    let step_paths =
+        preflight_conflict_paths(repo, manifest, result, effective_force, &state.materialized)?;
     let repo_layout = repo.with_layout(&step_paths);
-    for path in step_blobs.keys() {
-        repo_layout.validate_leaf(path)?;
-        if !step_old.contains_key(path) {
-            if state.materialized.contains(path) {
-                repo_layout.assert_base_unstaged(path)?;
-            } else {
-                repo_layout.staged_base_safe(path)?;
-            }
-        }
-        check_dirty_path(
-            &repo_layout,
-            path,
-            effective_force || state.materialized.contains(path),
-        )?;
-    }
     state
         .before
         .extend_paths(&repo_layout, &step_paths, effective_force)?;
@@ -1345,17 +1318,19 @@ fn continue_rebase(
             ops::validate_commit_tree_with_manifest(repo, &final_commit, &final_manifest)?;
             install_commit(
                 repo,
-                previous,
-                &state.original_head,
-                &final_commit,
-                state.branch.as_deref(),
-                &final_bytes,
-                &final_manifest,
-                Some(state.before),
-                effective_force,
-                &state.materialized,
+                InstallRequest {
+                    previous,
+                    original_head: &state.original_head,
+                    target_head: &final_commit,
+                    branch: state.branch.as_deref(),
+                    manifest_bytes: &final_bytes,
+                    manifest: &final_manifest,
+                    existing_before: Some(state.before),
+                    force: effective_force,
+                    materialized: &state.materialized,
+                },
             )?;
-            fs::remove_file(state_path(repo)?)?;
+            fs::remove_file(local_safe(repo, PULL_STATE)?)?;
             crate::say!("pull complete");
             Ok(0)
         }
@@ -1367,32 +1342,29 @@ fn continue_rebase(
         } => {
             let previous_materialized =
                 prepare_rebase_step_conflict(repo, manifest, &result, &mut state, effective_force)?;
-            let updated = PullState {
-                version: 2,
-                started_at_unix: state.started_at_unix,
-                operation: "rebase".into(),
-                original_head: state.original_head,
-                branch: state.branch,
-                merge_head: None,
-                current_onto: Some(onto),
-                current_commit: Some(current_commit),
-                rebase_todo: remaining,
-                force: effective_force,
-                materialized: state.materialized,
-                conflicted: result.conflicted.clone(),
-                merged_tree: result.tree.clone(),
-                before: state.before,
-            };
-            materialize_conflict(
+            enter_conflict(
                 repo,
                 manifest,
                 &result,
-                &updated,
+                &PullState {
+                    version: 2,
+                    started_at_unix: state.started_at_unix,
+                    operation: "rebase".into(),
+                    original_head: state.original_head,
+                    branch: state.branch,
+                    merge_head: None,
+                    current_onto: Some(onto),
+                    current_commit: Some(current_commit),
+                    rebase_todo: remaining,
+                    force: effective_force,
+                    materialized: state.materialized,
+                    conflicted: result.conflicted.clone(),
+                    merged_tree: result.tree.clone(),
+                    before: state.before,
+                },
                 effective_force,
                 &previous_materialized,
-            )?;
-            report_conflict(&updated.operation, &updated.conflicted);
-            Ok(3)
+            )
         }
     }
 }
@@ -1412,23 +1384,21 @@ fn continue_pull(repo: &Repo, force: bool) -> Result<i32> {
     }
     let state = read_state(repo)?.context("no pull is in progress")?;
     ensure!(
-        repo.overlay_head()? == state.original_head && repo.branch(true, false)? == state.branch,
+        head_matches(repo, &state.original_head, state.branch.as_deref())?,
         "overlay HEAD or branch changed while pull was pending; restore it or run overgit pull --abort"
     );
 
     let still_conflicted = remaining_conflict_markers(repo, &state, force)?;
     if !still_conflicted.is_empty() {
         if !crate::QUIET.load(Ordering::Relaxed) {
-            let list = still_conflicted
-                .iter()
-                .map(|p| display_path(p).into_owned())
-                .collect::<Vec<_>>()
-                .join(", ");
             println_labeled(
                 "",
                 "conflict:",
                 Style::Warning,
-                &format!("conflict markers remain in: {list}"),
+                &format!(
+                    "conflict markers remain in: {}",
+                    format_path_list(&still_conflicted)
+                ),
             );
             println_labeled(
                 "  ",
@@ -1475,17 +1445,19 @@ fn continue_pull(repo: &Repo, force: bool) -> Result<i32> {
         )?;
         install_commit(
             repo,
-            &previous,
-            &state.original_head,
-            &final_commit,
-            state.branch.as_deref(),
-            &manifest_bytes,
-            &manifest,
-            Some(state.before),
-            effective_force,
-            &state.materialized,
+            InstallRequest {
+                previous: &previous,
+                original_head: &state.original_head,
+                target_head: &final_commit,
+                branch: state.branch.as_deref(),
+                manifest_bytes: &manifest_bytes,
+                manifest: &manifest,
+                existing_before: Some(state.before),
+                force: effective_force,
+                materialized: &state.materialized,
+            },
         )?;
-        fs::remove_file(state_path(repo)?)?;
+        fs::remove_file(local_safe(repo, PULL_STATE)?)?;
         crate::say!("pull complete");
         return Ok(0);
     }
@@ -1516,38 +1488,26 @@ fn abort_pull(repo: &Repo) -> Result<i32> {
     }
     let state = read_state(repo)?.context("no pull is in progress")?;
     ensure!(
-        repo.overlay_head()? == state.original_head && repo.branch(true, false)? == state.branch,
+        head_matches(repo, &state.original_head, state.branch.as_deref())?,
         "overlay HEAD or branch changed while pull was pending; restore it before aborting"
     );
     let _guard = crate::mutation::GitIndexLock::acquire(&repo.index_path(true)?)?;
     let _refs = repo.hold_overlay_head()?;
     state.before.restore(repo)?;
-    fs::remove_file(state_path(repo)?)?;
+    fs::remove_file(local_safe(repo, PULL_STATE)?)?;
     crate::say!("aborted pull");
     Ok(0)
 }
 
 fn check_dirty_path(repo: &Repo, path: &str, force: bool) -> Result<()> {
-    match repo.work(path) {
-        Ok(Some(current)) => {
-            if !force && !repo.is_clean_work(path, &current, None, true)? {
-                bail!("uncommitted changes at {path:?}; commit them or use --force to overwrite");
-            }
-            Ok(())
-        }
-        Ok(None) => Ok(()),
-        Err(error) => {
-            if is_obstruction(repo, path)? {
-                ensure!(
-                    force,
-                    "directory obstruction at {path:?}; remove it or use --force to overwrite"
-                );
-                Ok(())
-            } else {
-                Err(error)
-            }
-        }
+    let (work, _) = repo.work_or_obstruction(path, force)?;
+    if let Some(current) = work
+        && !force
+        && !repo.is_clean_work(path, &current, None, true)?
+    {
+        bail!("uncommitted changes at {path:?}; commit them or use --force to overwrite");
     }
+    Ok(())
 }
 
 fn preflight(
@@ -1560,8 +1520,7 @@ fn preflight(
     let old_files = repo.managed_files(previous)?;
     let files = repo.managed_files(incoming)?;
     let layout = repo.with_layout(old_files.keys().chain(files.keys()));
-    let planner = ops::monitors_disabled(&layout).then(|| layout.for_inspection());
-    let repo = planner.as_ref().unwrap_or(&layout);
+    let repo = &layout;
     for dir in incoming.opaque.difference(&previous.opaque) {
         repo.assert_base_unstaged(dir)?;
     }
@@ -1597,78 +1556,50 @@ fn preflight(
     Ok((old_files, files))
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "atomic pull install coordinates rollback snapshot, refs, and target commit"
-)]
+struct InstallRequest<'a> {
+    previous: &'a Manifest,
+    original_head: &'a str,
+    target_head: &'a str,
+    branch: Option<&'a str>,
+    manifest_bytes: &'a [u8],
+    manifest: &'a Manifest,
+    existing_before: Option<BeforeInstall>,
+    force: bool,
+    materialized: &'a BTreeSet<String>,
+}
+
 fn publish_commit(
     current: &Repo,
-    previous: &Manifest,
+    req: &InstallRequest<'_>,
     previous_now: &Managed,
     incoming_now: &Managed,
-    manifest: &Manifest,
-    manifest_bytes: &[u8],
     index: &Path,
     target: tempfile::NamedTempFile,
     refs: git::RefTransaction,
-    force: bool,
-    materialized: &BTreeSet<String>,
 ) -> Result<()> {
     target.persist(index)?;
     let paths = previous_now
         .keys()
         .chain(incoming_now.keys())
-        .chain(materialized.iter());
+        .chain(req.materialized.iter());
     let repo = &current.with_layout(paths);
-    let release_candidates: BTreeSet<&String> =
-        previous_now.keys().chain(materialized.iter()).collect();
-    let mut released = Vec::new();
-    for path in release_candidates
-        .into_iter()
-        .filter(|path| !incoming_now.contains_key(*path))
-    {
-        released.push((path, repo.indexed(path, false)?));
-    }
-    released.sort_by_key(|(_, base)| base.is_some());
-    for (path, base) in released {
-        let allow_overwrite = force || materialized.contains(path);
-        repo.replace_managed_with_head_policy(
-            previous,
-            path,
-            base.as_ref(),
-            None,
-            allow_overwrite,
-            true,
-        )?;
-        repo.skip(path, false)?;
-    }
-    atomic_write(&repo.root.join(MANIFEST), manifest_bytes)?;
-    ops::reconcile_pull(repo, manifest, incoming_now, force, true, materialized)?;
-    refs.commit()
-}
-
-fn capture_install_recovery(
-    repo: &Repo,
-    paths: &BTreeSet<String>,
-    original_head: &str,
-    target_head: &str,
-    branch: Option<&str>,
-    existing_before: Option<BeforeInstall>,
-    force: bool,
-) -> Result<BeforeInstall> {
-    if let Some(mut before) = existing_before {
-        before.target_head = Some(target_head.to_owned());
-        before.extend_paths(repo, paths, force)?;
-        return Ok(before);
-    }
-    BeforeInstall::capture(
+    release_paths(
         repo,
-        paths.clone(),
-        original_head.to_owned(),
-        Some(target_head.to_owned()),
-        branch.map(str::to_owned),
-        force,
-    )
+        req.previous,
+        previous_now.keys().chain(req.materialized.iter()),
+        |path| incoming_now.contains_key(path),
+        req.force,
+        req.materialized,
+    )?;
+    atomic_write(&repo.root.join(MANIFEST), req.manifest_bytes)?;
+    ops::reconcile_pull(
+        repo,
+        req.manifest,
+        incoming_now,
+        req.force,
+        req.materialized,
+    )?;
+    refs.commit()
 }
 
 fn rollback_failed_install(
@@ -1681,11 +1612,11 @@ fn rollback_failed_install(
 ) -> Result<()> {
     let _refs = repo.hold_overlay_head()?;
     ensure!(
-        repo.overlay_head()? == original_head && repo.branch(true, false)?.as_deref() == branch,
+        head_matches(repo, original_head, branch)?,
         "{error:#}; overlay HEAD changed, preserve pull-install.json for manual recovery"
     );
     match recovery.restore(repo).and_then(|()| {
-        remove_if_exists(&state_path(repo)?)?;
+        remove_if_exists(&local_safe(repo, PULL_STATE)?)?;
         remove_if_exists(recovery_path)
     }) {
         Ok(()) => {
@@ -1697,117 +1628,147 @@ fn rollback_failed_install(
     }
 }
 
-#[allow(
-    clippy::too_many_arguments,
-    reason = "atomic pull install coordinates rollback snapshot, refs, and target commit"
-)]
-fn install_commit(
+struct PreparedInstall {
+    target: tempfile::NamedTempFile,
+    _guard: crate::mutation::GitIndexLock,
+    refs: git::RefTransaction,
+    current: Repo,
+    previous_now: Managed,
+    incoming_now: Managed,
+}
+
+fn prepare_install(
     repo: &Repo,
-    previous: &Manifest,
-    original_head: &str,
-    target_head: &str,
-    branch: Option<&str>,
-    manifest_bytes: &[u8],
-    manifest: &Manifest,
-    existing_before: Option<BeforeInstall>,
-    force: bool,
-    materialized: &BTreeSet<String>,
-) -> Result<()> {
-    let (old_files, incoming) = preflight(repo, previous, manifest, force, materialized)?;
+    req: &InstallRequest<'_>,
+    old_files: &Managed,
+    incoming: &Managed,
+    index: &Path,
+    recovery: &mut BeforeInstall,
+    recovery_path: &Path,
+) -> Result<PreparedInstall> {
+    let expected_index = recovery.overlay_index.clone();
+    let expected_manifest = recovery.manifest.clone();
+    let target = tempfile::NamedTempFile::new_in(index.parent().context("index has no parent")?)?;
+    repo.overlay([
+        "read-tree",
+        &format!("--index-output={}", target.path().display()),
+        req.target_head,
+    ])?;
+    let current = Repo::discover(&repo.root)?;
+    let (previous_now, incoming_now) = preflight(
+        &current,
+        req.previous,
+        req.manifest,
+        req.force,
+        req.materialized,
+    )?;
+    let current_paths: BTreeSet<_> = previous_now
+        .keys()
+        .chain(incoming_now.keys())
+        .chain(req.materialized.iter())
+        .cloned()
+        .collect();
+    let has_pull_state = local_safe(repo, PULL_STATE)?.exists();
+    if (previous_now != *old_files
+        || incoming_now != *incoming
+        || current.base(["ls-files", "--stage", "-z"])? != recovery.base_entries)
+        && !has_pull_state
+    {
+        let layout = current.with_layout(&current_paths);
+        recovery.snapshot_base(&layout, current_paths, req.force)?;
+        crate::repo::write_json(recovery_path, recovery)?;
+    }
+    let guard = crate::mutation::GitIndexLock::acquire(index)?;
+    let mut ref_cmd = repo.overlay_cmd();
+    ref_cmd.args(["-c", "core.hooksPath=/dev/null"]);
+    let refs = git::RefTransaction::prepare(
+        ref_cmd,
+        &format!("update HEAD {} {}\n", req.target_head, req.original_head),
+    )?;
+    ensure!(
+        head_matches(repo, req.original_head, req.branch)?,
+        "overlay HEAD changed during pull installation"
+    );
+    if !has_pull_state {
+        ensure!(
+            fs::read(index)? == expected_index
+                && fs::read(repo.root.join(MANIFEST))? == expected_manifest,
+            "original overlay changed during pull installation"
+        );
+    }
+    Ok(PreparedInstall {
+        target,
+        _guard: guard,
+        refs,
+        current,
+        previous_now,
+        incoming_now,
+    })
+}
+
+fn install_commit(repo: &Repo, mut req: InstallRequest<'_>) -> Result<()> {
+    let (old_files, incoming) = preflight(
+        repo,
+        req.previous,
+        req.manifest,
+        req.force,
+        req.materialized,
+    )?;
     let paths: BTreeSet<_> = old_files
         .keys()
         .chain(incoming.keys())
-        .chain(materialized.iter())
+        .chain(req.materialized.iter())
         .cloned()
         .collect();
     let repo = &repo.with_layout(&paths);
-    let mut recovery = capture_install_recovery(
-        repo,
-        &paths,
-        original_head,
-        target_head,
-        branch,
-        existing_before,
-        force,
-    )?;
-    let expected_index = recovery.overlay_index.clone();
-    let expected_manifest = recovery.manifest.clone();
-    let recovery_path = install_journal_path(repo)?;
+    let mut recovery = if let Some(mut before) = req.existing_before.take() {
+        before.target_head = Some(req.target_head.to_owned());
+        before.extend_paths(repo, &paths, req.force)?;
+        before
+    } else {
+        BeforeInstall::capture(
+            repo,
+            paths.clone(),
+            req.original_head.to_owned(),
+            Some(req.target_head.to_owned()),
+            req.branch.map(str::to_owned),
+            req.force,
+        )?
+    };
+    let recovery_path = local_safe(repo, INSTALL_JOURNAL)?;
     crate::repo::write_json(&recovery_path, &recovery)?;
 
     let index = repo.index_path(true)?;
-    let mut prepare = || -> Result<_> {
-        let target =
-            tempfile::NamedTempFile::new_in(index.parent().context("index has no parent")?)?;
-        repo.overlay([
-            "read-tree",
-            &format!("--index-output={}", target.path().display()),
-            target_head,
-        ])?;
-        let current = Repo::discover(&repo.root)?;
-        let (previous_now, incoming_now) =
-            preflight(&current, previous, manifest, force, materialized)?;
-        let current_paths: BTreeSet<_> = previous_now
-            .keys()
-            .chain(incoming_now.keys())
-            .chain(materialized.iter())
-            .cloned()
-            .collect();
-        if (previous_now != old_files
-            || incoming_now != incoming
-            || current.base(["ls-files", "--stage", "-z"])? != recovery.base_entries)
-            && !state_path(repo)?.exists()
-        {
-            let layout = current.with_layout(&current_paths);
-            recovery.snapshot_base(&layout, current_paths, force)?;
-            crate::repo::write_json(&recovery_path, &recovery)?;
-        }
-        let guard = crate::mutation::GitIndexLock::acquire(&index)?;
-        let mut ref_cmd = repo.overlay_cmd();
-        ref_cmd.args(["-c", "core.hooksPath=/dev/null"]);
-        let refs = git::RefTransaction::prepare(
-            ref_cmd,
-            &format!("update HEAD {target_head} {original_head}\n"),
-        )?;
-        ensure!(
-            repo.overlay_head()? == original_head && repo.branch(true, false)?.as_deref() == branch,
-            "overlay HEAD changed during pull installation"
-        );
-        if !state_path(repo)?.exists() {
-            ensure!(
-                fs::read(&index)? == expected_index
-                    && fs::read(repo.root.join(MANIFEST))? == expected_manifest,
-                "original overlay changed during pull installation"
-            );
-        }
-        Ok((target, guard, refs, current, previous_now, incoming_now))
-    };
-    let (target, _guard, refs, current, previous_now, incoming_now) = match prepare() {
-        Ok(tuple) => tuple,
+    let prepared = match prepare_install(
+        repo,
+        &req,
+        &old_files,
+        &incoming,
+        &index,
+        &mut recovery,
+        &recovery_path,
+    ) {
+        Ok(prepared) => prepared,
         Err(error) => {
             drop(fs::remove_file(&recovery_path));
             return Err(error);
         }
     };
     if let Err(error) = publish_commit(
-        &current,
-        previous,
-        &previous_now,
-        &incoming_now,
-        manifest,
-        manifest_bytes,
+        &prepared.current,
+        &req,
+        &prepared.previous_now,
+        &prepared.incoming_now,
         &index,
-        target,
-        refs,
-        force,
-        materialized,
+        prepared.target,
+        prepared.refs,
     ) {
         return rollback_failed_install(
             repo,
             recovery,
             &recovery_path,
-            original_head,
-            branch,
+            req.original_head,
+            req.branch,
             error,
         );
     }
@@ -1822,7 +1783,7 @@ enum InstallRecovery {
 }
 
 fn recover_install(repo: &Repo) -> Result<InstallRecovery> {
-    let path = install_journal_path(repo)?;
+    let path = local_safe(repo, INSTALL_JOURNAL)?;
     let Some(recovery) = read_install_journal(repo)? else {
         return Ok(InstallRecovery::None);
     };
@@ -1836,7 +1797,7 @@ fn recover_install(repo: &Repo) -> Result<InstallRecovery> {
     if recovery.target_head.as_deref() == Some(current_head.as_str())
         && current_head != recovery.original_head
     {
-        remove_if_exists(&state_path(repo)?)?;
+        remove_if_exists(&local_safe(repo, PULL_STATE)?)?;
         fs::remove_file(path)?;
         return Ok(InstallRecovery::AlreadyInstalled);
     }
@@ -1845,12 +1806,16 @@ fn recover_install(repo: &Repo) -> Result<InstallRecovery> {
         "original HEAD changed after interrupted pull installation; inspect pull-install.json"
     );
     recovery.restore(repo)?;
-    remove_if_exists(&state_path(repo)?)?;
+    remove_if_exists(&local_safe(repo, PULL_STATE)?)?;
     fs::remove_file(path)?;
     Ok(InstallRecovery::RolledBack)
 }
 
 impl BeforeInstall {
+    fn validate(&self, repo: &Repo) -> Result<()> {
+        Manifest::parse(&self.manifest)?;
+        repo.with_layout(self.work.keys()).validate_work(&self.work)
+    }
     fn capture(
         repo: &Repo,
         paths: BTreeSet<String>,
@@ -1956,14 +1921,12 @@ fn saved_base_flags(
         tempfile::NamedTempFile::new_in(index.parent().context("index has no parent")?)?;
     fs::write(temporary.path(), bytes)?;
     let flags = repo.flag_bytes(Some(temporary.path()))?;
-    let mut saved = Vec::new();
-    for row in git::records(&flags) {
-        if let Some(path) = row.get(2..).and_then(|p| str::from_utf8(p).ok())
-            && work.contains_key(path)
-        {
-            ensure!(row.len() >= 3 && row[1] == b' ', "invalid base flag record");
-            saved.push((path.to_owned(), row[0]));
-        }
-    }
-    Ok(saved)
+    ensure!(
+        git::records(&flags).all(|row| row.len() >= 3 && row[1] == b' '),
+        "invalid base flag record"
+    );
+    Ok(git::flag_records(&flags)
+        .filter(|(path, _)| work.contains_key(*path))
+        .map(|(path, flag)| (path.to_owned(), flag))
+        .collect())
 }

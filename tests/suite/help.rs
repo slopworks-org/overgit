@@ -38,7 +38,7 @@ fn every_command_help_works_without_git_or_a_repository() -> anyhow::Result<()> 
         "worktree prune",
         "update",
     ] {
-        let output = Command::new(env!("CARGO_BIN_EXE_overgit"))
+        let output = Command::new(support::overgit_bin())
             .current_dir(temp.path())
             .env_clear()
             .env("PATH", temp.path())
@@ -62,7 +62,7 @@ fn version_matches_build_or_package_version() -> anyhow::Result<()> {
         Some(version) if !version.is_empty() => version,
         _ => env!("CARGO_PKG_VERSION"),
     };
-    let output = Command::new(env!("CARGO_BIN_EXE_overgit"))
+    let output = Command::new(support::overgit_bin())
         .arg("--version")
         .output()?;
     output.assert_success();
@@ -74,7 +74,7 @@ fn version_matches_build_or_package_version() -> anyhow::Result<()> {
 fn safety_help_warns_about_raw_clean_and_stash_all() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     for subcommand in ["init", "base", "attach"] {
-        let output = Command::new(env!("CARGO_BIN_EXE_overgit"))
+        let output = Command::new(support::overgit_bin())
             .current_dir(temp.path())
             .args([subcommand, "--help"])
             .output()?;
@@ -96,7 +96,7 @@ fn safety_help_warns_about_raw_clean_and_stash_all() -> anyhow::Result<()> {
 fn help_clarifies_attach_sync_and_base_pull_workflow() -> anyhow::Result<()> {
     let temp = tempfile::tempdir()?;
     let run_help = |args: &[&str]| -> anyhow::Result<String> {
-        let output = Command::new(env!("CARGO_BIN_EXE_overgit"))
+        let output = Command::new(support::overgit_bin())
             .current_dir(temp.path())
             .args(args)
             .output()?;
@@ -151,7 +151,7 @@ fn help_clarifies_attach_sync_and_base_pull_workflow() -> anyhow::Result<()> {
     );
 
     for removed_cmd in ["apply", "restore", "recovery"] {
-        let removed = Command::new(env!("CARGO_BIN_EXE_overgit"))
+        let removed = Command::new(support::overgit_bin())
             .current_dir(temp.path())
             .arg(removed_cmd)
             .output()?;

@@ -1,0 +1,1598 @@
+namespace overgit.bootstrap
+
+// Overlay bootstrap, configuration, managed base hooks, cloning, and paired
+// worktree management — full behavioral port of `src/bootstrap.rs`.
+
+priv const OVERLAY_EXCLUDES: [str; 4] = [
+    "/.git",
+    "/.overgit/gitdir",
+    "/.overgit/.git",
+    "/.overgit/local/",
+]
+
+priv const HOOK_BEGIN: str = "# BEGIN overgit managed hook"
+priv const HOOK_END: str = "# END overgit managed hook"
+priv const MANAGED_HOOKS: [str; 3] = [
+    "post-merge",
+    "post-checkout",
+    "post-rewrite",
+]
+
+priv fn say(quiet: bool, msg: str) needs { std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    if !quiet {
+        try {
+            std.sys.Stdio.write_out("$msg\n")?
+        } catch {
+            e => fail overgit.sys.io_err("cannot write stdout", e),
+        }
+    }
+}
+
+priv fn exists_follow_bool(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        overgit.sys.exists_follow(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn exists_follow_checked(path: str) -> bool needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    try {
+        overgit.sys.exists_follow(path)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot inspect $path", e),
+    }
+}
+
+priv fn stat_follow_is_file(path: str) -> bool needs { std.sys.Fs } {
+    let meta: Option<std.sys.Stat> = try {
+        overgit.sys.stat_follow_opt(path)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match meta {
+        .Some(st) => st.kind is .File,
+        .None => false,
+    }
+}
+
+priv fn stat_follow_is_dir(path: str) -> bool needs { std.sys.Fs } {
+    let meta: Option<std.sys.Stat> = try {
+        overgit.sys.stat_follow_opt(path)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match meta {
+        .Some(st) => st.kind is .Dir,
+        .None => false,
+    }
+}
+
+priv fn bytes_eq_str(bytes: [u8], s: str) -> bool {
+    if bytes.len() != s.len() {
+        return false
+    }
+    for i in 0u64..bytes.len() {
+        if bytes[i] != s.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_starts_with_str(bytes: [u8], prefix: str) -> bool {
+    if bytes.len() < prefix.len() {
+        return false
+    }
+    for i in 0u64..prefix.len() {
+        if bytes[i] != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_to_vec(slice: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(slice.len())
+    b.push_bytes(slice)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+/// Splits `s` like Rust `str::lines()` (empty string yields 0 lines; trailing `\n` does not
+/// create a trailing empty element; strips `\r` immediately before `\n`).
+priv fn split_lines_rust(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    if s.is_empty() {
+        return out
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == '\n' {
+            let end: u64 = if i > start && s.byte(i - 1u64) == '\r' {
+                i - 1u64
+            } else {
+                i
+            }
+            let line: view str = s[start..end]
+            out.push(line.to_owned())
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < s.len() {
+        let line: view str = s[start..s.len()]
+        out.push(line.to_owned())
+    }
+    out
+}
+
+/// Splits `s` into `(start_offset, end_offset)` spans like Rust `str::split_inclusive('\n')`.
+priv fn split_inclusive_lf_spans(s: str) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    if s.is_empty() {
+        return out
+    }
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < s.len() {
+        if s.byte(i) == '\n' {
+            out.push((start, i + 1u64))
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if start < s.len() {
+        out.push((start, s.len()))
+    }
+    out
+}
+
+priv fn trim_end_crlf(s: str) -> view str {
+    let end: u64 = s.len()
+    while end > 0u64 {
+        let b: u8 = s.byte(end - 1u64)
+        if b == '\n' || b == '\r' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    s[0u64..end]
+}
+
+priv fn is_ascii_whitespace(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Cu8
+}
+
+priv fn trim_ascii_end_bytes(bytes: [u8]) -> [u8] {
+    let end: u64 = bytes.len()
+    while end > 0u64 && is_ascii_whitespace(bytes[end - 1u64]) {
+        end -= 1u64
+    }
+    bytes[0u64..end]
+}
+
+priv fn strip_trailing_eol_bytes(bytes: [u8]) -> [u8] {
+    let end: u64 = bytes.len()
+    while end > 0u64 {
+        let b: u8 = bytes[end - 1u64]
+        if b == '\n' || b == '\r' {
+            end -= 1u64
+        } else {
+            break
+        }
+    }
+    bytes[0u64..end]
+}
+
+priv fn content_has_lf_line(content: [u8], pattern: str) -> bool {
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= content.len() {
+        if i == content.len() || content[i] == '\n' {
+            if bytes_eq_str(content[start..i], pattern) {
+                return true
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn init_prepare(
+    cwd: str,
+    remote: Option<str>,
+    branch: str,
+) -> overgit.repo.Repo needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let repo: overgit.repo.Repo = overgit.repo.Repo.discover(cwd)?
+    let lock: overgit.sys.FileLock = repo.lock()?
+    defer overgit.sys.FileLock.release(move lock)
+    init_prepare_locked(mut repo, cwd, remote, branch)?
+    repo
+}
+
+priv fn init_prepare_locked(
+    mut repo: overgit.repo.Repo,
+    cwd: str,
+    remote: Option<str>,
+    branch: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    repo.assert_idle()?
+    let _ = repo.base(["check-ref-format", "--branch", branch.clone()])?
+    let resolved_remote: Option<str> = match remote {
+        .Some(r) => .Some(remote_url(cwd, r)?),
+        .None => .None,
+    }
+    repo.assert_no_external_worktree()?
+    if exists_follow_bool(repo.overlay_dir()) {
+        fail overgit.sys.err("an overlay already exists")
+    }
+    let _ = empty_overlay_directory(mut repo)?
+    let protection: Vec<u8> = overgit.ops.exclude_bytes(mut repo, .Some(overgit.model.Manifest.default()), true)?
+    repo.protect(protection.view_of())?
+    let init_cmd: overgit.git.GitCmd = repo.overlay_cmd()
+    init_cmd.args(["init", "--initial-branch", branch.clone()])
+    let _ = init_cmd.run_checked()?
+    configure(mut repo)?
+    if resolved_remote is .Some(remote_val) {
+        let _ = repo.overlay(["remote", "add", "origin", remote_val])?
+        let _ = repo.overlay(["config", "branch.$branch.remote", "origin"])?
+        let _ = repo.overlay(["config", "branch.$branch.merge", "refs/heads/$branch"])?
+    }
+    repo.save_manifest(overgit.model.Manifest.default())?
+}
+
+/// Initializes a new empty overlay in the base repository containing `cwd`.
+pub fn init(
+    cwd: str,
+    remote: Option<str>,
+    branch: str,
+    quiet: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    let repo: overgit.repo.Repo = overgit.repo.Repo.discover(cwd)?
+    let lock: overgit.sys.FileLock = repo.lock()?
+    defer overgit.sys.FileLock.release(move lock)
+    init_prepare_locked(mut repo, cwd, remote, branch)?
+    overgit.commit.initialize(mut repo)?
+    say(quiet, "created overlay on branch $branch")?
+    0u8
+}
+
+/// Ensures overlay Git configuration (`core.bare`, `extensions.worktreeConfig`,
+/// per-worktree `core.worktree`, `status.showUntrackedFiles`, and overlay `info/exclude`)
+/// matches Overgit's invariants.
+pub fn configure(
+    mut repo: overgit.repo.Repo,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let worktree: str = if stat_follow_is_file(repo.overlay_dir()) {
+        repo.root.clone()
+    } else {
+        "../.."
+    }
+    let list_cmd: overgit.git.GitCmd = repo.overlay_cmd()
+    list_cmd.args(["config", "--show-scope", "--null", "--list"])
+    let scoped: Vec<u8> = list_cmd.run_checked()?
+
+    let local: Map<str, Vec<u8>> = Map.new()
+    let wt: Map<str, Vec<u8>> = Map.new()
+    let fields: Vec<Vec<u8>> = split_nul_all(scoped.view_of())
+    let idx: u64 = 0u64
+    while idx < fields.len() {
+        let scope: [u8] = fields[idx].view_of()
+        if scope.is_empty() {
+            break
+        }
+        if idx + 1u64 >= fields.len() {
+            break
+        }
+        let entry: [u8] = fields[idx + 1u64].view_of()
+        idx += 2u64
+        let nl_pos: Option<u64> = find_byte(entry, '\n')
+        let (key_bytes, val_bytes): ([u8], [u8]) = match nl_pos {
+            .Some(pos) => (entry[0u64..pos], entry[(pos + 1u64)..entry.len()]),
+            .None => (entry, entry[entry.len()..entry.len()]),
+        }
+        let key_opt: Option<str> = try {
+            .Some(std.text.from_utf8_slice(key_bytes)?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        if key_opt is .Some(key_str) {
+            if bytes_eq_str(scope, "local") {
+                local.insert(move key_str, bytes_to_vec(val_bytes))
+            } else if bytes_eq_str(scope, "worktree") {
+                wt.insert(move key_str, bytes_to_vec(val_bytes))
+            }
+        }
+    }
+
+    let modified: bool = false
+    if !map_value_eq_str(local, "core.bare", "false") {
+        let _ = repo.overlay(["config", "core.bare", "false"])?
+        modified = true
+    }
+    if !map_value_eq_str(local, "extensions.worktreeconfig", "true") {
+        let _ = repo.overlay(["config", "extensions.worktreeConfig", "true"])?
+        modified = true
+    }
+    if !map_value_eq_str(wt, "core.worktree", worktree) {
+        let _ = repo.overlay(["config", "--worktree", "core.worktree", worktree])?
+        modified = true
+    }
+    // core.worktree is per checkout, never shared with linked overlay worktrees.
+    if local.contains("core.worktree") {
+        let unset_cmd: overgit.git.GitCmd = repo.overlay_cmd()
+        unset_cmd.args(["config", "--local", "--unset-all", "core.worktree"])
+        let result: overgit.git.GitOutput = unset_cmd.run_output()?
+        if !(result.success() || (result.exit_code() is .Some(5u8))) {
+            fail overgit.sys.err("cannot remove shared overlay core.worktree")
+        }
+        modified = true
+    }
+    if !map_value_eq_str(local, "status.showuntrackedfiles", "no") {
+        let _ = repo.overlay(["config", "status.showUntrackedFiles", "no"])?
+        modified = true
+    }
+    if modified {
+        repo.invalidate_overlay()
+    }
+    if overlay_excludes(mut repo)? is .Some((path, content)) {
+        overgit.repo.atomic_write(path, content.view_of())?
+    }
+}
+
+priv fn split_nul_all(bytes: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == 0u8 {
+            out.push(bytes_to_vec(bytes[start..i]))
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+priv fn find_byte(bytes: [u8], needle: u8) -> Option<u64> {
+    for i in 0u64..bytes.len() {
+        if bytes[i] == needle {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+priv fn map_value_eq_str(map: Map<str, Vec<u8>>, key: str, expected: str) -> bool {
+    match map.get_view(key) {
+        .Some(val) => bytes_eq_str(val.view_of(), expected),
+        .None => false,
+    }
+}
+
+/// Computes desired overlay `info/exclude` content if any required exclude pattern is missing.
+/// Returns `.Some((exclude_path, updated_bytes))` when drift exists, or `.None` when up to date.
+pub fn overlay_excludes(
+    mut repo: overgit.repo.Repo,
+) -> Option<(str, Vec<u8>)> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let common: str = repo.overlay_common()?
+    let exclude: str = overgit.repo.path_join(common, "info/exclude")
+    overgit.repo.ensure_not_symlink(exclude)?
+    let existing: Vec<u8> = overgit.repo.optional_bytes(exclude)? ?? []
+    let content: std.bytes.Bytes = std.bytes.Bytes.with_capacity(existing.len() + 64u64)
+    content.push_bytes(existing.view_of())
+    let original_len: u64 = content.len()
+    for i in 0u64..OVERLAY_EXCLUDES.len {
+        let pattern: str = OVERLAY_EXCLUDES[i]
+        if !content_has_lf_line(content.view_of(), pattern) {
+            if !content.is_empty() && content.view_of()[content.len() - 1u64] != '\n' {
+                content.push_byte('\n')
+            }
+            content.push_str(pattern)
+            content.push_byte('\n')
+        }
+    }
+    if content.len() != original_len {
+        .Some((exclude, std.bytes.Bytes.into_vec(move content)))
+    } else {
+        .None
+    }
+}
+
+priv fn empty_overlay_directory(
+    mut repo: overgit.repo.Repo,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let superproject: Vec<u8> = repo.base(["rev-parse", "--show-superproject-working-tree"])?
+    if !superproject.is_empty() {
+        fail overgit.sys.err("submodule overlays are unsupported")
+    }
+    let destination: str = overgit.repo.path_join(repo.root, ".overgit")
+    overgit.repo.ensure_not_symlink(destination)?
+    if exists_follow_bool(destination) {
+        let listing: std.os.DirListing = try {
+            std.sys.Fs.list_lossless(destination)?
+        } catch {
+            e => fail overgit.sys.io_err("cannot read $destination", e),
+        }
+        if !listing.entries.is_empty() || !listing.invalid.is_empty() {
+            fail overgit.sys.err("nonempty .overgit directory; refusing to overwrite it")
+        }
+    } else {
+        try {
+            std.sys.Fs.create_dir(destination)?
+        } catch {
+            e => fail overgit.sys.io_err("cannot create $destination", e),
+        }
+    }
+    destination
+}
+
+priv fn clone_origin(
+    repo: overgit.repo.Repo,
+    overlay: bool,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let list_cmd: overgit.git.GitCmd = repo.command(overlay)
+    list_cmd.arg("remote")
+    let remotes_raw: Vec<u8> = list_cmd.run_checked()?
+    let remotes: str = overgit.git.text(remotes_raw)?
+    let lines: Vec<str> = split_lines_rust(remotes)
+    let has_origin: bool = false
+    for i in 0u64..lines.len() {
+        if lines[i] == "origin" {
+            has_origin = true
+            break
+        }
+    }
+    let remote_name: str = if has_origin {
+        "origin"
+    } else if lines.is_empty() {
+        fail overgit.sys.err("existing repository has no origin")
+    } else if lines.len() > 1u64 {
+        fail overgit.sys.err("existing repository has multiple remotes and no origin")
+    } else {
+        lines[0u64].clone()
+    }
+    let url_cmd: overgit.git.GitCmd = repo.command(overlay)
+    url_cmd.args(["remote", "get-url", remote_name])
+    let url_raw: Vec<u8> = url_cmd.run_checked()?
+    overgit.git.text(url_raw)?
+}
+
+priv fn is_remote_url(url: str) -> bool {
+    if url.starts_with("/") {
+        return false
+    }
+    let first_slash: Option<u64> = try {
+        .Some(url.find("/")?)
+    } catch {
+        NotFound => .None,
+    }
+    let first_seg: view str = match first_slash {
+        .Some(pos) => url[0u64..pos],
+        .None => url[0u64..url.len()],
+    }
+    first_seg.contains(":")
+}
+
+priv fn remote_url(cwd: str, url: str) -> str needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    if url.is_empty() {
+        fail overgit.sys.err("remote URL must not be empty")
+    }
+    if is_remote_url(url) || url.starts_with("/") {
+        return url.clone()
+    }
+    let abs_cwd: str = if cwd.starts_with("/") {
+        cwd.clone()
+    } else {
+        overgit.sys.canonicalize_existing(cwd)?
+    }
+    overgit.repo.path_join(abs_cwd, url)
+}
+
+priv fn resolve_overlay_clone_url(cwd: str, url: str) -> str needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let resolved: str = remote_url(cwd, url)?
+    if is_remote_url(resolved) {
+        return resolved
+    }
+    local_clone_source(resolved)?
+}
+
+priv fn has_gitfile_prefix(path: str) -> bool needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot open $path", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let buf: Result<Vec<u8>, std.sys.IoError> = try {
+        .Ok(std.sys.Fs.read_exact_at(fd, 0u64, 8u64)?)
+    } catch {
+        e => .Err(e),
+    }
+    match buf {
+        .Ok(bytes) => bytes_eq_str(bytes.view_of(), "gitdir: "),
+        .Err(std.sys.IoError { kind: .UnexpectedEof, .. }) => false,
+        .Err(e) => fail overgit.sys.io_err("cannot read $path", e),
+    }
+}
+
+priv fn gitfile_target_if_valid(path: str) -> Option<str> needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    overgit.repo.ensure_not_symlink(path)?
+    if !has_gitfile_prefix(path)? {
+        return .None
+    }
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot read $path", e),
+    }
+    let line: [u8] = strip_trailing_eol_bytes(bytes.view_of())
+    if !bytes_starts_with_str(line, "gitdir: ") {
+        return .None
+    }
+    let raw: [u8] = line[8u64..line.len()]
+    if raw.is_empty() {
+        return .None
+    }
+    let target: str = try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => fail overgit.sys.err("non-UTF-8 gitdir target in $path"),
+    }
+    let resolved: str = if target.starts_with("/") {
+        target
+    } else {
+        let .Some(parent) = overgit.repo.path_parent(path) else {
+            fail overgit.sys.err("gitfile has no parent")
+        }
+        overgit.repo.path_join(parent, target)
+    }
+    overgit.repo.ensure_not_symlink(resolved)?
+    .Some(resolved)
+}
+
+priv fn lstat_checked(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    try {
+        overgit.sys.lstat_opt(path)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot stat $path", e),
+    }
+}
+
+priv fn has_git_object_and_ref_dirs(dir: str) -> bool needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let .Some(meta) = lstat_checked(dir)? else {
+        return false
+    }
+    if meta.kind is .Symlink {
+        fail overgit.sys.err("refusing symlink at $dir")
+    }
+    if !(meta.kind is .Dir) {
+        return false
+    }
+    let objects: str = overgit.repo.path_join(dir, "objects")
+    let .Some(objects_meta) = lstat_checked(objects)? else {
+        return false
+    }
+    if objects_meta.kind is .Symlink {
+        fail overgit.sys.err("refusing symlink at $objects")
+    }
+    if !(objects_meta.kind is .Dir) {
+        return false
+    }
+    let has_refs: bool = false
+    let ref_dirs: [str; 2] = ["refs", "reftable"]
+    for i in 0u64..ref_dirs.len {
+        let entry: str = overgit.repo.path_join(dir, ref_dirs[i])
+        if lstat_checked(entry)? is .Some(entry_meta) {
+            if entry_meta.kind is .Symlink {
+                fail overgit.sys.err("refusing symlink at $entry")
+            }
+            if entry_meta.kind is .Dir {
+                has_refs = true
+            }
+        }
+    }
+    has_refs
+}
+
+priv fn is_git_dir(path: str) -> bool needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let .Some(meta) = lstat_checked(path)? else {
+        return false
+    }
+    if meta.kind is .Symlink {
+        fail overgit.sys.err("refusing symlink at $path")
+    }
+    if !(meta.kind is .Dir) {
+        return false
+    }
+    let head: str = overgit.repo.path_join(path, "HEAD")
+    let .Some(head_meta) = lstat_checked(head)? else {
+        return false
+    }
+    if head_meta.kind is .Symlink {
+        fail overgit.sys.err("refusing symlink at $head")
+    }
+    if !(head_meta.kind is .File) {
+        return false
+    }
+    let commondir: str = overgit.repo.path_join(path, "commondir")
+    if lstat_checked(commondir)? is .Some(commondir_meta) {
+        if commondir_meta.kind is .Symlink {
+            fail overgit.sys.err("refusing symlink at $commondir")
+        }
+        if commondir_meta.kind is .File {
+            let bytes: Vec<u8> = try {
+                std.sys.Fs.read(commondir)?
+            } catch {
+                e => fail overgit.sys.io_err("cannot read $commondir", e),
+            }
+            let raw: [u8] = trim_ascii_end_bytes(bytes.view_of())
+            if !raw.is_empty() {
+                let target: str = try {
+                    std.text.from_utf8_slice(raw)?
+                } catch {
+                    std.Malformed { .. } => fail overgit.sys.err("non-UTF-8 commondir in $commondir"),
+                }
+                let common: str = if target.starts_with("/") {
+                    target
+                } else {
+                    overgit.repo.path_join(path, target)
+                }
+                overgit.repo.ensure_not_symlink(common)?
+                if has_git_object_and_ref_dirs(common)? {
+                    return true
+                }
+            }
+        }
+    }
+    has_git_object_and_ref_dirs(path)?
+}
+
+priv fn local_clone_source(path: str) -> str needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    overgit.repo.ensure_not_symlink(path)?
+    let .Some(meta) = lstat_checked(path)? else {
+        return path.clone()
+    }
+    if meta.kind is .File {
+        if gitfile_target_if_valid(path)? is .Some(target) {
+            let _ = is_git_dir(target)?
+        }
+        return path.clone()
+    }
+    if !(meta.kind is .Dir) {
+        return path.clone()
+    }
+    if is_git_dir(path)? {
+        return path.clone()
+    }
+    let candidate: str = overgit.repo.path_join(path, "gitdir")
+    overgit.repo.ensure_not_symlink(candidate)?
+    if lstat_checked(candidate)? is .Some(candidate_meta) {
+        if candidate_meta.kind is .Dir {
+            if is_git_dir(candidate)? {
+                return candidate
+            }
+        } else if candidate_meta.kind is .File {
+            if gitfile_target_if_valid(candidate)? is .Some(target) {
+                if is_git_dir(target)? {
+                    return candidate
+                }
+            }
+        }
+    }
+    let legacy: str = overgit.repo.path_join(path, ".git")
+    overgit.repo.ensure_not_symlink(legacy)?
+    if lstat_checked(legacy)? is .Some(legacy_meta) {
+        if legacy_meta.kind is .Dir {
+            let _ = is_git_dir(legacy)?
+        } else if legacy_meta.kind is .File {
+            if gitfile_target_if_valid(legacy)? is .Some(target) {
+                let _ = is_git_dir(target)?
+            }
+        }
+    }
+    path.clone()
+}
+
+priv fn canonical_local_git_source(path: str) -> Option<str> needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let source: str = local_clone_source(path)?
+    let .Some(meta) = lstat_checked(source)? else {
+        return .None
+    }
+    let effective: str = if (meta.kind is .Dir) && !is_git_dir(source)? {
+        let legacy: str = overgit.repo.path_join(source, ".git")
+        overgit.repo.ensure_not_symlink(legacy)?
+        if lstat_checked(legacy)?.is_some() {
+            legacy
+        } else {
+            source
+        }
+    } else {
+        source
+    }
+    let .Some(effective_meta) = lstat_checked(effective)? else {
+        return .None
+    }
+    overgit.repo.ensure_not_symlink(effective)?
+    if effective_meta.kind is .File {
+        if gitfile_target_if_valid(effective)? is .Some(target) {
+            effective = target
+            overgit.repo.ensure_not_symlink(effective)?
+            if lstat_checked(effective)?.is_none() {
+                return .None
+            }
+        }
+    }
+    .Some(overgit.sys.canonicalize_existing(effective)?)
+}
+
+priv fn clone_origins_match(
+    repo: overgit.repo.Repo,
+    existing_origin: str,
+    requested_url: str,
+) -> bool needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    if existing_origin == requested_url {
+        return true
+    }
+    if is_remote_url(existing_origin) || is_remote_url(requested_url) {
+        return false
+    }
+    let existing_resolved: str = resolve_overlay_clone_url(repo.root, existing_origin)?
+    if existing_resolved == requested_url {
+        return true
+    }
+    let existing_canonical: Option<str> = canonical_local_git_source(existing_resolved)?
+    let requested_canonical: Option<str> = canonical_local_git_source(requested_url)?
+    match (existing_canonical, requested_canonical) {
+        (.Some(a), .Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// Clones an overlay repository (and optionally its base repository first).
+/// Repeating `clone` with the same overlay remote and branch is idempotent.
+pub fn clone(
+    cwd: str,
+    url: str,
+    directory: Option<str>,
+    base_url: Option<str>,
+    branch: Option<str>,
+    quiet: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    let resolved_url: str = resolve_overlay_clone_url(cwd, url)?
+    let target: str = match directory {
+        .Some(dir) => overgit.repo.path_join(cwd, dir),
+        .None => cwd.clone(),
+    }
+    if base_url is .Some(base_raw) {
+        let base_resolved: str = remote_url(cwd, base_raw)?
+        if exists_follow_bool(overgit.repo.path_join(target, ".git")) {
+            let existing: overgit.repo.Repo = overgit.repo.Repo.discover(target)?
+            let origin: str = clone_origin(existing, false)?
+            if origin != base_resolved {
+                fail overgit.sys.err("existing base has a different origin")
+            }
+        } else {
+            let clone_base_cmd: overgit.git.GitCmd = overgit.git.command(cwd)
+            clone_base_cmd.args(["clone", "--", base_resolved, target.clone()])
+            let _ = clone_base_cmd.run_checked()?
+        }
+    }
+    let repo: overgit.repo.Repo = overgit.repo.Repo.discover(target)?
+    let lock: overgit.sys.FileLock = repo.lock()?
+    defer overgit.sys.FileLock.release(move lock)
+    repo.assert_idle()?
+    repo.assert_no_sync()?
+    repo.assert_no_pull()?
+    overgit.mutation.assert_clear(repo)?
+    if repo.detached() {
+        fail overgit.sys.err("overlay is detached; attach before cloning again")
+    }
+    repo.assert_no_external_worktree()?
+    if exists_follow_bool(repo.overlay_dir()) {
+        let origin: str = clone_origin(repo, true)?
+        if !clone_origins_match(repo, origin, resolved_url)? {
+            fail overgit.sys.err("existing overlay has a different origin")
+        }
+        if branch is .Some(req_branch) {
+            let current: str = overgit.git.text(repo.overlay(["symbolic-ref", "--short", "HEAD"])?)?
+            if current != req_branch {
+                fail overgit.sys.err("existing overlay is on branch $current; requested $req_branch")
+            }
+        }
+        // An interrupted first clone may have an index but no materialized manifest.
+        let manifest_path: str = overgit.repo.path_join(repo.root, overgit.model.MANIFEST)
+        if !exists_follow_checked(manifest_path)? {
+            let idx_path: str = repo.index_path(true)?
+            if !exists_follow_checked(idx_path)? {
+                configure(mut repo)?
+                let _ = repo.overlay(["reset", "--mixed", "HEAD"])?
+            }
+            materialize_manifest(mut repo)?
+        }
+        let _ = overgit.ops.reconcile(mut repo, false, false, quiet)?
+        say(quiet, "overlay already present in ${repo.root}")?
+        return 0u8
+    }
+    let _ = empty_overlay_directory(mut repo)?
+    let protection: Vec<u8> = overgit.ops.exclude_bytes(mut repo, .Some(overgit.model.Manifest.default()), true)?
+    repo.protect(protection.view_of())?
+    {
+        let temp_checkout: overgit.repo.ScratchDir = overgit.repo.ScratchDir.new("overgit-clone-")?
+        defer overgit.repo.ScratchDir.close_quiet(move temp_checkout)
+        let separate_git_dir: str = "--separate-git-dir=${overgit.repo.path_join(repo.root, overgit.repo.OVERLAY_GIT_DIR)}"
+        let cmd: overgit.git.GitCmd = repo.base_cmd()
+        cmd.args(["clone", "--no-checkout", separate_git_dir])
+        if branch is .Some(b) {
+            cmd.arg("--branch")
+            cmd.arg(b)
+        }
+        cmd.args(["--", resolved_url, overgit.repo.path_join(temp_checkout.path, "checkout")])
+        let _ = cmd.run_checked()?
+    }
+    install_checkout(mut repo, quiet)?
+    say(quiet, "cloned overlay into ${repo.root}")?
+    0u8
+}
+
+priv fn install_checkout(
+    mut repo: overgit.repo.Repo,
+    quiet: bool,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    configure(mut repo)?
+    let _ = repo.overlay(["reset", "--mixed", "HEAD"])?
+    materialize_manifest(mut repo)?
+    let _ = overgit.ops.reconcile(mut repo, false, false, quiet)?
+}
+
+priv fn materialize_manifest(
+    mut repo: overgit.repo.Repo,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let .Some(snapshot) = repo.indexed(overgit.model.MANIFEST, true)? else {
+        fail overgit.sys.err("overlay has no manifest in its index")
+    }
+    let manifest: overgit.model.Manifest = try {
+        snapshot.manifest("overlay manifest")?
+    } catch {
+        e => fail overgit.repo.model_err(e),
+    }
+    let managed: std.BTreeMap<str, overgit.model.Kind> = repo.managed_files(manifest)?
+    let keys: Vec<str> = []
+    managed.for_each { k, _v =>
+        keys.push(k.clone())
+    }
+    let layout_repo: overgit.repo.Repo = repo.with_layout(keys.view_of())
+    overgit.ops.verify_index(mut layout_repo, manifest, true)?
+    overgit.repo.atomic_write(
+        overgit.repo.path_join(layout_repo.root, overgit.model.MANIFEST),
+        snapshot.data.view_of(),
+    )?
+}
+
+priv fn hook_executable() -> str needs { std.sys.Process } fails { overgit.sys.OvergitError } {
+    let executable: str = try {
+        std.sys.Process.self_path()?
+    } catch {
+        e => fail overgit.sys.io_err("cannot resolve current executable path", e),
+    }
+    shell_quote(executable)
+}
+
+priv fn managed_hook_block(content: str) -> Option<str> {
+    let spans: Vec<(u64, u64)> = split_inclusive_lf_spans(content)
+    let start_opt: Option<u64> = .None
+    for i in 0u64..spans.len() {
+        let (s, e): (u64, u64) = spans[i]
+        let line: view str = content[s..e]
+        let trimmed: view str = trim_end_crlf(line.to_owned())
+        if trimmed == HOOK_BEGIN {
+            if start_opt.is_some() {
+                return .None
+            }
+            start_opt = .Some(s)
+        } else if trimmed == HOOK_END {
+            if start_opt is .Some(begin) {
+                let block: view str = content[begin..e]
+                return .Some(block.to_owned())
+            }
+        }
+    }
+    .None
+}
+
+priv fn is_stale_managed_hook(content: str) -> bool {
+    if !shell_hook(content) {
+        return false
+    }
+    match managed_hook_block(content) {
+        .Some(block) => !block.contains(overgit.repo.OVERLAY_GIT_DIR) || block.contains(" apply >/dev/null"),
+        .None => false,
+    }
+}
+
+priv fn read_regular_hook(path: str) -> Option<str> needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let .Some(meta) = lstat_checked(path)? else {
+        return .None
+    }
+    if (meta.kind is .Symlink) || !(meta.kind is .File) {
+        return .None
+    }
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot read $path", e),
+    }
+    try {
+        .Some(std.text.from_utf8_slice(bytes.view_of())?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Returns `true` if any installed managed base hook uses an outdated Overgit hook block.
+pub fn has_stale_managed_hooks(
+    mut repo: overgit.repo.Repo,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let hook_dir: str = repo.git_path(false, "hooks")?
+    overgit.repo.ensure_not_symlink(hook_dir)?
+    if !stat_follow_is_dir(hook_dir) {
+        return false
+    }
+    for i in 0u64..MANAGED_HOOKS.len {
+        let path: str = overgit.repo.path_join(hook_dir, MANAGED_HOOKS[i])
+        if read_regular_hook(path)? is .Some(content) {
+            if is_stale_managed_hook(content) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Refreshes any stale Overgit-managed base hook blocks in place without modifying user code.
+/// Returns `true` if at least one hook file was updated.
+pub fn refresh_managed_hooks(
+    mut repo: overgit.repo.Repo,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    let hook_dir: str = repo.git_path(false, "hooks")?
+    overgit.repo.ensure_not_symlink(hook_dir)?
+    if !stat_follow_is_dir(hook_dir) {
+        return false
+    }
+    let executable: str = hook_executable()?
+    let refreshed: bool = false
+    for i in 0u64..MANAGED_HOOKS.len {
+        let name: str = MANAGED_HOOKS[i]
+        let path: str = overgit.repo.path_join(hook_dir, name)
+        if read_regular_hook(path)? is .Some(original) {
+            if is_stale_managed_hook(original) {
+                if update_managed_hook(path, name, original, executable, true, false, true)? {
+                    refreshed = true
+                }
+            }
+        }
+    }
+    refreshed
+}
+
+/// Installs or uninstalls Overgit's opt-in base Git hooks (`post-merge`, `post-checkout`, `post-rewrite`).
+pub fn hooks(
+    mut repo: overgit.repo.Repo,
+    install: bool,
+    quiet: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    let hook_dir: str = repo.git_path(false, "hooks")?
+    overgit.repo.ensure_not_symlink(hook_dir)?
+    if install {
+        try {
+            std.sys.Fs.make_dir_all(hook_dir)?
+        } catch {
+            e => fail overgit.sys.io_err("cannot create hooks directory $hook_dir", e),
+        }
+    }
+    let executable: str = hook_executable()?
+    for i in 0u64..MANAGED_HOOKS.len {
+        let name: str = MANAGED_HOOKS[i]
+        let path: str = overgit.repo.path_join(hook_dir, name)
+        overgit.repo.ensure_not_symlink(path)?
+        let original: str = match overgit.repo.optional_bytes(path)? {
+            .Some(bytes) => try {
+                std.text.from_utf8_slice(bytes.view_of())?
+            } catch {
+                std.Malformed { .. } => fail overgit.sys.err("non-UTF-8 hook file $path"),
+            },
+            .None => "",
+        }
+        let _ = update_managed_hook(path, name, original, executable, install, true, quiet)?
+    }
+    0u8
+}
+
+priv fn update_managed_hook(
+    path: str,
+    name: str,
+    original: str,
+    executable: str,
+    install: bool,
+    announce: bool,
+    quiet: bool,
+) -> bool needs { std.sys.Fs, std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    let existing_meta: Option<std.sys.Stat> = try {
+        overgit.sys.stat_follow_opt(path)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let mode: u32 = match existing_meta {
+        .Some(st) => (st.mode.to_u32() & 0o7777u32) | 0o111u32,
+        .None => 0o755u32,
+    }
+    if install && !shell_hook(original) {
+        if announce {
+            std.sys.Stdio.eprintln("skipped non-shell hook $path; run overgit attach from it manually")
+        }
+        return false
+    }
+    let content: str = strip_hook_block(original)?
+    if install {
+        let (shebang, body, generated, newline): (str, str, bool, bool) = if content.starts_with("#!") {
+            let nl: Option<u64> = try {
+                .Some(content.find("\n")?)
+            } catch {
+                NotFound => .None,
+            }
+            match nl {
+                .Some(end) => {
+                    let s_view: view str = content[0u64..(end + 1u64)]
+                    let b_view: view str = content[(end + 1u64)..content.len()]
+                    (s_view.to_owned(), b_view.to_owned(), false, false)
+                },
+                .None => (content.clone(), "", false, true),
+            }
+        } else {
+            ("#!/bin/sh\n", content.clone(), true, false)
+        }
+        let wrapped: std.bytes.Bytes = std.bytes.Bytes.new()
+        wrapped.push_str(shebang)
+        if newline {
+            wrapped.push_byte('\n')
+        }
+        wrapped.push_str(HOOK_BEGIN)
+        wrapped.push_byte('\n')
+        if generated {
+            wrapped.push_str("# overgit generated shebang\n")
+        }
+        if newline {
+            wrapped.push_str("# overgit added shebang newline\n")
+        }
+        // Apply before user code so exit, exec and traps retain their normal
+        // shell semantics. Keep stdin, variables and directory changes isolated.
+        // A sentinel protects path newlines from command substitution trimming;
+        // remove the sentinel and exactly one Git record terminator afterward.
+        wrapped.push_str(r"(")
+        wrapped.push_byte('\n')
+        wrapped.push_str(r#"  if [ "${OVERGIT_SKIP_HOOKS:-}" != 1 ] && overgit_hook_root=$(git rev-parse --show-toplevel 2>/dev/null && printf .); then"#)
+        wrapped.push_byte('\n')
+        wrapped.push_str(r#"    overgit_hook_root=${overgit_hook_root%.}"#)
+        wrapped.push_byte('\n')
+        wrapped.push_str(r#"    overgit_hook_root=${overgit_hook_root%?}"#)
+        wrapped.push_byte('\n')
+        wrapped.push_str(r#"    if [ -n "$overgit_hook_root" ] && { [ -e "$overgit_hook_root/.overgit/gitdir" ] || [ -e "$overgit_hook_root/.overgit/.git" ]; }; then"#)
+        wrapped.push_byte('\n')
+        wrapped.push_str("      ")
+        wrapped.push_str(executable)
+        wrapped.push_str(r#" -C "$overgit_hook_root" attach >/dev/null"#)
+        wrapped.push_byte('\n')
+        wrapped.push_str("    fi\n  fi\n) </dev/null || true\n")
+        wrapped.push_str(HOOK_END)
+        wrapped.push_byte('\n')
+        wrapped.push_str(body)
+        content = try {
+            wrapped.to_str()?
+        } catch {
+            std.Malformed { .. } => fail overgit.sys.err("invalid UTF-8 in generated hook"),
+        }
+    }
+    if content != original {
+        let out_bytes: Vec<u8> = std.bytes.of_str(content)
+        overgit.repo.atomic_write(path, out_bytes.view_of())?
+        overgit.sys.chmod_mode(path, mode)?
+        if announce {
+            let verb: str = if install { "installed" } else { "removed" }
+            say(quiet, "$verb $name")?
+        }
+        return true
+    }
+    false
+}
+
+priv fn split_whitespace_words(s: str) -> Vec<str> {
+    let words: Vec<str> = []
+    let start: Option<u64> = .None
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\r' || b == '\n' || b == 0x0Cu8 || b == 0x0Bu8 {
+            if start is .Some(st) {
+                let w: view str = s[st..i]
+                words.push(w.to_owned())
+                start = .None
+            }
+        } else if start.is_none() {
+            start = .Some(i)
+        }
+        i += 1u64
+    }
+    if start is .Some(st) {
+        let w: view str = s[st..s.len()]
+        words.push(w.to_owned())
+    }
+    words
+}
+
+priv fn shell_hook(content: str) -> bool {
+    let lines: Vec<str> = split_lines_rust(content)
+    if lines.is_empty() || !lines[0u64].starts_with("#!") {
+        return true
+    }
+    let first: str = lines[0u64].clone()
+    let rest_view: view str = first[2u64..first.len()]
+    let words: Vec<str> = split_whitespace_words(rest_view.to_owned())
+    if words.is_empty() {
+        return false
+    }
+    let first_base: Option<str> = overgit.repo.path_file_name(words[0u64])
+    let shell: Option<str> = match first_base {
+        .Some(name) => if name == "env" {
+            if words.len() >= 2u64 {
+                overgit.repo.path_file_name(words[1u64])
+            } else {
+                .None
+            }
+        } else {
+            .Some(name)
+        },
+        .None => .None,
+    }
+    match shell {
+        .Some(s) => s == "sh" || s == "bash" || s == "dash" || s == "zsh" || s == "ksh",
+        .None => false,
+    }
+}
+
+priv fn strip_hook_block(content: str) -> str fails { overgit.sys.OvergitError } {
+    let result: str = ""
+    let inside: bool = false
+    let generated_shebang: bool = false
+    let added_newline: bool = false
+    let spans: Vec<(u64, u64)> = split_inclusive_lf_spans(content)
+    for i in 0u64..spans.len() {
+        let (s, e): (u64, u64) = spans[i]
+        let line_view: view str = content[s..e]
+        let line: str = line_view.to_owned()
+        let trimmed: view str = trim_end_crlf(line)
+        if trimmed == HOOK_BEGIN {
+            if inside {
+                fail overgit.sys.err("nested managed hook block; repair manually")
+            }
+            inside = true
+        } else if trimmed == HOOK_END {
+            if !inside {
+                fail overgit.sys.err("orphan managed hook end; repair manually")
+            }
+            inside = false
+        } else if inside && line.trim_end() == "# overgit generated shebang" {
+            generated_shebang = true
+        } else if inside && line.trim_end() == "# overgit added shebang newline" {
+            added_newline = true
+        } else if !inside {
+            result.push(line)
+        }
+    }
+    if inside {
+        fail overgit.sys.err("unterminated managed hook block; repair manually")
+    }
+    if generated_shebang {
+        if !result.starts_with("#!/bin/sh\n") {
+            fail overgit.sys.err("managed hook shebang changed; repair manually")
+        }
+        let tail: view str = result[10u64..result.len()]
+        result = tail.to_owned()
+    }
+    if added_newline && result.ends_with("\n") {
+        let without_last: view str = result[0u64..(result.len() - 1u64)]
+        if !without_last.contains("\n") {
+            result = without_last.to_owned()
+        }
+    }
+    result
+}
+
+priv fn shell_quote(value: str) -> str {
+    let escaped: str = value.replace("'", "'\\''")
+    "'$escaped'"
+}
+
+/// Creates a paired linked worktree for both base and overlay repositories.
+pub fn worktree_add(
+    mut repo: overgit.repo.Repo,
+    path: str,
+    commit: Option<str>,
+    branch: Option<str>,
+    overlay_branch: Option<str>,
+    quiet: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    repo.require_mounted()?
+    let _ = repo.overlay(["rev-parse", "--verify", "HEAD"])?
+    let target: str = overgit.repo.path_join(repo.cwd, path)
+    let base_cmd: overgit.git.GitCmd = repo.base_cmd()
+    base_cmd.args(["worktree", "add"])
+    if branch is .Some(b) {
+        base_cmd.arg("-b")
+        base_cmd.arg(b)
+    }
+    base_cmd.arg("--")
+    base_cmd.arg(target)
+    if commit is .Some(c) {
+        base_cmd.arg(c)
+    }
+    let _ = base_cmd.run_checked()?
+    let child: overgit.repo.Repo = overgit.repo.Repo.discover(target)?
+    let selected_branch: str = if overlay_branch is .Some(ob) {
+        ob.clone()
+    } else if branch is .Some(b) {
+        b.clone()
+    } else {
+        match child.branch(false, true)? {
+            .Some(name) => name,
+            .None => match overgit.repo.path_file_name(child.root) {
+                .Some(name) => name,
+                .None => fail overgit.sys.err("worktree has no directory name"),
+            },
+        }
+    }
+    configure(mut repo)?
+    let ref_cmd: overgit.git.GitCmd = repo.overlay_cmd()
+    ref_cmd.args(["show-ref", "--verify", "--quiet", "refs/heads/$selected_branch"])
+    let exists: overgit.git.GitOutput = ref_cmd.run_output()?
+    if !(exists.success() || (exists.exit_code() is .Some(1u8))) {
+        fail overgit.sys.err("cannot inspect overlay branch")
+    }
+    let overlay_cmd: overgit.git.GitCmd = repo.overlay_cmd()
+    overlay_cmd.args(["worktree", "add", "--no-checkout"])
+    let from_ref: str = if exists.success() {
+        selected_branch.clone()
+    } else {
+        overlay_cmd.arg("-b")
+        overlay_cmd.arg(selected_branch)
+        "HEAD"
+    }
+    overlay_cmd.args(["--", overgit.repo.path_join(child.root, ".overgit"), from_ref])
+    try {
+        let _ = overlay_cmd.run_checked()?
+    } catch {
+        e => fail overgit.sys.err("base worktree ${child.root} exists, but linking its overlay failed; remove that worktree or retry with a different --overlay-branch: ${e.msg}"),
+    }
+    relocate_worktree_gitfile(child)?
+    install_checkout(mut child, quiet)?
+    say(quiet, "created worktree ${child.root} with overlay branch $selected_branch")?
+    0u8
+}
+
+priv fn relocate_worktree_gitfile(
+    child: overgit.repo.Repo,
+) needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let legacy_gitfile: str = overgit.repo.path_join(child.root, overgit.repo.LEGACY_OVERLAY_GIT_DIR)
+    let preferred_gitfile: str = overgit.repo.path_join(child.root, overgit.repo.OVERLAY_GIT_DIR)
+    let worktree_git_dir: str = overgit.repo.read_gitfile_target(legacy_gitfile)?
+    if exists_follow_checked(preferred_gitfile)? {
+        fail overgit.sys.err("conflicting $preferred_gitfile already exists")
+    }
+    overgit.repo.ensure_not_symlink(worktree_git_dir)?
+    try {
+        std.sys.Fs.rename(legacy_gitfile, preferred_gitfile)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot relocate worktree gitfile", e),
+    }
+    let admin_gitdir: std.bytes.Bytes = std.bytes.Bytes.new()
+    admin_gitdir.push_str(preferred_gitfile)
+    admin_gitdir.push_byte('\n')
+    overgit.repo.atomic_write(
+        overgit.repo.path_join(worktree_git_dir, "gitdir"),
+        admin_gitdir.view_of(),
+    )?
+}
+
+/// Lists all base worktrees alongside their overlay status.
+pub fn worktree_list(
+    mut repo: overgit.repo.Repo,
+    quiet: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    let roots: Vec<str> = overgit.ops.worktree_roots(mut repo)?
+    for i in 0u64..roots.len() {
+        let root: str = roots[i].clone()
+        if !exists_follow_bool(root) {
+            continue
+        }
+        let child_res: Result<overgit.repo.Repo, overgit.sys.OvergitError> = try overgit.repo.Repo.discover(root)
+        let child: overgit.repo.Repo = match child_res {
+            .Ok(c) => c,
+            .Err(error) => {
+                say(quiet, "$root\tunavailable\t${error.msg}")?
+                continue
+            },
+        }
+        let branch: str = match try symbolic_branch(child, false) {
+            .Ok(b) => b,
+            .Err(error) => "unavailable (${error.msg})",
+        }
+        let overlay_desc: str = if exists_follow_bool(child.overlay_dir()) {
+            let overlay_branch: str = match try symbolic_branch(child, true) {
+                .Ok(b) => b,
+                .Err(error) => "unavailable (${error.msg})",
+            }
+            let owned: str = match try child.manifest() {
+                .Ok(manifest) => {
+                    let count: u64 = manifest.entries.len()
+                    let noun: str = if count == 1u64 { "path" } else { "paths" }
+                    "$count $noun"
+                },
+                .Err(_) => "invalid manifest",
+            }
+            let det_suffix: str = if child.detached() { ", detached" } else { "" }
+            "overlay $overlay_branch, $owned$det_suffix"
+        } else {
+            "no overlay"
+        }
+        let current_suffix: str = if root == repo.root { "\tcurrent" } else { "" }
+        say(quiet, "$root\t$branch\t$overlay_desc$current_suffix")?
+    }
+    0u8
+}
+
+priv fn symbolic_branch(
+    repo: overgit.repo.Repo,
+    overlay: bool,
+) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    match repo.branch(overlay, true)? {
+        .Some(name) => name,
+        .None => "(detached HEAD)",
+    }
+}
+
+/// Removes a linked paired worktree while retaining its base and overlay branches.
+pub fn worktree_remove(
+    mut repo: overgit.repo.Repo,
+    path: str,
+    force: bool,
+    quiet: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    let target: str = overgit.sys.canonicalize_existing(overgit.repo.path_join(repo.cwd, path))?
+    if target == repo.root {
+        fail overgit.sys.err("cannot remove the current worktree")
+    }
+    let roots: Vec<str> = overgit.ops.worktree_roots(mut repo)?
+    let is_linked: bool = false
+    for i in 1u64..roots.len() {
+        let canon_res: Result<str, overgit.sys.OvergitError> = try overgit.sys.canonicalize_existing(roots[i])
+        if canon_res is .Ok(c) && c == target {
+            is_linked = true
+            break
+        }
+    }
+    if !is_linked {
+        fail overgit.sys.err("target is not a linked worktree of this base")
+    }
+    let child: overgit.repo.Repo = overgit.repo.Repo.discover(target)?
+    if !force {
+        overgit.mutation.assert_clear(child)?
+        let pull: str = child.local("pull.json")
+        let pull_install: str = child.local("pull-install.json")
+        overgit.repo.ensure_not_symlink(pull)?
+        overgit.repo.ensure_not_symlink(pull_install)?
+        if exists_follow_checked(pull)? || exists_follow_checked(pull_install)? {
+            fail overgit.sys.err("target has a pending pull; continue or abort it before removal, or use --force")
+        }
+    }
+    if exists_follow_bool(child.overlay_dir()) {
+        let common: str = child.overlay_common()?
+        let caller_common: str = repo.overlay_common()?
+        if common != caller_common {
+            fail overgit.sys.err("target has an independent overlay; refusing to delete its repository")
+        }
+        if !force {
+            child.assert_no_sync()?
+            let dirty: Vec<u8> = if child.detached() {
+                child.overlay(["diff", "--cached", "--name-only", "-z"])?
+            } else {
+                child.overlay(["status", "--porcelain=v1", "-z", "--untracked-files=no"])?
+            }
+            if !dirty.is_empty() {
+                fail overgit.sys.err("target overlay has uncommitted changes; commit them or use --force")
+            }
+        }
+    }
+    let cmd: overgit.git.GitCmd = repo.base_cmd()
+    cmd.args(["worktree", "remove"])
+    if force {
+        cmd.arg("--force")
+    }
+    cmd.arg("--")
+    cmd.arg(target)
+    let _ = cmd.run_checked()?
+    repo.invalidate_base()
+    let _ = repo.overlay(["worktree", "prune"])?
+    let _ = overgit.ops.excludes(mut repo)?
+    say(quiet, "removed worktree $target; branches were retained")?
+    0u8
+}
+
+// --- Unit & Real-Git Tests ---
+
+priv fn setup_git_repo(dir: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let _ = overgit.git.run(dir, ["init", "-q", "--initial-branch=main"])?
+    let _ = overgit.git.run(dir, ["config", "user.name", "Test User"])?
+    let _ = overgit.git.run(dir, ["config", "user.email", "test@example.com"])?
+    let file_path: str = overgit.repo.path_join(dir, "README.md")
+    let data: Vec<u8> = std.bytes.of_str("hello\n")
+    overgit.repo.atomic_write(file_path, data.view_of())?
+    let _ = overgit.git.run(dir, ["add", "README.md"])?
+    let _ = overgit.git.run(dir, ["commit", "-q", "-m", "initial"])?
+}
+
+test "bootstrap: shell_hook and strip_hook_block helpers" {
+    assert(shell_hook(""))
+    assert(shell_hook("echo hi\n"))
+    assert(shell_hook("#!/bin/sh\necho hi\n"))
+    assert(shell_hook("#!/usr/bin/env bash\necho hi\n"))
+    assert(shell_hook("#!/bin/zsh\n"))
+    assert(!shell_hook("#!/usr/bin/env python3\nprint('hi')\n"))
+    assert(!shell_hook("#!/usr/bin/ruby\n"))
+
+    assert(shell_quote("/a/b/overgit") == "'/a/b/overgit'")
+    assert(shell_quote("/a/o'b/overgit") == "'/a/o'\\''b/overgit'")
+    assert(is_remote_url("https://example.com/repo.git"))
+    assert(is_remote_url("git@github.com:org/repo.git"))
+    assert(!is_remote_url("/abs/path:with:colon"))
+    assert(!is_remote_url("rel/path:colon"))
+
+    let generated: str = "#!/bin/sh\n# BEGIN overgit managed hook\n# overgit generated shebang\n(\n  true\n) </dev/null || true\n# END overgit managed hook\n"
+    assert(strip_hook_block(generated)? == "")
+    let stale: str = "#!/bin/sh\n# BEGIN overgit managed hook\n# overgit generated shebang\novergit apply >/dev/null\n# END overgit managed hook\n"
+    assert(is_stale_managed_hook(stale))
+}
+
+priv fn init_test_overlay(
+    root: str,
+    remote: Option<str>,
+    branch: str,
+) -> overgit.repo.Repo needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let repo: overgit.repo.Repo = init_prepare(root, remote, branch)?
+    let _ = repo.overlay(["config", "user.name", "Test User"])?
+    let _ = repo.overlay(["config", "user.email", "test@example.com"])?
+    let _ = repo.overlay(["commit", "-q", "-m", "overgit: initialise overlay"])?
+    overgit.repo.Repo.discover(root)?
+}
+
+test "bootstrap: init configure and overlay_excludes" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("overgit-boot-init-")?
+        defer dir.close_quiet()
+        let root: str = overgit.sys.canonicalize_existing(dir.path())?
+        setup_git_repo(root)?
+
+        // Invalid branch name and empty remote are rejected by init.
+        let bad_branch: Result<u8, overgit.sys.OvergitError> = try init(root, .None, "bad..branch", true)
+        assert(bad_branch.is_err())
+        let bad_remote: Result<u8, overgit.sys.OvergitError> = try init(root, .Some(""), "main", true)
+        assert(bad_remote.is_err())
+
+        let repo: overgit.repo.Repo = init_test_overlay(root, .Some("https://example.com/ov.git"), "main")?
+        assert(exists_follow_bool(repo.overlay_dir()))
+        assert(exists_follow_bool(overgit.repo.path_join(root, overgit.model.MANIFEST)))
+        assert(repo.branch(true, true)? == .Some("main"))
+        assert(repo.config_get(true, "remote.origin.url")? == .Some("https://example.com/ov.git"))
+        assert(overlay_excludes(mut repo)?.is_none())
+
+        // Repeating init when overlay already exists is refused.
+        let dup_init: Result<u8, overgit.sys.OvergitError> = try init(root, .None, "main", true)
+        assert(dup_init.is_err())
+
+        // Corrupt overlay config & info/exclude, then verify configure repairs both.
+        let _ = repo.overlay(["config", "status.showUntrackedFiles", "all"])?
+        let common: str = repo.overlay_common()?
+        let excl: str = overgit.repo.path_join(common, "info/exclude")
+        overgit.repo.atomic_write(excl, std.bytes.of_str("# custom\n").view_of())?
+        assert(overlay_excludes(mut repo)?.is_some())
+        configure(mut repo)?
+        assert(overlay_excludes(mut repo)?.is_none())
+        assert(repo.config_get(true, "status.showUntrackedFiles")? == .Some("no"))
+        assert(repo.config_get(true, "core.bare")? == .Some("false"))
+    }
+}
+
+test "bootstrap: hooks install uninstall stale detection and refresh" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("overgit-boot-hooks-")?
+        defer dir.close_quiet()
+        let root: str = overgit.sys.canonicalize_existing(dir.path())?
+        setup_git_repo(root)?
+        let repo: overgit.repo.Repo = init_test_overlay(root, .None, "main")?
+
+        // Pre-seed a user shell hook and a foreign Python hook.
+        let hook_dir: str = repo.git_path(false, "hooks")?
+        std.sys.Fs.make_dir_all(hook_dir)?
+        let pm: str = overgit.repo.path_join(hook_dir, "post-merge")
+        let pc: str = overgit.repo.path_join(hook_dir, "post-checkout")
+        let pr: str = overgit.repo.path_join(hook_dir, "post-rewrite")
+        overgit.repo.atomic_write(pm, std.bytes.of_str("#!/bin/sh\necho user\n").view_of())?
+        overgit.repo.atomic_write(pc, std.bytes.of_str("#!/usr/bin/env python3\nprint('py')\n").view_of())?
+
+        assert(hooks(mut repo, true, true)? == 0u8)
+        assert(!has_stale_managed_hooks(mut repo)?)
+
+        let pm_after: str = std.sys.Fs.read_text(pm)?
+        assert(pm_after.contains(HOOK_BEGIN))
+        assert(pm_after.contains(overgit.repo.OVERLAY_GIT_DIR))
+        assert(pm_after.contains("echo user\n"))
+        assert(overgit.sys.is_executable(pm))
+
+        // Foreign Python hook must remain untouched.
+        let pc_after: str = std.sys.Fs.read_text(pc)?
+        assert(pc_after == "#!/usr/bin/env python3\nprint('py')\n")
+
+        // New post-rewrite hook was created with generated shebang.
+        let pr_after: str = std.sys.Fs.read_text(pr)?
+        assert(pr_after.contains("# overgit generated shebang"))
+
+        // Simulate stale hook and verify detection + refresh.
+        let stale_pm: str = "#!/bin/sh\n# BEGIN overgit managed hook\novergit apply >/dev/null\n# END overgit managed hook\necho user\n"
+        overgit.repo.atomic_write(pm, std.bytes.of_str(stale_pm).view_of())?
+        assert(has_stale_managed_hooks(mut repo)?)
+        assert(refresh_managed_hooks(mut repo)?)
+        assert(!has_stale_managed_hooks(mut repo)?)
+        let pm_refreshed: str = std.sys.Fs.read_text(pm)?
+        assert(pm_refreshed.contains("echo user\n"))
+        assert(pm_refreshed.contains("attach >/dev/null"))
+
+        // Uninstall restores user hook cleanly and empties generated hook.
+        assert(hooks(mut repo, false, true)? == 0u8)
+        assert(std.sys.Fs.read_text(pm)? == "#!/bin/sh\necho user\n")
+        assert(std.sys.Fs.read_text(pr)? == "")
+    }
+}
+
+test "bootstrap: clone idempotency and paired worktree add list remove" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("overgit-boot-clone-wt-")?
+        defer dir.close_quiet()
+        let base_tmp: str = overgit.sys.canonicalize_existing(dir.path())?
+        let src_base: str = overgit.repo.path_join(base_tmp, "src")
+        std.sys.Fs.create_dir(src_base)?
+        setup_git_repo(src_base)?
+        let src_repo: overgit.repo.Repo = init_test_overlay(src_base, .None, "main")?
+        let overlay_src: str = overgit.repo.path_join(src_repo.root, ".overgit")
+
+        // Clone both base and overlay into a new target directory.
+        let dst_dir: str = overgit.repo.path_join(base_tmp, "dst")
+        assert(clone(base_tmp, overlay_src, .Some("dst"), .Some(src_base.clone()), .Some("main"), true)? == 0u8)
+        // Idempotent repeat with same remote and branch succeeds.
+        assert(clone(base_tmp, overlay_src, .Some("dst"), .Some(src_base.clone()), .Some("main"), true)? == 0u8)
+        // Repeat with wrong branch fails.
+        let bad_br: Result<u8, overgit.sys.OvergitError> = try clone(base_tmp, overlay_src, .Some("dst"), .Some(src_base.clone()), .Some("other"), true)
+        assert(bad_br.is_err())
+
+        // Paired worktree add, list, and remove.
+        let dst_repo: overgit.repo.Repo = overgit.repo.Repo.discover(dst_dir)?
+        let wt_path: str = overgit.repo.path_join(base_tmp, "wt-feature")
+        assert(worktree_add(mut dst_repo, wt_path, .None, .Some("feature"), .None, true)? == 0u8)
+        let wt_repo: overgit.repo.Repo = overgit.repo.Repo.discover(wt_path)?
+        assert(exists_follow_bool(overgit.repo.path_join(wt_repo.root, overgit.repo.OVERLAY_GIT_DIR)))
+        assert(wt_repo.branch(true, true)? == .Some("feature"))
+        assert(worktree_list(mut dst_repo, true)? == 0u8)
+        assert(worktree_remove(mut dst_repo, wt_path, false, true)? == 0u8)
+        assert(!exists_follow_bool(wt_path))
+    }
+}

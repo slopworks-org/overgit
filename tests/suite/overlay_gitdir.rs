@@ -187,7 +187,7 @@ mod tests {
         .unwrap();
 
         // Install a stale managed hook only on post-checkout; leave post-merge/post-rewrite absent.
-        let exe = crate::support::OVERGIT;
+        let exe = crate::support::overgit_bin();
         let stale_hook = format!(
             "#!/bin/sh\n# BEGIN overgit managed hook\n(\n  if [ \"${{OVERGIT_SKIP_HOOKS:-}}\" != 1 ] && overgit_hook_root=$(git rev-parse --show-toplevel 2>/dev/null && printf .); then\n    overgit_hook_root=${{overgit_hook_root%.}}\n    overgit_hook_root=${{overgit_hook_root%?}}\n    if [ -n \"$overgit_hook_root\" ] && [ -e \"$overgit_hook_root/.overgit/.git\" ]; then\n      '{exe}' -C \"$overgit_hook_root\" apply >/dev/null\n    fi\n  fi\n) </dev/null || true\n# END overgit managed hook\necho user-body\n"
         );

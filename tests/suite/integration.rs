@@ -904,14 +904,13 @@ mod tests {
         let sandbox = Sandbox::new(&[("config", b"base\n")]);
         let other = Sandbox::new(&[("secret", b"outside\n")]);
         let before = git_ok(&other.root, "ls-files --stage");
-        let output =
-            isolated(Command::new(env!("CARGO_BIN_EXE_overgit")).current_dir(&sandbox.root))
-                .env("GIT_DIR", other.root.join(".git"))
-                .env("GIT_WORK_TREE", &other.root)
-                .env("GIT_INDEX_FILE", other.root.join(".git/index"))
-                .args(["init"])
-                .output()
-                .unwrap();
+        let output = isolated(Command::new(overgit_bin()).current_dir(&sandbox.root))
+            .env("GIT_DIR", other.root.join(".git"))
+            .env("GIT_WORK_TREE", &other.root)
+            .env("GIT_INDEX_FILE", other.root.join(".git/index"))
+            .args(["init"])
+            .output()
+            .unwrap();
         output.assert_success();
         assert!(sandbox.root.join(".overgit/gitdir").exists());
         assert!(!other.root.join(".overgit").exists());

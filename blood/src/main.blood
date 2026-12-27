@@ -1,0 +1,306 @@
+namespace overgit
+
+// CLI entrypoint, hook-bridge dispatch, repository access/lock gating, and
+// command routing. Port of `src/main.rs`.
+
+priv fn prepare_lock(
+    mut repo: overgit.repo.Repo,
+) -> overgit.sys.FileLock needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    repo.require_overlay()?
+    repo.lock()?
+}
+
+priv fn prepare_write(
+    mut repo: overgit.repo.Repo,
+) -> overgit.sys.FileLock needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    repo.require_overlay()?
+    let lock: overgit.sys.FileLock = repo.lock()?
+    errdefer overgit.sys.FileLock.release(move lock)
+    repo.assert_idle()?
+    overgit.mutation.assert_clear(repo)?
+    lock
+}
+
+priv fn forward_bytes(
+    mut repo: overgit.repo.Repo,
+    command_name: str,
+    args: [std.bytes.Bytes],
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { overgit.sys.OvergitError } {
+    let cmd: overgit.git.GitCmd = repo.interactive_cmd()
+    cmd.arg(command_name)
+    for i in 0u64..args.len() {
+        cmd.arg_bytes(args[i].view_of())
+    }
+    cmd.run_status()?
+}
+
+priv fn passthrough_bytes(
+    mut repo: overgit.repo.Repo,
+    args: [std.bytes.Bytes],
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { overgit.sys.OvergitError } {
+    let cmd: overgit.git.GitCmd = repo.interactive_cmd()
+    for i in 0u64..args.len() {
+        cmd.arg_bytes(args[i].view_of())
+    }
+    cmd.run_status()?
+}
+
+priv fn to_ops_add_mode(mode: overgit.cli.AddMode) -> overgit.ops.AddMode {
+    match mode {
+        .Auto => .Auto,
+        .Replace => .Replace,
+        .Override => .Override,
+    }
+}
+
+priv fn run_worktree(
+    mut repo: overgit.repo.Repo,
+    move action: overgit.cli.WorktreeCommand,
+    quiet: bool,
+) -> u8 needs { overgit.format.ColorConfig, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty } fails { overgit.sys.OvergitError } {
+    match move action {
+        .Add { path, commit, branch, overlay_branch } => {
+            let lock: overgit.sys.FileLock = prepare_write(mut repo)?
+            defer overgit.sys.FileLock.release(move lock)
+            overgit.bootstrap.worktree_add(mut repo, path, commit, branch, overlay_branch, quiet)?
+        },
+        .List => overgit.bootstrap.worktree_list(mut repo, quiet)?,
+        .Remove { path, force } => {
+            let lock: overgit.sys.FileLock = prepare_write(mut repo)?
+            defer overgit.sys.FileLock.release(move lock)
+            overgit.bootstrap.worktree_remove(mut repo, path, force, quiet)?
+        },
+        .Prune { dry_run } => overgit.worktree.prune(mut repo, dry_run, quiet)?,
+    }
+}
+
+priv fn run_cli(
+    move cli: overgit.cli.ParsedCli,
+) -> u8 needs { overgit.format.ColorConfig, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty } fails { overgit.sys.OvergitError } {
+    let global_quiet: bool = cli.quiet
+    let cwd: str = overgit.sys.canonicalize_existing(cli.dir)?
+    match move cli.command {
+        .Init { remote, branch, quiet } =>
+            overgit.bootstrap.init(cwd, remote, branch, global_quiet || quiet)?,
+        .Clone { url, directory, base, branch, quiet } =>
+            overgit.bootstrap.clone(cwd, url, directory, base, branch, global_quiet || quiet)?,
+        .Status { short, all, porcelain, quiet } => {
+            let repo: overgit.repo.Repo = overgit.repo.Repo.discover(cwd)?
+            repo.require_overlay()?
+            overgit.inspect.status(mut repo, short, all, porcelain, global_quiet || quiet)?
+        },
+        .Add { force, mode, quiet, paths } => {
+            let repo: overgit.repo.Repo = overgit.repo.Repo.discover(cwd)?
+            let lock: overgit.sys.FileLock = prepare_write(mut repo)?
+            defer overgit.sys.FileLock.release(move lock)
+            overgit.ops.add(
+                mut repo,
+                paths.view_of(),
+                force,
+                to_ops_add_mode(mode),
+                global_quiet || quiet,
+            )?
+        },
+        .Rm { force, patterns, quiet, paths } => {
+            let repo: overgit.repo.Repo = overgit.repo.Repo.discover(cwd)?
+            let lock: overgit.sys.FileLock = prepare_write(mut repo)?
+            defer overgit.sys.FileLock.release(move lock)
+            overgit.ops.rm(mut repo, paths.view_of(), patterns.view_of(), force, global_quiet || quiet)?
+        },
+        .Untrack { force, all, keep_file, patterns, quiet, paths } => {
+            let repo: overgit.repo.Repo = overgit.repo.Repo.discover(cwd)?
+            let lock: overgit.sys.FileLock = prepare_write(mut repo)?
+            defer overgit.sys.FileLock.release(move lock)
+            overgit.ops.untrack(
+                mut repo,
+                paths.view_of(),
+                patterns.view_of(),
+                force,
+                all,
+                keep_file,
+                global_quiet || quiet,
+            )?
+        },
+        .Commit { message, amend, no_all, quiet } => {
+            let repo: overgit.repo.Repo = overgit.repo.Repo.discover(cwd)?
+            let lock: overgit.sys.FileLock = prepare_write(mut repo)?
+            defer overgit.sys.FileLock.release(move lock)
+            overgit.commit.run(mut repo, message, amend, no_all, global_quiet || quiet)?
+        },
+        .Base { git_args } => overgit.base.run(cwd, git_args.view_of(), global_quiet)?,
+        .Sync { dry_run, abort, force, only, inspect, style, quiet } => {
+            let repo: overgit.repo.Repo = overgit.repo.Repo.discover(cwd)?
+            let lock: overgit.sys.FileLock = prepare_write(mut repo)?
+            defer overgit.sys.FileLock.release(move lock)
+            overgit.sync.run(
+                mut repo,
+                dry_run,
+                abort,
+                inspect,
+                force,
+                only,
+                style,
+                global_quiet || quiet,
+            )?
+        },
+        .Resolve { decision, force, quiet, paths } => {
+            let repo: overgit.repo.Repo = overgit.repo.Repo.discover(cwd)?
+            let lock: overgit.sys.FileLock = prepare_write(mut repo)?
+            defer overgit.sys.FileLock.release(move lock)
+            overgit.sync.resolve(mut repo, decision, force, paths, global_quiet || quiet)?
+        },
+        .Push { args } => {
+            let repo: overgit.repo.Repo = overgit.repo.Repo.discover(cwd)?
+            let lock: overgit.sys.FileLock = prepare_lock(mut repo)?
+            defer overgit.sys.FileLock.release(move lock)
+            forward_bytes(mut repo, "push", args.view_of())?
+        },
+        .Pull { cont, abort, force, ff_only, rebase, no_rebase, ff, no_ff, quiet, args } => {
+            let repo: overgit.repo.Repo = overgit.repo.Repo.discover(cwd)?
+            let lock: overgit.sys.FileLock = prepare_write(mut repo)?
+            defer overgit.sys.FileLock.release(move lock)
+            overgit.pull.run(
+                mut repo,
+                overgit.pull.Options {
+                    cont,
+                    abort,
+                    force,
+                    ff_only,
+                    rebase,
+                    no_rebase,
+                    ff,
+                    no_ff,
+                    quiet: global_quiet || quiet,
+                },
+                args.view_of(),
+            )?
+        },
+        .List { kind, porcelain, quiet } => {
+            let repo: overgit.repo.Repo = overgit.repo.Repo.discover(cwd)?
+            repo.require_overlay()?
+            overgit.inspect.list(mut repo, kind, porcelain, global_quiet || quiet)?
+        },
+        .Which { porcelain, quiet, paths } => {
+            let repo: overgit.repo.Repo = overgit.repo.Repo.discover(cwd)?
+            repo.require_overlay()?
+            overgit.inspect.which(mut repo, paths.view_of(), porcelain, global_quiet || quiet)?
+        },
+        .Diff { args } => {
+            let repo: overgit.repo.Repo = overgit.repo.Repo.discover(cwd)?
+            repo.require_overlay()?
+            forward_bytes(mut repo, "diff", args.view_of())?
+        },
+        .Log { args } => {
+            let repo: overgit.repo.Repo = overgit.repo.Repo.discover(cwd)?
+            repo.require_overlay()?
+            forward_bytes(mut repo, "log", args.view_of())?
+        },
+        .Fetch { args } => {
+            let repo: overgit.repo.Repo = overgit.repo.Repo.discover(cwd)?
+            let lock: overgit.sys.FileLock = prepare_lock(mut repo)?
+            defer overgit.sys.FileLock.release(move lock)
+            forward_bytes(mut repo, "fetch", args.view_of())?
+        },
+        .Attach { dry_run, force, quiet } => {
+            let repo: overgit.repo.Repo = overgit.repo.Repo.discover(cwd)?
+            let lock: overgit.sys.FileLock = prepare_write(mut repo)?
+            defer overgit.sys.FileLock.release(move lock)
+            overgit.ops.attach(mut repo, dry_run, force, global_quiet || quiet)?
+        },
+        .Detach { force, quiet } => {
+            let repo: overgit.repo.Repo = overgit.repo.Repo.discover(cwd)?
+            let lock: overgit.sys.FileLock = prepare_write(mut repo)?
+            defer overgit.sys.FileLock.release(move lock)
+            overgit.ops.detach(mut repo, force, false, global_quiet || quiet)?
+        },
+        .Doctor { fix, rebuild, porcelain, verbose, quiet } => {
+            let repo: overgit.repo.Repo = overgit.repo.Repo.discover(cwd)?
+            let lock: Option<overgit.sys.FileLock> = if fix {
+                .Some(repo.lock()?)
+            } else {
+                .None
+            }
+            defer {
+                match move lock {
+                    .Some(l) => overgit.sys.FileLock.release(move l),
+                    .None => {},
+                }
+            }
+            overgit.doctor.run(mut repo, fix, rebuild, porcelain, verbose, global_quiet || quiet)?
+        },
+        .Worktree { action } => {
+            let repo: overgit.repo.Repo = overgit.repo.Repo.discover(cwd)?
+            run_worktree(mut repo, move action, global_quiet)?
+        },
+        .Hooks { action } => {
+            let repo: overgit.repo.Repo = overgit.repo.Repo.discover(cwd)?
+            let lock: overgit.sys.FileLock = prepare_write(mut repo)?
+            defer overgit.sys.FileLock.release(move lock)
+            overgit.bootstrap.hooks(mut repo, action is .Install, global_quiet)?
+        },
+        .Git { args } => {
+            let repo: overgit.repo.Repo = overgit.repo.Repo.discover(cwd)?
+            let lock: overgit.sys.FileLock = prepare_lock(mut repo)?
+            defer overgit.sys.FileLock.release(move lock)
+            passthrough_bytes(mut repo, args.view_of())?
+        },
+        .Update { check, channel, force } => overgit.update.run(overgit.update.Options {
+            check,
+            channel,
+            force,
+            quiet: global_quiet,
+        })?,
+    }
+}
+
+pub fn main() -> u8 needs {
+    std.sys.Fs,
+    std.sys.Process,
+    std.sys.Env,
+    std.sys.Clock,
+    std.sys.Stdio,
+    std.sys.Tty,
+} {
+    let hook_res: Result<Option<u8>, overgit.sys.OvergitError> =
+        try overgit.commit.maybe_run_hook_bridge()
+    match hook_res {
+        .Ok(.Some(code)) => return code,
+        .Ok(.None) => {},
+        .Err(e) => {
+            provide { overgit.format.ColorConfig.Auto } {
+                overgit.format.eprintln_error(e.msg)
+            }
+            return e.code
+        },
+    }
+
+    let outcome: overgit.cli.ParseOutcome = overgit.cli.parse_env()
+    match move outcome {
+        .PrintStdout { text, code } => try {
+            std.sys.Stdio.write_out_no_sigpipe(text)?
+            code
+        } catch {
+            std.sys.IoError { kind: .BrokenPipe, .. } => code,
+            std.sys.IoError { .. } => if code == 0u8 { 1u8 } else { code },
+        },
+        .PrintStderr { text, code } => try {
+            std.sys.Stdio.write_err_bytes_no_sigpipe(text)?
+            code
+        } catch {
+            std.sys.IoError { .. } => code,
+        },
+        .Run { cli } => {
+            let color: overgit.format.ColorChoice = cli.color
+            provide { overgit.format.ColorConfig.Fixed(color) } {
+                let res: Result<u8, overgit.sys.OvergitError> = try run_cli(move cli)
+                match res {
+                    .Ok(code) => code,
+                    .Err(e) => {
+                        overgit.format.eprintln_error(e.msg)
+                        e.code
+                    },
+                }
+            }
+        },
+    }
+}

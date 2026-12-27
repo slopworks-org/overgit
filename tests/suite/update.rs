@@ -139,7 +139,7 @@ impl Installation {
         let bin = dir.join("overgit");
         // Keep the writable executable descriptor out of concurrent test children.
         Command::new("cp")
-            .arg(support::OVERGIT)
+            .arg(support::overgit_bin())
             .arg(&bin)
             .output()?
             .assert_success();

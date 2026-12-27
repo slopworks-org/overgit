@@ -1,0 +1,1248 @@
+namespace overgit.inspect
+
+// Inspection commands: `status`, `list`, and `which` (alias `inspect`), porting
+// `src/inspect.rs` with full human-report and porcelain (v2 JSON / NUL-delimited) parity.
+
+priv const MAX_PULL_BLOCKED_LINES: u64 = 10u64
+
+@derive(Eq)
+priv struct Revision {
+    branch: Option<str>,
+    head: Option<str>,
+    upstream: Option<str>,
+    ahead: u64,
+    behind: u64,
+}
+
+@derive(Eq)
+priv struct Owned {
+    path: str,
+    kind: overgit.model.Kind,
+    staged: bool,
+    dirty: bool,
+    missing: bool,
+    blocked: bool,
+    saved: bool,
+    upstream: str,
+}
+
+@derive(Eq)
+priv struct Change {
+    status: str,
+    path: str,
+    original: Option<str>,
+    path_utf8: bool,
+    path_bytes: str,
+}
+
+priv enum PullReport {
+    None,
+    Summary { summary: overgit.pull.PullSummary },
+    Err { message: str },
+}
+
+priv enum DetachReport {
+    None,
+    Value { value: std.json.Value },
+    Err { message: str },
+}
+
+priv struct HeaderState {
+    base: Revision,
+    overlay: Revision,
+    detached: bool,
+    detach: DetachReport,
+    pull: bool,
+    syncing: bool,
+}
+
+priv fn write_stdout(bytes: [u8]) needs { std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    try {
+        std.sys.Stdio.write_out(bytes)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot write to stdout", e),
+    }
+}
+
+priv fn push_left_padded(mut out: std.bytes.Bytes, text: str, width: u64) {
+    out.push_str(text)
+    let len: u64 = text.len()
+    if len < width {
+        let pad: u64 = width - len
+        for _i in 0u64..pad {
+            out.push_byte(' ')
+        }
+    }
+}
+
+priv fn push_opt_str_json(mut out: std.bytes.Bytes, value: Option<str>) {
+    match value {
+        .None => out.push_str("null"),
+        .Some(s) => std.json.push_str(mut out, s),
+    }
+}
+
+priv fn push_bool_json(mut out: std.bytes.Bytes, value: bool) {
+    out.push_str(if value { "true" } else { "false" })
+}
+
+priv fn push_str_array_json(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_byte('[')
+    for i in 0u64..items.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        std.json.push_str(mut out, items[i])
+    }
+    out.push_byte(']')
+}
+
+priv fn push_set_json(mut out: std.bytes.Bytes, items: std.BTreeSet<str>) {
+    out.push_byte('[')
+    let first: bool = true
+    items.for_each { item =>
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        std.json.push_str(mut out, item)
+    }
+    out.push_byte(']')
+}
+
+priv fn push_error_obj_json(mut out: std.bytes.Bytes, message: str) {
+    out.push_str("{\"error\":")
+    std.json.push_str(mut out, message)
+    out.push_byte('}')
+}
+
+priv fn push_sorted_json_value(mut out: std.bytes.Bytes, value: std.json.Value) {
+    match value {
+        .Null => out.push_str("null"),
+        .Bool { value: b } => push_bool_json(mut out, b),
+        .Number { .. } => out.push_str(value.encode()),
+        .Str { value: s } => std.json.push_str(mut out, s),
+        .List { items } => {
+            out.push_byte('[')
+            let n: u64 = items.len()
+            for i in 0u64..n {
+                if i > 0u64 {
+                    out.push_byte(',')
+                }
+                push_sorted_json_value(mut out, items.get(i))
+            }
+            out.push_byte(']')
+        },
+        .Object { keys, values } => {
+            let n: u64 = std.num.min<u64>(keys.len(), values.len())
+            let sorted: std.BTreeMap<str, std.json.Value> = std.BTreeMap.new<str, std.json.Value>()
+            for i in 0u64..n {
+                sorted.insert(keys.get(i).clone(), values.get(i).clone())
+            }
+            out.push_byte('{')
+            let first: bool = true
+            sorted.for_each { k, v =>
+                if !first {
+                    out.push_byte(',')
+                }
+                first = false
+                std.json.push_str(mut out, k)
+                out.push_byte(':')
+                push_sorted_json_value(mut out, v)
+            }
+            out.push_byte('}')
+        },
+    }
+}
+
+priv fn push_revision_json(mut out: std.bytes.Bytes, rev: Revision) {
+    out.push_str("{\"ahead\":")
+    out.push_u64(rev.ahead)
+    out.push_str(",\"behind\":")
+    out.push_u64(rev.behind)
+    out.push_str(",\"branch\":")
+    push_opt_str_json(mut out, rev.branch)
+    out.push_str(",\"head\":")
+    push_opt_str_json(mut out, rev.head)
+    out.push_str(",\"upstream\":")
+    push_opt_str_json(mut out, rev.upstream)
+    out.push_byte('}')
+}
+
+priv fn push_owned_json(mut out: std.bytes.Bytes, file: Owned) {
+    out.push_str("{\"blocked\":")
+    push_bool_json(mut out, file.blocked)
+    out.push_str(",\"dirty\":")
+    push_bool_json(mut out, file.dirty)
+    out.push_str(",\"kind\":")
+    std.json.push_str(mut out, file.kind.name())
+    out.push_str(",\"missing\":")
+    push_bool_json(mut out, file.missing)
+    out.push_str(",\"path\":")
+    std.json.push_str(mut out, file.path)
+    out.push_str(",\"saved\":")
+    push_bool_json(mut out, file.saved)
+    out.push_str(",\"staged\":")
+    push_bool_json(mut out, file.staged)
+    out.push_str(",\"upstream\":")
+    std.json.push_str(mut out, file.upstream)
+    out.push_byte('}')
+}
+
+priv fn push_change_json(mut out: std.bytes.Bytes, change: Change) {
+    out.push_str("{\"original\":")
+    push_opt_str_json(mut out, change.original)
+    out.push_str(",\"path\":")
+    std.json.push_str(mut out, change.path)
+    out.push_str(",\"path_bytes\":")
+    std.json.push_str(mut out, change.path_bytes)
+    out.push_str(",\"path_utf8\":")
+    push_bool_json(mut out, change.path_utf8)
+    out.push_str(",\"status\":")
+    std.json.push_str(mut out, change.status)
+    out.push_byte('}')
+}
+
+priv fn push_problem_sorted_json(mut out: std.bytes.Bytes, p: overgit.doctor_findings.Problem) {
+    out.push_str("{\"code\":")
+    std.json.push_str(mut out, p.code)
+    out.push_str(",\"fixable\":")
+    push_bool_json(mut out, p.fixable)
+    out.push_str(",\"hint\":")
+    std.json.push_str(mut out, p.hint)
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, p.message)
+    out.push_str(",\"path\":")
+    push_opt_str_json(mut out, p.path)
+    out.push_str(",\"severity\":")
+    std.json.push_str(mut out, p.severity.name())
+    out.push_byte('}')
+}
+
+priv fn format_status_json(
+    base: Revision,
+    overlay: Revision,
+    detached: bool,
+    detach: DetachReport,
+    pull: PullReport,
+    syncing: bool,
+    pending: [str],
+    files: [Owned],
+    opaque: std.BTreeSet<str>,
+    patterns: std.BTreeSet<str>,
+    changes: [Change],
+    blocked: [str],
+    warnings: [str],
+    problems: [overgit.doctor_findings.Problem],
+) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_str("{\"base\":")
+    push_revision_json(mut out, base)
+    out.push_str(",\"base_changes\":[")
+    for i in 0u64..changes.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        push_change_json(mut out, changes[i])
+    }
+    out.push_str("],\"detach\":")
+    match detach {
+        .None => out.push_str("null"),
+        .Value { value } => push_sorted_json_value(mut out, value),
+        .Err { message } => push_error_obj_json(mut out, message),
+    }
+    out.push_str(",\"detached\":")
+    push_bool_json(mut out, detached)
+    out.push_str(",\"files\":[")
+    for i in 0u64..files.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        push_owned_json(mut out, files[i])
+    }
+    out.push_str("],\"opaque\":")
+    push_set_json(mut out, opaque)
+    out.push_str(",\"overlay\":")
+    push_revision_json(mut out, overlay)
+    out.push_str(",\"patterns\":")
+    push_set_json(mut out, patterns)
+    out.push_str(",\"problems\":[")
+    for i in 0u64..problems.len() {
+        if i > 0u64 {
+            out.push_byte(',')
+        }
+        push_problem_sorted_json(mut out, problems[i])
+    }
+    out.push_str("],\"pull\":")
+    match pull {
+        .None => out.push_str("null"),
+        .Summary { summary } => summary.to_json_into(mut out),
+        .Err { message } => push_error_obj_json(mut out, message),
+    }
+    out.push_str(",\"pull_blocked\":")
+    push_str_array_json(mut out, blocked)
+    out.push_str(",\"sync_in_progress\":")
+    push_bool_json(mut out, syncing)
+    out.push_str(",\"sync_pending\":")
+    push_str_array_json(mut out, pending)
+    out.push_str(",\"version\":2,\"warnings\":")
+    push_str_array_json(mut out, warnings)
+    out.push_byte('}')
+    let compact: str = out.to_str() ?? "{}"
+    let pretty: str = std.json.format_pretty(compact) ?? compact
+    "$pretty\n"
+}
+
+priv fn push_list_row(
+    mut out: std.bytes.Bytes,
+    filter: Option<str>,
+    porcelain: bool,
+    path: str,
+    name: str,
+) {
+    let skip: bool = match filter {
+        .Some(want) => name != want,
+        .None => false,
+    }
+    if !skip {
+        if porcelain {
+            out.push_str(name)
+            out.push_byte('\t')
+            out.push_str(path)
+            out.push_byte(0u8)
+        } else {
+            push_left_padded(mut out, name, 8u64)
+            out.push_byte(' ')
+            out.push_str(overgit.format.display_path(path))
+            out.push_byte('\n')
+        }
+    }
+}
+
+priv fn format_list_output(
+    manifest: overgit.model.Manifest,
+    kind: Option<overgit.cli.ListKind>,
+    porcelain: bool,
+    quiet: bool,
+) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if !porcelain && quiet {
+        return out
+    }
+    let filter: Option<str> = match kind {
+        .Some(k) => .Some(k.as_str()),
+        .None => .None,
+    }
+    manifest.entries.for_each { path, entry =>
+        push_list_row(mut out, filter, porcelain, path, entry.kind.name())
+    }
+    manifest.opaque.for_each { dir =>
+        push_list_row(mut out, filter, porcelain, dir, "opaque")
+    }
+    manifest.patterns.for_each { pattern =>
+        push_list_row(mut out, filter, porcelain, pattern, "pattern")
+    }
+    out
+}
+
+pub fn list(
+    mut repo: overgit.repo.Repo,
+    kind: Option<overgit.cli.ListKind>,
+    porcelain: bool,
+    quiet: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    let manifest: overgit.model.Manifest = repo.manifest()?
+    let out: std.bytes.Bytes = format_list_output(manifest, kind, porcelain, quiet)
+    if !out.is_empty() {
+        write_stdout(out.view_of())?
+    }
+    0u8
+}
+
+priv fn classify_which(
+    manifest: overgit.model.Manifest,
+    index: std.BTreeMap<str, overgit.repo.IndexEntry>,
+    path: str,
+) -> (str, str, bool) {
+    if manifest.entries.get_view(path) is .Some(entry) {
+        ("overlay", entry.kind.name(), false)
+    } else if manifest.opaque.contains(path)
+        || (index.contains(path) && manifest.opaque_directory(path).is_some())
+    {
+        ("overlay", "opaque", false)
+    } else if index.contains(path) && manifest.matching_pattern(path).is_some() {
+        ("overlay", "pattern", false)
+    } else {
+        let kind: str = if index.contains(path) { "tracked" } else { "untracked" }
+        ("base", kind, true)
+    }
+}
+
+priv fn push_which_record(
+    mut out: std.bytes.Bytes,
+    path: str,
+    owner: str,
+    kind: str,
+    porcelain: bool,
+    quiet: bool,
+) {
+    if porcelain {
+        out.push_str(owner)
+        out.push_byte('\t')
+        out.push_str(kind)
+        out.push_byte('\t')
+        out.push_str(path)
+        out.push_byte(0u8)
+    } else if !quiet {
+        out.push_str(overgit.format.display_path(path))
+        out.push_str("  ")
+        out.push_str(owner)
+        out.push_byte(' ')
+        out.push_str(kind)
+        out.push_byte('\n')
+    }
+}
+
+pub fn which(
+    mut repo: overgit.repo.Repo,
+    paths: [str],
+    porcelain: bool,
+    quiet: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    let manifest: overgit.model.Manifest = repo.manifest()?
+    let managed: std.BTreeMap<str, overgit.model.Kind> = repo.managed_files(manifest)?
+    let keys: Vec<str> = managed.keys_cloned()
+    let layout_repo: overgit.repo.Repo = repo.with_layout(keys.view_of())
+    let index: std.BTreeMap<str, overgit.repo.IndexEntry> = layout_repo.index(false)?
+    let outside: bool = false
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..paths.len() {
+        let path: str = layout_repo.path(paths[i])?
+        let (owner, kind, is_outside): (str, str, bool) = classify_which(manifest, index, path)
+        if is_outside {
+            outside = true
+        }
+        push_which_record(mut out, path, owner, kind, porcelain, quiet)
+    }
+    if !out.is_empty() {
+        write_stdout(out.view_of())?
+    }
+    if outside { 1u8 } else { 0u8 }
+}
+
+priv fn reference(
+    repo: overgit.repo.Repo,
+    overlay: bool,
+    args: [str],
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let cmd: overgit.git.GitCmd = repo.command(overlay)
+    cmd.args(args)
+    let output: overgit.git.GitOutput = cmd.run_output()?
+    if output.success() {
+        return .Some(overgit.git.text(output.stdout)?)
+    }
+    if output.exit_code() is .Some(1u8) || output.exit_code() is .Some(128u8) {
+        return .None
+    }
+    fail overgit.sys.err("Git reference probe failed with exit status ${output.status_u8()}")
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Bu8 || b == 0x0Cu8
+}
+
+priv fn split_ascii_whitespace(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = text
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && is_ascii_ws(bytes[i]) {
+            i += 1u64
+        }
+        let start: u64 = i
+        while i < n && !is_ascii_ws(bytes[i]) {
+            i += 1u64
+        }
+        if i > start {
+            let slice: view str = text[start..i]
+            out.push(slice.to_owned())
+        }
+    }
+    out
+}
+
+priv fn parse_count_u64(token: str) -> u64 fails { overgit.sys.OvergitError } {
+    try {
+        std.num.parse_u64(token)?
+    } catch {
+        std.Malformed { .. } => fail overgit.sys.err("invalid rev-list count ${overgit.format.debug_quote(token)}"),
+        std.Overflow {} => fail overgit.sys.err("rev-list count overflow ${overgit.format.debug_quote(token)}"),
+    }
+}
+
+priv fn repository_status(
+    mut repo: overgit.repo.Repo,
+    overlay: bool,
+) -> Revision needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let branch: Option<str> = repo.branch(overlay, true)?
+    let head: Option<str> = repo.head(overlay)?
+    let has_remote: bool = match branch {
+        .Some(name) => {
+            let cfg_res: Result<Option<str>, overgit.sys.OvergitError> =
+                try repo.config_get(overlay, "branch.${name}.remote")
+            match cfg_res {
+                .Ok(v) => v.is_some(),
+                .Err(_) => true,
+            }
+        },
+        .None => false,
+    }
+    let upstream: Option<str> = if has_remote {
+        reference(
+            repo,
+            overlay,
+            ["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{upstream}"],
+        )?
+    } else {
+        .None
+    }
+    let (ahead, behind): (u64, u64) = if upstream.is_some() && head.is_some() {
+        let cmd: overgit.git.GitCmd = repo.command(overlay)
+        cmd.args(["rev-list", "--left-right", "--count", "HEAD...@{upstream}"])
+        let text: str = overgit.git.text(cmd.run_checked()?)?
+        let counts: Vec<str> = split_ascii_whitespace(text)
+        let a_str: str = match counts.get_view(0u64) {
+            .Some(s) => s.to_owned(),
+            .None => "0",
+        }
+        let b_str: str = match counts.get_view(1u64) {
+            .Some(s) => s.to_owned(),
+            .None => "0",
+        }
+        (parse_count_u64(a_str)?, parse_count_u64(b_str)?)
+    } else {
+        (0u64, 0u64)
+    }
+    Revision {
+        branch,
+        head,
+        upstream,
+        ahead,
+        behind,
+    }
+}
+
+priv fn owned_status(
+    mut cache: overgit.inspection.ReadCache,
+    mut repo: overgit.repo.Repo,
+    manifest: overgit.model.Manifest,
+) -> Vec<Owned> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let managed: std.BTreeMap<str, overgit.model.Kind> = repo.managed_files(manifest)?
+    let keys: Vec<str> = managed.keys_cloned()
+    let layout_repo: overgit.repo.Repo = repo.with_layout(keys.view_of())
+    let overlay_index: std.BTreeMap<str, overgit.repo.IndexEntry> = cache.index(mut layout_repo, true)?
+    let staged_bytes: Vec<u8> = layout_repo.overlay(["diff", "--cached", "--no-renames", "--name-only", "-z"])?
+    let staged_recs: Vec<Vec<u8>> = overgit.git.records(staged_bytes.view_of())
+    let staged: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for i in 0u64..staged_recs.len() {
+        let s_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(staged_recs[i].view_of())
+        if s_res is .Ok(path) {
+            let _ = staged.insert(move path)
+        }
+    }
+    let entries: Vec<(str, overgit.model.Entry)> = manifest.entries.entries_cloned()
+    let files: Vec<Owned> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        let path: str = entries[i].0.clone()
+        let entry: overgit.model.Entry = entries[i].1.clone()
+        let base: Option<overgit.model.Snapshot> = cache.tree_snapshot(mut layout_repo, path, false)?
+        let indexed: Option<overgit.model.Snapshot> = cache.mounted_file(mut layout_repo, path, entry.kind)?
+        let work_res: Result<Option<overgit.model.Snapshot>, overgit.sys.OvergitError> = try layout_repo.work(path)
+        let blocked: bool = work_res.is_err()
+        let work: Option<overgit.model.Snapshot> = match move work_res {
+            .Ok(v) => v,
+            .Err(_) => .None,
+        }
+        let upstream: str = match entry.kind {
+            .Add => if base.is_some() { "added" } else { "same" },
+            .Replace => if base.is_none() { "deleted" } else { "same" },
+            .Override | .Delete => if base.is_none() {
+                "deleted"
+            } else if base == entry.base {
+                "same"
+            } else {
+                "changed"
+            },
+        }
+        let is_staged: bool = staged.contains(path)
+        let is_dirty: bool = work != indexed
+        let is_missing: bool = work.is_none() && entry.kind != .Delete
+        let is_saved: bool = overlay_index.contains(path)
+        files.push(Owned {
+            path,
+            kind: entry.kind,
+            staged: is_staged,
+            dirty: is_dirty,
+            missing: is_missing,
+            blocked,
+            saved: is_saved,
+            upstream,
+        })
+    }
+    files
+}
+
+priv fn parse_base_changes_bytes(
+    bytes: [u8],
+    manifest: overgit.model.Manifest,
+    mut warnings: Vec<str>,
+) -> Vec<Change> fails { overgit.sys.OvergitError } {
+    let changes: Vec<Change> = []
+    let records: Vec<Vec<u8>> = overgit.git.records(bytes)
+    let i: u64 = 0u64
+    while i < records.len() {
+        let rec: [u8] = records[i].view_of()
+        i += 1u64
+        if rec.len() < 3u64 {
+            fail overgit.sys.err("invalid Git status record")
+        }
+        let xy: str = try {
+            std.text.from_utf8_slice(rec[0u64..2u64])?
+        } catch {
+            std.Malformed { .. } => fail overgit.sys.err("invalid UTF-8 in Git status record"),
+        }
+        let raw_path: [u8] = rec[3u64..rec.len()]
+        let path: str = std.text.from_utf8_lossy(raw_path)
+        let original: Option<str> = if xy.contains("R") || xy.contains("C") {
+            if i >= records.len() {
+                fail overgit.sys.err("Git rename has no source record")
+            }
+            let src_raw: [u8] = records[i].view_of()
+            i += 1u64
+            .Some(std.text.from_utf8_lossy(src_raw))
+        } else {
+            .None
+        }
+        let utf8_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(raw_path)
+        let path_utf8: bool = utf8_res.is_ok()
+        if utf8_res is .Ok(p) {
+            if manifest.entries.contains(p) || (xy != "??" && manifest.is_masked(p)) {
+                warnings.push("base can see owned path ${overgit.format.debug_quote(path)} ($xy); run overgit doctor")
+                continue
+            }
+        }
+        if path.starts_with(".overgit/") {
+            continue
+        }
+        let path_bytes: str = std.enc.base64_str(raw_path, std.enc.Base64.Standard)
+        changes.push(Change {
+            status: xy,
+            path,
+            original,
+            path_utf8,
+            path_bytes,
+        })
+    }
+    changes
+}
+
+priv fn base_changes(
+    mut repo: overgit.repo.Repo,
+    manifest: overgit.model.Manifest,
+    mut warnings: Vec<str>,
+) -> Vec<Change> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let bytes: Vec<u8> = repo.base(["status", "--porcelain=v1", "-z", "--untracked-files=all"])?
+    parse_base_changes_bytes(bytes.view_of(), manifest, mut warnings)?
+}
+
+priv fn pull_blocked(
+    mut repo: overgit.repo.Repo,
+    manifest: overgit.model.Manifest,
+    base: Revision,
+) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if base.behind == 0u64 {
+        return []
+    }
+    repo.upstream_changes(manifest, "@{upstream}")?
+}
+
+priv fn render_header(
+    mut out: std.bytes.Bytes,
+    cfg: overgit.format.RenderConfig,
+    repo: overgit.repo.Repo,
+    state: HeaderState,
+) needs { std.sys.Fs } {
+    let base_branch: str = match state.base.branch {
+        .Some(b) => b,
+        .None => "(detached)",
+    }
+    let overlay_branch: str = match state.overlay.branch {
+        .Some(b) => b,
+        .None => "(detached)",
+    }
+    out.push_str("base $base_branch  overlay $overlay_branch\n")
+    out.push_str("overlay ahead ${state.overlay.ahead} behind ${state.overlay.behind}\n")
+    if state.detached {
+        overgit.format.write_labeled(
+            mut out,
+            cfg,
+            "",
+            "info:",
+            .Info,
+            "overlay detached; run overgit attach when base operations are done",
+        )
+    }
+    match state.detach {
+        .None => {},
+        .Value { value } => if !value.is_null() {
+            let count: u64 = match value.get_view("restored") {
+                .Some(v) if v.is_array() => v.len(),
+                _ => 0u64,
+            }
+            let noun: str = if count == 1u64 { "path" } else { "paths" }
+            let complete_s: str = match value.get_view("complete") {
+                .Some(v) => v.encode(),
+                .None => "null",
+            }
+            let started_s: str = match value.get_view("started_unix_secs") {
+                .Some(v) => v.encode(),
+                .None => "null",
+            }
+            out.push_str("detach complete $complete_s  started $started_s  restored $count $noun\n")
+        },
+        .Err { .. } => {
+            out.push_str("detach complete null  started null  restored 0 paths\n")
+        },
+    }
+    if state.pull {
+        overgit.format.write_labeled(
+            mut out,
+            cfg,
+            "",
+            "info:",
+            .Info,
+            "pull in progress; resolve conflicted files and run overgit pull --continue, or run overgit pull --abort",
+        )
+    }
+    if state.syncing {
+        if overgit.sync.is_interrupted(repo) {
+            overgit.format.write_labeled(
+                mut out,
+                cfg,
+                "",
+                "warning:",
+                .Warning,
+                "sync was interrupted; run overgit sync --abort before retrying",
+            )
+        } else {
+            overgit.format.write_labeled(
+                mut out,
+                cfg,
+                "",
+                "info:",
+                .Info,
+                "sync in progress; resolve pending paths with overgit resolve, or run overgit sync --abort",
+            )
+        }
+    }
+}
+
+priv fn owned_state_label(file: Owned) -> str {
+    let parts: Vec<str> = []
+    if file.blocked {
+        parts.push("blocked")
+    } else if file.missing {
+        parts.push("missing")
+    } else {
+        if file.staged {
+            parts.push("staged")
+        }
+        if file.dirty {
+            parts.push("modified")
+        }
+    }
+    if file.upstream == "changed" {
+        parts.push("upstream changed")
+    } else if file.upstream == "deleted" {
+        parts.push("upstream deleted")
+    } else if file.upstream == "added" {
+        parts.push("upstream added")
+    }
+    if parts.is_empty() {
+        "unchanged"
+    } else {
+        std.text.join(parts, ", ")
+    }
+}
+
+priv fn render_files(
+    mut out: std.bytes.Bytes,
+    manifest: overgit.model.Manifest,
+    files: [Owned],
+    changes: [Change],
+    all: bool,
+) {
+    if all {
+        manifest.opaque.for_each { path =>
+            push_left_padded(mut out, "opaque", 8u64)
+            out.push_byte(' ')
+            out.push_str(overgit.format.display_path(path))
+            out.push_byte('\n')
+        }
+        manifest.patterns.for_each { path =>
+            push_left_padded(mut out, "pattern", 8u64)
+            out.push_byte(' ')
+            out.push_str(overgit.format.display_path(path))
+            out.push_byte('\n')
+        }
+    }
+    for i in 0u64..files.len() {
+        let file: Owned = files[i]
+        if all
+            || file.staged
+            || file.dirty
+            || file.missing
+            || file.blocked
+            || file.upstream != "same"
+        {
+            let label: str = owned_state_label(file)
+            push_left_padded(mut out, file.kind.name(), 8u64)
+            out.push_byte(' ')
+            push_left_padded(mut out, label, 18u64)
+            out.push_byte(' ')
+            out.push_str(overgit.format.display_path(file.path))
+            out.push_byte('\n')
+        }
+    }
+    for i in 0u64..changes.len() {
+        out.push_str("base ")
+        out.push_str(changes[i].status)
+        out.push_byte(' ')
+        out.push_str(overgit.format.display_path(changes[i].path))
+        out.push_byte('\n')
+    }
+}
+
+priv fn render_attention(
+    mut out: std.bytes.Bytes,
+    cfg: overgit.format.RenderConfig,
+    blocked: [str],
+    pending: [str],
+    warnings: [str],
+    problems: [overgit.doctor_findings.Problem],
+) {
+    let limit: u64 = if blocked.len() < MAX_PULL_BLOCKED_LINES {
+        blocked.len()
+    } else {
+        MAX_PULL_BLOCKED_LINES
+    }
+    for i in 0u64..limit {
+        out.push_str("base upstream touches owned path ${overgit.format.debug_quote(blocked[i])}; run overgit base pull\n")
+    }
+    if blocked.len() > MAX_PULL_BLOCKED_LINES {
+        out.push_str("... and ${blocked.len() - MAX_PULL_BLOCKED_LINES} more owned paths touched by base upstream; run overgit base pull\n")
+    }
+    for i in 0u64..pending.len() {
+        overgit.format.write_labeled(
+            mut out,
+            cfg,
+            "",
+            "warning:",
+            .Warning,
+            "sync pending ${overgit.format.display_path(pending[i])}",
+        )
+    }
+    for i in 0u64..warnings.len() {
+        overgit.format.write_labeled(mut out, cfg, "", "warning:", .Warning, warnings[i])
+    }
+    for i in 0u64..problems.len() {
+        let p: overgit.doctor_findings.Problem = problems[i]
+        if p.severity == .Info
+            && p.code != "opaque-directory"
+            && p.code != "delete-pattern"
+            && p.code != "sync-in-progress"
+            && p.code != "pull-in-progress"
+        {
+            let location: str = match p.path {
+                .None => "",
+                .Some(path) => " at ${overgit.format.display_path(path)}",
+            }
+            let body: str = "${p.code} ${p.message}${location}"
+            overgit.format.write_labeled(mut out, cfg, "", "info:", .Info, body)
+            overgit.format.write_labeled(mut out, cfg, "  ", "hint:", .Hint, p.hint)
+        }
+    }
+}
+
+priv fn status_manifest(
+    mut repo: overgit.repo.Repo,
+) -> overgit.model.Manifest needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let res: Result<overgit.model.Manifest, overgit.sys.OvergitError> = try repo.manifest()
+    match move res {
+        .Ok(manifest) => manifest,
+        .Err(error) => {
+            let fallback: Result<Option<overgit.model.Manifest>, overgit.sys.OvergitError> =
+                try overgit.pull.pending_before_manifest(mut repo)
+            match move fallback {
+                .Ok(.Some(manifest)) => manifest,
+                _ => fail error,
+            }
+        },
+    }
+}
+
+priv fn read_detach_report(path: str) -> DetachReport needs { std.sys.Fs } {
+    let bytes_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    match move bytes_res {
+        .Err(e) => .Err { message: overgit.sys.format_io_error(e) },
+        .Ok(bytes) => {
+            let val_res: Result<std.json.Value, std.json.Bad> =
+                try std.json.Value.parse_bytes(bytes.view_of())
+            match move val_res {
+                .Ok(value) => .Value { value },
+                .Err(e) => .Err { message: e.format() },
+            }
+        },
+    }
+}
+
+priv fn render_human_status(
+    mut cache: overgit.inspection.ReadCache,
+    mut repo: overgit.repo.Repo,
+    manifest: overgit.model.Manifest,
+    files: [Owned],
+    changes: [Change],
+    blocked: [str],
+    pending: [str],
+    warnings: [str],
+    problems: [overgit.doctor_findings.Problem],
+    header: HeaderState,
+    short: bool,
+    all: bool,
+) needs { overgit.format.ColorConfig, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty } fails { overgit.sys.OvergitError } {
+    let cfg: overgit.format.RenderConfig = overgit.format.RenderConfig.stdout()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    if !short {
+        render_header(mut out, cfg, repo, header)
+    }
+    render_files(mut out, manifest, files, changes, all)
+    let suppress_sync_interrupted: bool = !short && header.syncing && overgit.sync.is_interrupted(repo)
+    let visible_warnings: Vec<str> = Vec.with_capacity(warnings.len())
+    for i in 0u64..warnings.len() {
+        if !(suppress_sync_interrupted && warnings[i].starts_with("sync-interrupted ")) {
+            visible_warnings.push(warnings[i].clone())
+        }
+    }
+    render_attention(mut out, cfg, blocked, pending, visible_warnings.view_of(), problems)
+    if !short {
+        let owned: u64 = files.len() + manifest.opaque.len() + manifest.patterns.len()
+        let owned_noun: str = if owned == 1u64 { "path" } else { "paths" }
+        let worktrees: u64 = cache.worktree_roots(mut repo)?.len()
+        let worktree_noun: str = if worktrees == 1u64 { "worktree" } else { "worktrees" }
+        out.push_str("$owned owned $owned_noun; $worktrees base $worktree_noun\n")
+    }
+    if !out.is_empty() {
+        write_stdout(out.view_of())?
+    }
+}
+
+pub fn status(
+    mut repo: overgit.repo.Repo,
+    short: bool,
+    all: bool,
+    porcelain: bool,
+    quiet: bool,
+) -> u8 needs { overgit.format.ColorConfig, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty } fails { overgit.sys.OvergitError } {
+    let cache: overgit.inspection.ReadCache = overgit.inspection.ReadCache.new()
+    defer overgit.inspection.ReadCache.close(move cache)
+
+    let manifest: overgit.model.Manifest = status_manifest(mut repo)?
+    let files: Vec<Owned> = owned_status(mut cache, mut repo, manifest)?
+    let base: Revision = repository_status(mut repo, false)?
+    let overlay: Revision = repository_status(mut repo, true)?
+
+    let warnings: Vec<str> = []
+    let diag_res: Result<Vec<overgit.doctor_findings.Problem>, overgit.sys.OvergitError> =
+        try overgit.doctor.diagnose_with_cache(mut repo, mut cache)
+    let problems: Vec<overgit.doctor_findings.Problem> = match move diag_res {
+        .Ok(p) => p,
+        .Err(error) => {
+            warnings.push("cannot complete diagnosis (${error.msg})")
+            []
+        },
+    }
+    for i in 0u64..problems.len() {
+        if problems[i].severity == .Warning && problems[i].code != "base-pull-owned" {
+            warnings.push("${problems[i].code}${problems[i].location()} ${problems[i].message}")
+        }
+    }
+    let changes: Vec<Change> = base_changes(mut repo, manifest, mut warnings)?
+    let blocked: Vec<str> = pull_blocked(mut repo, manifest, base)?
+    let pending_res: Result<Vec<str>, overgit.sys.OvergitError> = try overgit.sync.pending_paths(mut repo)
+    let pending: Vec<str> = match move pending_res {
+        .Ok(paths) => paths,
+        .Err(error) => {
+            warnings.push("cannot read pending sync (${error.msg})")
+            []
+        },
+    }
+    let pull_res: Result<Option<overgit.pull.PullSummary>, overgit.sys.OvergitError> =
+        try overgit.pull.state_summary(mut repo)
+    let pull: PullReport = match move pull_res {
+        .Ok(.Some(summary)) => .Summary { summary },
+        .Ok(.None) => .None,
+        .Err(error) => .Err { message: error.msg },
+    }
+    let detached: bool = repo.detached()
+    let detach: DetachReport = if detached {
+        read_detach_report(repo.local("detached.json"))
+    } else {
+        .None
+    }
+    let syncing: bool = try {
+        overgit.sys.exists_follow(repo.local("sync.json"))?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+
+    if porcelain {
+        let json_text: str = format_status_json(
+            base,
+            overlay,
+            detached,
+            detach,
+            pull,
+            syncing,
+            pending.view_of(),
+            files.view_of(),
+            manifest.opaque,
+            manifest.patterns,
+            changes.view_of(),
+            blocked.view_of(),
+            warnings.view_of(),
+            problems.view_of(),
+        )
+        write_stdout(json_text)?
+    } else if !quiet {
+        let pull_active: bool = !(pull is .None)
+        render_human_status(
+            mut cache,
+            mut repo,
+            manifest,
+            files.view_of(),
+            changes.view_of(),
+            blocked.view_of(),
+            pending.view_of(),
+            warnings.view_of(),
+            problems.view_of(),
+            HeaderState {
+                base,
+                overlay,
+                detached,
+                detach,
+                pull: pull_active,
+                syncing,
+            },
+            short,
+            all,
+        )?
+    }
+    0u8
+}
+
+// --- Unit tests ---
+
+test "list formats human and NUL-delimited porcelain output with kind filter" {
+    let m: overgit.model.Manifest = overgit.model.Manifest.default()
+    m.entries.insert("a.txt", overgit.model.Entry { kind: .Add, base: .None })
+    m.entries.insert("b space.txt", overgit.model.Entry { kind: .Override, base: .None })
+    let _ = m.opaque.insert(".agents")
+    let _ = m.patterns.insert("SPEC.md")
+
+    let human: std.bytes.Bytes = format_list_output(m, .None, false, false)
+    let human_str: str = human.to_str() ?? ""
+    assert(human_str == "add      a.txt\noverride \"b space.txt\"\nopaque   .agents\npattern  SPEC.md\n")
+
+    let quiet_human: std.bytes.Bytes = format_list_output(m, .None, false, true)
+    assert(quiet_human.is_empty())
+
+    let porc: std.bytes.Bytes = format_list_output(m, .None, true, true)
+    let expected_porc: std.bytes.Bytes = std.bytes.Bytes.new()
+    expected_porc.push_str("add\ta.txt")
+    expected_porc.push_byte(0u8)
+    expected_porc.push_str("override\tb space.txt")
+    expected_porc.push_byte(0u8)
+    expected_porc.push_str("opaque\t.agents")
+    expected_porc.push_byte(0u8)
+    expected_porc.push_str("pattern\tSPEC.md")
+    expected_porc.push_byte(0u8)
+    assert(porc.view_of() == expected_porc.view_of())
+
+    let filtered: std.bytes.Bytes = format_list_output(m, .Some(.Opaque), true, false)
+    let expected_filt: std.bytes.Bytes = std.bytes.Bytes.new()
+    expected_filt.push_str("opaque\t.agents")
+    expected_filt.push_byte(0u8)
+    assert(filtered.view_of() == expected_filt.view_of())
+}
+
+test "which classifies overlay entries, opaque dirs, patterns, and base paths" {
+    let m: overgit.model.Manifest = overgit.model.Manifest.default()
+    m.entries.insert("owned.txt", overgit.model.Entry { kind: .Replace, base: .None })
+    let _ = m.opaque.insert("dir")
+    let _ = m.patterns.insert("*.secret")
+
+    let index: std.BTreeMap<str, overgit.repo.IndexEntry> = std.BTreeMap.new<str, overgit.repo.IndexEntry>()
+    index.insert("dir/inside.txt", overgit.repo.IndexEntry { mode: "100644", oid: "0000" })
+    index.insert("a.secret", overgit.repo.IndexEntry { mode: "100644", oid: "0000" })
+    index.insert("base.txt", overgit.repo.IndexEntry { mode: "100644", oid: "0000" })
+
+    assert(classify_which(m, index, "owned.txt") == ("overlay", "replace", false))
+    assert(classify_which(m, index, "dir") == ("overlay", "opaque", false))
+    assert(classify_which(m, index, "dir/inside.txt") == ("overlay", "opaque", false))
+    assert(classify_which(m, index, "dir/untracked.txt") == ("base", "untracked", true))
+    assert(classify_which(m, index, "a.secret") == ("overlay", "pattern", false))
+    assert(classify_which(m, index, "b.secret") == ("base", "untracked", true))
+    assert(classify_which(m, index, "base.txt") == ("base", "tracked", true))
+    assert(classify_which(m, index, "nope.txt") == ("base", "untracked", true))
+
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    push_which_record(mut buf, "base.txt", "base", "tracked", true, true)
+    let want: std.bytes.Bytes = std.bytes.Bytes.new()
+    want.push_str("base\ttracked\tbase.txt")
+    want.push_byte(0u8)
+    assert(buf.view_of() == want.view_of())
+}
+
+test "status porcelain JSON encodes v2 schema and base64 path_bytes for non-UTF-8 paths" {
+    let m: overgit.model.Manifest = overgit.model.Manifest.default()
+    m.entries.insert("mine.txt", overgit.model.Entry { kind: .Override, base: .None })
+    let _ = m.opaque.insert(".agents")
+    let _ = m.patterns.insert("SPEC.md")
+
+    let raw: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw.push_str("?? bad_")
+    raw.push_byte(0xFFu8)
+    raw.push_byte(0u8)
+    raw.push_str(" M mine.txt")
+    raw.push_byte(0u8)
+    raw.push_str("?? .overgit/local/state")
+    raw.push_byte(0u8)
+    raw.push_str("R  new.txt")
+    raw.push_byte(0u8)
+    raw.push_str("old.txt")
+    raw.push_byte(0u8)
+
+    let warnings: Vec<str> = []
+    let changes_res: Result<Vec<Change>, overgit.sys.OvergitError> =
+        try parse_base_changes_bytes(raw.view_of(), m, mut warnings)
+    let .Ok(changes) = changes_res else {
+        assert(false)
+        return
+    }
+    assert(warnings.len() == 1u64)
+    assert(warnings[0u64].contains("base can see owned path \"mine.txt\" ( M)"))
+    assert(changes.len() == 2u64)
+    assert(!changes[0u64].path_utf8)
+    assert(changes[0u64].path_bytes == "YmFkX/8=")
+    assert(changes[1u64].status == "R ")
+    assert(changes[1u64].path == "new.txt")
+    assert(changes[1u64].original == .Some("old.txt"))
+    assert(changes[1u64].path_utf8)
+
+    let rev_base: Revision = Revision {
+        branch: .Some("main"),
+        head: .Some("abc"),
+        upstream: .Some("origin/main"),
+        ahead: 1u64,
+        behind: 2u64,
+    }
+    let rev_overlay: Revision = Revision {
+        branch: .Some("overlay"),
+        head: .None,
+        upstream: .None,
+        ahead: 0u64,
+        behind: 0u64,
+    }
+    let files: Vec<Owned> = [
+        Owned {
+            path: "mine.txt",
+            kind: .Override,
+            staged: true,
+            dirty: false,
+            missing: false,
+            blocked: false,
+            saved: true,
+            upstream: "changed",
+        },
+    ]
+    let json_text: str = format_status_json(
+        rev_base,
+        rev_overlay,
+        false,
+        .None,
+        .None,
+        false,
+        [],
+        files.view_of(),
+        m.opaque,
+        m.patterns,
+        changes.view_of(),
+        ["mine.txt"],
+        warnings.view_of(),
+        [],
+    )
+    let doc_res: Result<std.json.Value, std.json.Bad> = try std.json.Value.parse(json_text)
+    let .Ok(doc) = doc_res else {
+        assert(false)
+        return
+    }
+    assert(doc.get_view("version") is .Some(v) && v.as_u64() == .Some(2u64))
+    assert(doc.get_view("detached") is .Some(v) && v.as_bool() == .Some(false))
+    assert(doc.get_view("detach") is .Some(v) && v.is_null())
+    assert(doc.get_view("pull") is .Some(v) && v.is_null())
+    assert(doc.get_view("sync_in_progress") is .Some(v) && v.as_bool() == .Some(false))
+    assert(doc.get_view("base_changes") is .Some(bc) && bc.is_array() && bc.len() == 2u64)
+    assert(doc.get_view("files") is .Some(fs) && fs.is_array() && fs.len() == 1u64)
+    assert(doc.get_view("opaque") is .Some(op) && op.is_array() && op.len() == 1u64)
+    assert(doc.get_view("patterns") is .Some(pt) && pt.is_array() && pt.len() == 1u64)
+    assert(doc.get_view("pull_blocked") is .Some(pb) && pb.is_array() && pb.len() == 1u64)
+}
+
+test "owned_state_label formats combinations identically to Rust" {
+    let base_owned: Owned = Owned {
+        path: "a",
+        kind: .Override,
+        staged: false,
+        dirty: false,
+        missing: false,
+        blocked: false,
+        saved: true,
+        upstream: "same",
+    }
+    assert(owned_state_label(base_owned) == "unchanged")
+
+    let staged_dirty_changed: Owned = Owned {
+        staged: true,
+        dirty: true,
+        upstream: "changed",
+        ..base_owned.clone()
+    }
+    assert(owned_state_label(staged_dirty_changed) == "staged, modified, upstream changed")
+
+    let blocked_added: Owned = Owned {
+        blocked: true,
+        staged: true,
+        dirty: true,
+        upstream: "added",
+        ..base_owned.clone()
+    }
+    assert(owned_state_label(blocked_added) == "blocked, upstream added")
+
+    let missing_deleted: Owned = Owned {
+        missing: true,
+        upstream: "deleted",
+        ..base_owned
+    }
+    assert(owned_state_label(missing_deleted) == "missing, upstream deleted")
+}

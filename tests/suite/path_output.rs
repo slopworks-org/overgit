@@ -21,7 +21,7 @@ mod tests {
         }
         let original_index = fs::read(sibling.join(".git/index")).unwrap();
         let original_exclude = fs::read(sibling.join(".git/info/exclude")).unwrap();
-        let binary = env!("CARGO_BIN_EXE_overgit");
+        let binary = crate::support::overgit_bin();
         run(&root, binary, &["init"]);
         assert!(root.join(".overgit/gitdir").is_dir());
         assert!(!sibling.join(".overgit").exists());

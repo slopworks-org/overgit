@@ -1,0 +1,1757 @@
+namespace overgit.inspection
+
+// Command-local Git read cache (`ReadCache`), long-lived `check-attr` and `cat-file --batch`
+// helpers backed by linear `std.sys.IoChild` handles, streaming `BlobStream`, and
+// SHA-256-fingerprinted speculative `OverlayReader`.
+
+priv const BATCH_FORMAT: str = "--batch=%(objecttype) %(objectsize)"
+priv const OVERLAY_READER_FORMAT: str = "--batch=%(rest) %(objecttype) %(objectsize)"
+priv const OBJECT_CACHE_LIMIT: u64 = 8u64 * 1024u64 * 1024u64
+priv const MAX_SPECULATIVE_BLOB: u64 = 1024u64 * 1024u64
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let ab: [u8] = a
+    let bb: [u8] = b
+    for i in 0u64..ab.len() {
+        if std.text.ascii_lower(ab[i]) != std.text.ascii_lower(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn quote(s: str) -> str {
+    overgit.format.debug_quote(s)
+}
+
+priv fn bytes_to_vec(slice: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(slice.len())
+    b.push_bytes(slice)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn has_invalid_oid_chars(oid: str) -> bool {
+    let bytes: [u8] = oid
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        if b == '\n' || b == '\r' || b == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+// --- Buffered stdout framing over `std.sys.IoChild` ---
+
+priv struct StreamReader {
+    buf: std.bytes.Bytes,
+    pos: u64,
+}
+
+priv fn StreamReader.new() -> StreamReader {
+    StreamReader {
+        buf: std.bytes.Bytes.new(),
+        pos: 0u64,
+    }
+}
+
+priv fn StreamReader.compact(mut r: StreamReader) {
+    if r.pos == 0u64 {
+        return
+    }
+    let len: u64 = r.buf.len()
+    if r.pos >= len {
+        r.buf.clear()
+        r.pos = 0u64
+        return
+    }
+    if r.pos >= 65536u64 && r.pos * 2u64 >= len {
+        let rem_len: u64 = len - r.pos
+        let next: std.bytes.Bytes = std.bytes.Bytes.with_capacity(rem_len)
+        next.push_bytes(r.buf.view_of()[r.pos..len])
+        r.buf = move next
+        r.pos = 0u64
+    }
+}
+
+priv fn StreamReader.read_nul_record(
+    mut r: StreamReader,
+    mut child: std.sys.IoChild,
+) -> Vec<u8> fails { overgit.sys.OvergitError } {
+    loop {
+        let view: [u8] = r.buf.view_of()
+        let scan: u64 = r.pos
+        while scan < view.len() {
+            if view[scan] == 0u8 {
+                let rec: Vec<u8> = bytes_to_vec(view[r.pos..scan])
+                r.pos = scan + 1u64
+                r.compact()
+                return rec
+            }
+            scan += 1u64
+        }
+        let n: u64 = try {
+            child.read_stdout_some(mut r.buf)?
+        } catch {
+            e => fail overgit.sys.io_err("cannot read Git record", e),
+        }
+        if n == 0u64 {
+            fail overgit.sys.err("incomplete Git record")
+        }
+    }
+}
+
+priv fn StreamReader.read_line_lf(
+    mut r: StreamReader,
+    mut child: std.sys.IoChild,
+) -> Vec<u8> fails { overgit.sys.OvergitError } {
+    loop {
+        let view: [u8] = r.buf.view_of()
+        let scan: u64 = r.pos
+        while scan < view.len() {
+            if view[scan] == '\n' {
+                let line: Vec<u8> = bytes_to_vec(view[r.pos..(scan + 1u64)])
+                r.pos = scan + 1u64
+                r.compact()
+                return line
+            }
+            scan += 1u64
+        }
+        let n: u64 = try {
+            child.read_stdout_some(mut r.buf)?
+        } catch {
+            e => fail overgit.sys.io_err("cannot read Git header", e),
+        }
+        if n == 0u64 {
+            fail overgit.sys.err("incomplete Git header")
+        }
+    }
+}
+
+priv fn StreamReader.read_exact(
+    mut r: StreamReader,
+    mut child: std.sys.IoChild,
+    needed: u64,
+) -> Vec<u8> fails { overgit.sys.OvergitError } {
+    while r.buf.len() - r.pos < needed {
+        let n: u64 = try {
+            child.read_stdout_some(mut r.buf)?
+        } catch {
+            e => fail overgit.sys.io_err("cannot read Git blob", e),
+        }
+        if n == 0u64 {
+            fail overgit.sys.err("incomplete Git blob")
+        }
+    }
+    let data: Vec<u8> = bytes_to_vec(r.buf.view_of()[r.pos..(r.pos + needed)])
+    r.pos += needed
+    r.compact()
+    data
+}
+
+priv fn StreamReader.skip_and_hash(
+    mut r: StreamReader,
+    mut child: std.sys.IoChild,
+    needed: u64,
+    mut digest: std.crypto.Sha256,
+) fails { overgit.sys.OvergitError } {
+    let remaining: u64 = needed
+    while remaining > 0u64 {
+        let avail: u64 = r.buf.len() - r.pos
+        if avail == 0u64 {
+            r.buf.clear()
+            r.pos = 0u64
+            let n: u64 = try {
+                child.read_stdout_some(mut r.buf)?
+            } catch {
+                e => fail overgit.sys.io_err("cannot read Git blob", e),
+            }
+            if n == 0u64 {
+                fail overgit.sys.err("incomplete Git blob")
+            }
+            continue
+        }
+        let take: u64 = if avail < remaining { avail } else { remaining }
+        digest.update(r.buf.view_of()[r.pos..(r.pos + take)])
+        r.pos += take
+        remaining -= take
+        r.compact()
+    }
+}
+
+priv fn StreamReader.drain_into_hash(
+    mut r: StreamReader,
+    mut child: std.sys.IoChild,
+    mut digest: std.crypto.Sha256,
+) fails { overgit.sys.OvergitError } {
+    if r.pos < r.buf.len() {
+        digest.update(r.buf.view_of()[r.pos..r.buf.len()])
+    }
+    r.buf.clear()
+    r.pos = 0u64
+    loop {
+        let n: u64 = try {
+            child.read_stdout_some(mut r.buf)?
+        } catch {
+            e => fail overgit.sys.io_err("cannot drain Git output", e),
+        }
+        if n == 0u64 {
+            break
+        }
+        digest.update(r.buf.view_of())
+        r.buf.clear()
+    }
+}
+
+priv fn StreamReader.has_more_data(
+    mut r: StreamReader,
+    mut child: std.sys.IoChild,
+) -> bool fails { overgit.sys.OvergitError } {
+    if r.pos < r.buf.len() {
+        return true
+    }
+    r.buf.clear()
+    r.pos = 0u64
+    let n: u64 = try {
+        child.read_stdout_some(mut r.buf)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot check Git output EOF", e),
+    }
+    n > 0u64
+}
+
+priv fn read_batch_blob_frame(
+    mut reader: StreamReader,
+    mut child: std.sys.IoChild,
+) -> Vec<u8> fails { overgit.sys.OvergitError } {
+    let header_bytes: Vec<u8> = reader.read_line_lf(mut child)?
+    let header_full: str = try {
+        std.text.from_utf8_slice(header_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => fail overgit.sys.err("invalid UTF-8 in Git blob header"),
+    }
+    if !header_full.ends_with("\n") {
+        fail overgit.sys.err("incomplete Git header")
+    }
+    let header: view str = header_full[0u64..(header_full.len() - 1u64)]
+    if !header.starts_with("blob ") {
+        fail overgit.sys.err("invalid Git blob header")
+    }
+    let size_str: view str = header[5u64..header.len()]
+    let size: u64 = try {
+        std.num.parse_u64(size_str.to_owned())?
+    } catch {
+        std.Malformed { .. } => fail overgit.sys.err("invalid Git blob size"),
+        std.Overflow {} => fail overgit.sys.err("Git blob size overflow"),
+    }
+    let data: Vec<u8> = reader.read_exact(mut child, size)?
+    let term: Vec<u8> = reader.read_exact(mut child, 1u64)?
+    if term.len() != 1u64 || term[0u64] != '\n' {
+        fail overgit.sys.err("incomplete Git blob")
+    }
+    data
+}
+
+// --- Base raw batch eligibility ---
+
+priv fn base_raw_batch_allowed(mut repo: overgit.repo.Repo) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let autocrlf_res: Result<overgit.repo.ConfigEntry, overgit.sys.OvergitError> = try repo.config_entry(false, "core.autocrlf")
+    let .Ok(autocrlf) = autocrlf_res else {
+        return false
+    }
+    let eol_res: Result<overgit.repo.ConfigEntry, overgit.sys.OvergitError> = try repo.config_entry(false, "core.eol")
+    let .Ok(eol) = eol_res else {
+        return false
+    }
+    let autocrlf_ok: bool = match autocrlf {
+        .Missing => true,
+        .Flag => false,
+        .Value { bytes } => {
+            let text_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(bytes.view_of())
+            match text_res {
+                .Ok(t) => eq_ignore_ascii_case(t, "false")
+                    || t == "0"
+                    || eq_ignore_ascii_case(t, "no")
+                    || eq_ignore_ascii_case(t, "off")
+                    || eq_ignore_ascii_case(t, "input"),
+                .Err(_) => false,
+            }
+        },
+    }
+    let is_unix: bool = !(std.os.target() is .Windows)
+    let eol_ok: bool = is_unix && match eol {
+        .Missing => true,
+        .Flag => false,
+        .Value { bytes } => {
+            let text_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(bytes.view_of())
+            match text_res {
+                .Ok(t) => eq_ignore_ascii_case(t, "lf") || eq_ignore_ascii_case(t, "native"),
+                .Err(_) => false,
+            }
+        },
+    }
+    if !(autocrlf_ok && eol_ok) {
+        return false
+    }
+    // Require every tracked `.gitattributes` to exist as a regular file on disk before
+    // trusting `check-attr` (which falls back to the index unlike `cat-file --filters`).
+    let index_res: Result<Vec<u8>, overgit.sys.OvergitError> = try repo.cached_base_index()
+    let .Ok(index_bytes) = index_res else {
+        return false
+    }
+    let recs: Vec<Vec<u8>> = overgit.git.records(index_bytes.view_of())
+    for i in 0u64..recs.len() {
+        let fields_res: Result<(Vec<u8>, Vec<u8>), overgit.sys.OvergitError> = try {
+            overgit.git.fields(recs[i].view_of(), "invalid index record")?
+        }
+        let .Ok((_, raw)) = fields_res else {
+            return false
+        }
+        let slice: [u8] = raw.view_of()
+        let base_start: u64 = 0u64
+        for j in 0u64..slice.len() {
+            if slice[j] == '/' {
+                base_start = j + 1u64
+            }
+        }
+        let base_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(slice[base_start..slice.len()])
+        if base_res is .Ok(base_name) && eq_ignore_ascii_case(base_name, ".gitattributes") {
+            let path_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(slice)
+            let .Ok(path) = path_res else {
+                return false
+            }
+            let meta_res: Result<Option<std.sys.Stat>, overgit.sys.OvergitError> = try {
+                overgit.repo.leaf_metadata(repo.root, path)?
+            }
+            if !(meta_res is .Ok(.Some(st)) && (st.kind is .File)) {
+                return false
+            }
+        }
+    }
+    true
+}
+
+// --- Linear long-lived `git check-attr -z --stdin` child ---
+
+priv linear struct AttrChecker {
+    child: std.sys.IoChild,
+    reader: StreamReader,
+    dirty: bool,
+}
+
+priv fn AttrChecker.spawn(repo: overgit.repo.Repo) -> AttrChecker needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { overgit.sys.OvergitError } {
+    let std_cmd: std.sys.Command = repo.spawn_std_command(
+        false,
+        [
+            "check-attr",
+            "-z",
+            "--stdin",
+            "filter",
+            "ident",
+            "eol",
+            "working-tree-encoding",
+            "--",
+        ],
+        [("GIT_FLUSH", "1")],
+    )?
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(std_cmd, opts)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot start Git check-attr", e),
+    }
+    AttrChecker {
+        child,
+        reader: StreamReader.new(),
+        dirty: false,
+    }
+}
+
+priv fn AttrChecker.needs_filter(mut a: AttrChecker, path: str) -> bool fails { overgit.sys.OvergitError } {
+    let path_bytes: Vec<u8> = std.bytes.of_str(path)
+    for i in 0u64..path_bytes.len() {
+        if path_bytes[i] == 0u8 {
+            fail overgit.sys.err("path contains NUL byte")
+        }
+    }
+    a.dirty = true
+    let req: std.bytes.Bytes = std.bytes.Bytes.with_capacity(path_bytes.len() + 1u64)
+    req.push_bytes(path_bytes.view_of())
+    req.push_byte(0u8)
+    try {
+        a.child.write_all(req.view_of())?
+    } catch {
+        e => fail overgit.sys.io_err("cannot write to Git check-attr", e),
+    }
+    let attrs: [str; 4] = ["filter", "ident", "eol", "working-tree-encoding"]
+    let needs_filter: bool = false
+    for i in 0u64..attrs.len {
+        let expected: str = attrs[i]
+        let expected_b: Vec<u8> = std.bytes.of_str(expected)
+        let reported: Vec<u8> = a.reader.read_nul_record(mut a.child)?
+        let attr: Vec<u8> = a.reader.read_nul_record(mut a.child)?
+        let value: Vec<u8> = a.reader.read_nul_record(mut a.child)?
+        if reported.view_of() != path_bytes.view_of() || attr.view_of() != expected_b.view_of() {
+            fail overgit.sys.err("unexpected Git check-attr response")
+        }
+        let val_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(value.view_of())
+        let safe: bool = match val_res {
+            .Ok(v) => if expected == "eol" {
+                v == "unspecified" || v == "unset" || v == "lf"
+            } else {
+                v == "unspecified" || v == "unset"
+            },
+            .Err(_) => false,
+        }
+        if !safe {
+            needs_filter = true
+        }
+    }
+    a.dirty = false
+    needs_filter
+}
+
+priv fn AttrChecker.close(move a: AttrChecker) needs { std.sys.Process } {
+    let AttrChecker { child, reader: _, dirty } = move a
+    if dirty {
+        std.sys.IoChild.abort(move child)
+    } else {
+        child.close_stdin()
+        let _ = try std.sys.IoChild.close_exit(move child)
+    }
+}
+
+// --- Linear long-lived `git cat-file --batch` child ---
+
+priv linear struct BatchReader {
+    child: std.sys.IoChild,
+    reader: StreamReader,
+    dirty: bool,
+}
+
+priv fn BatchReader.spawn(repo: overgit.repo.Repo, overlay: bool) -> BatchReader needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { overgit.sys.OvergitError } {
+    let std_cmd: std.sys.Command = repo.spawn_std_command(
+        overlay,
+        ["--no-lazy-fetch", "cat-file", BATCH_FORMAT],
+        [],
+    )?
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(std_cmd, opts)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot start Git cat-file batch reader", e),
+    }
+    BatchReader {
+        child,
+        reader: StreamReader.new(),
+        dirty: false,
+    }
+}
+
+priv fn BatchReader.read_blob(mut b: BatchReader, oid: str) -> Vec<u8> fails { overgit.sys.OvergitError } {
+    if has_invalid_oid_chars(oid) {
+        fail overgit.sys.err("invalid Git object id")
+    }
+    b.dirty = true
+    let req: std.bytes.Bytes = std.bytes.Bytes.with_capacity(oid.len() + 1u64)
+    req.push_str(oid)
+    req.push_byte('\n')
+    try {
+        b.child.write_all(req.view_of())?
+    } catch {
+        e => fail overgit.sys.io_err("cannot write to Git cat-file", e),
+    }
+    let data: Vec<u8> = read_batch_blob_frame(mut b.reader, mut b.child)?
+    b.dirty = false
+    data
+}
+
+priv fn BatchReader.close(move b: BatchReader) needs { std.sys.Process } {
+    let BatchReader { child, reader: _, dirty } = move b
+    if dirty {
+        std.sys.IoChild.abort(move child)
+    } else {
+        child.close_stdin()
+        let _ = try std.sys.IoChild.close_exit(move child)
+    }
+}
+
+// --- Command-local `ReadCache` ---
+
+priv enum CachedOverlayRows {
+    Unparsed,
+    Malformed,
+    Indexed { rows: std.BTreeMap<str, u64> },
+}
+
+priv fn build_overlay_row_map(bytes: [u8]) -> CachedOverlayRows {
+    let parsed: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = bytes.len()
+    while i <= n {
+        if i == n || bytes[i] == 0u8 {
+            if i > start {
+                let rec: [u8] = bytes[start..i]
+                let split_res: Result<(Vec<u8>, Vec<u8>), overgit.sys.OvergitError> = try {
+                    overgit.git.fields(rec, "invalid index record")?
+                }
+                match split_res {
+                    .Err(_) => return .Malformed,
+                    .Ok((_, name_bytes)) => {
+                        let name_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(name_bytes.view_of())
+                        if name_res is .Ok(name) {
+                            if !parsed.contains(name) {
+                                parsed.insert(move name, start)
+                            }
+                        }
+                    },
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    .Indexed { rows: parsed }
+}
+
+priv struct CachedObject {
+    overlay: bool,
+    filtered_path_empty: bool,
+    data: Vec<u8>,
+}
+
+priv fn make_object_key(overlay: bool, filtered_path: str, mode: str, oid: str) -> str {
+    let tag: str = if overlay { "1" } else { "0" }
+    "${tag}\0${filtered_path}\0${mode}\0${oid}"
+}
+
+/// Linear command-local read cache for diagnostics, batched snapshots, and bounded apply checks.
+/// Must be consumed by `ReadCache.close(move cache)` (e.g. via `defer`), guaranteeing that all
+/// persistent `check-attr` and `cat-file --batch` child processes are cleanly terminated and reaped.
+pub linear struct ReadCache {
+    priv overlay_index: Option<Vec<u8>>,
+    priv overlay_rows: CachedOverlayRows,
+    priv head_exists_base: Option<bool>,
+    priv head_exists_overlay: Option<bool>,
+    priv tree_base: Option<std.BTreeMap<str, Vec<u8>>>,
+    priv tree_overlay: Option<std.BTreeMap<str, Vec<u8>>>,
+    priv worktree_roots_cache: Option<Vec<str>>,
+    priv objects: std.BTreeMap<str, CachedObject>,
+    priv object_bytes: u64,
+    priv base_raw_allowed: Option<bool>,
+    priv path_filters: std.BTreeMap<str, bool>,
+    priv attr_checker: Option<AttrChecker>,
+    priv batch_reader_base: Option<BatchReader>,
+    priv batch_reader_overlay: Option<BatchReader>,
+}
+
+pub fn ReadCache.new() -> ReadCache {
+    ReadCache {
+        overlay_index: .None,
+        overlay_rows: .Unparsed,
+        head_exists_base: .None,
+        head_exists_overlay: .None,
+        tree_base: .None,
+        tree_overlay: .None,
+        worktree_roots_cache: .None,
+        objects: std.BTreeMap.new<str, CachedObject>(),
+        object_bytes: 0u64,
+        base_raw_allowed: .None,
+        path_filters: std.BTreeMap.new<str, bool>(),
+        attr_checker: .None,
+        batch_reader_base: .None,
+        batch_reader_overlay: .None,
+    }
+}
+
+pub fn ReadCache.close(move cache: ReadCache) needs { std.sys.Process } {
+    let ReadCache {
+        overlay_index: _,
+        overlay_rows: _,
+        head_exists_base: _,
+        head_exists_overlay: _,
+        tree_base: _,
+        tree_overlay: _,
+        worktree_roots_cache: _,
+        objects: _,
+        object_bytes: _,
+        base_raw_allowed: _,
+        path_filters: _,
+        attr_checker,
+        batch_reader_base,
+        batch_reader_overlay,
+    } = move cache
+    match move attr_checker {
+        .Some(a) => AttrChecker.close(move a),
+        .None => {},
+    }
+    match move batch_reader_base {
+        .Some(b) => BatchReader.close(move b),
+        .None => {},
+    }
+    match move batch_reader_overlay {
+        .Some(b) => BatchReader.close(move b),
+        .None => {},
+    }
+}
+
+priv fn reset_attr_checker(mut cache: ReadCache) needs { std.sys.Process } {
+    let prev: Option<AttrChecker> = std.mem.replace(mut cache.attr_checker, .None)
+    match move prev {
+        .Some(a) => AttrChecker.close(move a),
+        .None => {},
+    }
+}
+
+priv fn reset_batch_reader(mut cache: ReadCache, overlay: bool) needs { std.sys.Process } {
+    if overlay {
+        let prev: Option<BatchReader> = std.mem.replace(mut cache.batch_reader_overlay, .None)
+        match move prev {
+            .Some(b) => BatchReader.close(move b),
+            .None => {},
+        }
+    } else {
+        let prev: Option<BatchReader> = std.mem.replace(mut cache.batch_reader_base, .None)
+        match move prev {
+            .Some(b) => BatchReader.close(move b),
+            .None => {},
+        }
+    }
+}
+
+priv fn reset_batch_readers(mut cache: ReadCache) needs { std.sys.Process } {
+    reset_batch_reader(mut cache, false)
+    reset_batch_reader(mut cache, true)
+}
+
+pub fn ReadCache.invalidate_overlay_index(mut cache: ReadCache) needs { std.sys.Process } {
+    cache.overlay_index = .None
+    cache.overlay_rows = .Unparsed
+    reset_batch_reader(mut cache, true)
+}
+
+pub fn ReadCache.invalidate_base_attributes(mut cache: ReadCache) needs { std.sys.Process } {
+    cache.base_raw_allowed = .None
+    cache.path_filters.clear()
+    reset_attr_checker(mut cache)
+    let kept: std.BTreeMap<str, CachedObject> = std.BTreeMap.new<str, CachedObject>()
+    let kept_bytes: u64 = 0u64
+    let entries: Vec<(str, CachedObject)> = cache.objects.entries_cloned()
+    for i in 0u64..entries.len() {
+        let (k, obj): (str, CachedObject) = entries[i].clone()
+        if !obj.overlay && !obj.filtered_path_empty {
+            continue
+        }
+        kept_bytes += obj.data.len()
+        kept.insert(move k, move obj)
+    }
+    cache.objects = move kept
+    cache.object_bytes = kept_bytes
+}
+
+priv fn after_live_filters(mut cache: ReadCache, mut repo: overgit.repo.Repo) needs { std.sys.Process } {
+    repo.invalidate_all()
+    reset_batch_readers(mut cache)
+    cache.path_filters.clear()
+    reset_attr_checker(mut cache)
+    cache.base_raw_allowed = .None
+    let kept: std.BTreeMap<str, CachedObject> = std.BTreeMap.new<str, CachedObject>()
+    let kept_bytes: u64 = 0u64
+    let entries: Vec<(str, CachedObject)> = cache.objects.entries_cloned()
+    for i in 0u64..entries.len() {
+        let (k, obj): (str, CachedObject) = entries[i].clone()
+        if obj.filtered_path_empty {
+            continue
+        }
+        kept_bytes += obj.data.len()
+        kept.insert(move k, move obj)
+    }
+    cache.objects = move kept
+    cache.object_bytes = kept_bytes
+}
+
+priv fn base_needs_filters(
+    mut cache: ReadCache,
+    mut repo: overgit.repo.Repo,
+    path: str,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let raw_allowed: bool = match cache.base_raw_allowed {
+        .Some(allowed) => allowed,
+        .None => {
+            let allowed: bool = base_raw_batch_allowed(mut repo)
+            cache.base_raw_allowed = .Some(allowed)
+            allowed
+        },
+    }
+    if !raw_allowed {
+        return true
+    }
+    if cache.path_filters.get_cloned(path) is .Some(cached) {
+        return cached
+    }
+    let checker_opt: Option<AttrChecker> = std.mem.replace(mut cache.attr_checker, .None)
+    let checker: AttrChecker = match move checker_opt {
+        .Some(c) => c,
+        .None => {
+            let spawn_res: Result<AttrChecker, overgit.sys.OvergitError> = try AttrChecker.spawn(repo)
+            match move spawn_res {
+                .Ok(c) => c,
+                .Err(_) => return true,
+            }
+        },
+    }
+    let res: Result<bool, overgit.sys.OvergitError> = try checker.needs_filter(path)
+    match res {
+        .Ok(needs) => {
+            let prev: Option<AttrChecker> = std.mem.replace(mut cache.attr_checker, .Some(move checker))
+            match move prev {
+                .Some(p) => AttrChecker.close(move p),
+                .None => {},
+            }
+            cache.path_filters.insert(path.clone(), needs)
+            needs
+        },
+        .Err(_) => {
+            AttrChecker.close(move checker)
+            true
+        },
+    }
+}
+
+priv fn read_batch_blob(
+    mut cache: ReadCache,
+    repo: overgit.repo.Repo,
+    overlay: bool,
+    oid: str,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { overgit.sys.OvergitError } {
+    let existing: Option<BatchReader> = if overlay {
+        std.mem.replace(mut cache.batch_reader_overlay, .None)
+    } else {
+        std.mem.replace(mut cache.batch_reader_base, .None)
+    }
+    let reader: BatchReader = match move existing {
+        .Some(b) => b,
+        .None => BatchReader.spawn(repo, overlay)?,
+    }
+    let res: Result<Vec<u8>, overgit.sys.OvergitError> = try reader.read_blob(oid)
+    match res {
+        .Ok(data) => {
+            let prev: Option<BatchReader> = if overlay {
+                std.mem.replace(mut cache.batch_reader_overlay, .Some(move reader))
+            } else {
+                std.mem.replace(mut cache.batch_reader_base, .Some(move reader))
+            }
+            match move prev {
+                .Some(p) => BatchReader.close(move p),
+                .None => {},
+            }
+            data
+        },
+        .Err(e) => {
+            BatchReader.close(move reader)
+            fail e
+        },
+    }
+}
+
+// --- Cached `ReadCache` read operations ---
+
+pub fn ReadCache.read_index(
+    mut cache: ReadCache,
+    mut repo: overgit.repo.Repo,
+    overlay: bool,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if !overlay {
+        return repo.cached_base_index()?
+    }
+    if cache.overlay_index is .Some(bytes) {
+        return bytes.clone()
+    }
+    let cmd: overgit.git.GitCmd = repo.overlay_cmd()
+    cmd.args(["ls-files", "--stage", "-z"])
+    let bytes: Vec<u8> = cmd.run_checked()?
+    cache.overlay_index = .Some(bytes.clone())
+    cache.overlay_rows = .Unparsed
+    bytes
+}
+
+pub fn ReadCache.index(
+    mut cache: ReadCache,
+    mut repo: overgit.repo.Repo,
+    overlay: bool,
+) -> std.BTreeMap<str, overgit.repo.IndexEntry> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let bytes: Vec<u8> = cache.read_index(mut repo, overlay)?
+    overgit.repo.parse_index_bytes(bytes.view_of(), overlay)?
+}
+
+pub fn ReadCache.index_file(
+    mut cache: ReadCache,
+    mut repo: overgit.repo.Repo,
+    path: str,
+    overlay: bool,
+) -> Option<overgit.repo.IndexEntry> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if !overlay {
+        return repo.index_file(path, false)?
+    }
+    let bytes: Vec<u8> = cache.read_index(mut repo, true)?
+    if cache.overlay_rows is .Unparsed {
+        cache.overlay_rows = build_overlay_row_map(bytes.view_of())
+    }
+    match cache.overlay_rows {
+        .Indexed { rows } => match rows.get_cloned(path) {
+            .Some(off) => overgit.repo.lookup_index_file_in_bytes(bytes.view_of(), off, path)?,
+            .None => .None,
+        },
+        .Unparsed | .Malformed => overgit.repo.lookup_index_file_in_bytes(bytes.view_of(), 0u64, path)?,
+    }
+}
+
+pub fn ReadCache.worktree_roots(
+    mut cache: ReadCache,
+    mut repo: overgit.repo.Repo,
+) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if cache.worktree_roots_cache is .Some(roots) {
+        return roots.clone()
+    }
+    let roots: Vec<str> = overgit.repo.worktree_roots(mut repo)?
+    cache.worktree_roots_cache = .Some(roots.clone())
+    roots
+}
+
+pub fn ReadCache.head_exists(
+    mut cache: ReadCache,
+    repo: overgit.repo.Repo,
+    overlay: bool,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if overlay {
+        if cache.head_exists_overlay is .Some(v) {
+            return v
+        }
+        let exists: bool = repo.head_exists(true)?
+        cache.head_exists_overlay = .Some(exists)
+        exists
+    } else {
+        if cache.head_exists_base is .Some(v) {
+            return v
+        }
+        let exists: bool = repo.head_exists(false)?
+        cache.head_exists_base = .Some(exists)
+        exists
+    }
+}
+
+pub fn ReadCache.base_head_exists(
+    mut cache: ReadCache,
+    repo: overgit.repo.Repo,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    cache.head_exists(repo, false)?
+}
+
+priv fn load_head_tree_map(
+    repo: overgit.repo.Repo,
+    overlay: bool,
+) -> std.BTreeMap<str, Vec<u8>> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let invalid: str = if overlay { "invalid Git tree record" } else { "invalid tree record" }
+    let cmd: overgit.git.GitCmd = repo.command(overlay)
+    cmd.args(["ls-tree", "-r", "-t", "-z", "HEAD"])
+    let bytes: Vec<u8> = cmd.run_checked()?
+    let map: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new<str, Vec<u8>>()
+    let recs: Vec<Vec<u8>> = overgit.git.records(bytes.view_of())
+    for i in 0u64..recs.len() {
+        let (_, name_b): (Vec<u8>, Vec<u8>) = overgit.git.fields(recs[i].view_of(), invalid)?
+        let name_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(name_b.view_of())
+        if name_res is .Ok(name) {
+            map.insert(move name, recs[i].clone())
+        }
+    }
+    map
+}
+
+pub fn ReadCache.head_tree_entry(
+    mut cache: ReadCache,
+    repo: overgit.repo.Repo,
+    path: str,
+    overlay: bool,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if overlay {
+        if cache.tree_overlay.is_none() {
+            cache.tree_overlay = .Some(load_head_tree_map(repo, true)?)
+        }
+        match cache.tree_overlay {
+            .Some(tree) => match tree.get_cloned(path) {
+                .Some(row) => row,
+                .None => [],
+            },
+            .None => [],
+        }
+    } else {
+        if cache.tree_base.is_none() {
+            cache.tree_base = .Some(load_head_tree_map(repo, false)?)
+        }
+        match cache.tree_base {
+            .Some(tree) => match tree.get_cloned(path) {
+                .Some(row) => row,
+                .None => [],
+            },
+            .None => [],
+        }
+    }
+}
+
+pub fn ReadCache.base_tree_entry(
+    mut cache: ReadCache,
+    repo: overgit.repo.Repo,
+    path: str,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    cache.head_tree_entry(repo, path, false)?
+}
+
+pub fn ReadCache.read_object(
+    mut cache: ReadCache,
+    mut repo: overgit.repo.Repo,
+    path: str,
+    overlay: bool,
+    mode: str,
+    oid: str,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let filtered_path: str = if overlay || mode == "120000" { "" } else { path.clone() }
+    let key: str = make_object_key(overlay, filtered_path, mode, oid)
+    if cache.objects.get_view(key) is .Some(cached) {
+        return cached.data.clone()
+    }
+    let needs_filters: bool = !overlay && mode != "120000" && base_needs_filters(mut cache, mut repo, path)
+    let data: Vec<u8> = if needs_filters {
+        let cmd: overgit.git.GitCmd = repo.base_cmd()
+        cmd.args(["cat-file", "--filters", "--path=$path", oid.clone()])
+        let res: Result<Vec<u8>, overgit.sys.OvergitError> = try cmd.run_checked()
+        after_live_filters(mut cache, mut repo)
+        match res {
+            .Ok(b) => b,
+            .Err(e) => fail e,
+        }
+    } else {
+        let batch_res: Result<Vec<u8>, overgit.sys.OvergitError> = try read_batch_blob(mut cache, repo, overlay, oid)
+        match batch_res {
+            .Ok(b) => b,
+            .Err(_) => {
+                reset_batch_reader(mut cache, overlay)
+                let live_res: Result<Vec<u8>, overgit.sys.OvergitError> = try repo.read_object_live(path, overlay, mode, oid)
+                if !overlay && mode != "120000" {
+                    after_live_filters(mut cache, mut repo)
+                }
+                match live_res {
+                    .Ok(b) => b,
+                    .Err(e) => fail e,
+                }
+            },
+        }
+    }
+    if cache.object_bytes <= OBJECT_CACHE_LIMIT && data.len() <= OBJECT_CACHE_LIMIT - cache.object_bytes {
+        cache.object_bytes += data.len()
+        cache.objects.insert(
+            move key,
+            CachedObject {
+                overlay,
+                filtered_path_empty: filtered_path.is_empty(),
+                data: data.clone(),
+            },
+        )
+    }
+    data
+}
+
+pub fn ReadCache.blob(
+    mut cache: ReadCache,
+    mut repo: overgit.repo.Repo,
+    path: str,
+    overlay: bool,
+    mode: str,
+    oid: str,
+) -> overgit.model.Snapshot needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if mode == "160000" {
+        fail overgit.sys.err("submodules are unsupported at ${quote(path)}")
+    }
+    let data: Vec<u8> = cache.read_object(mut repo, path, overlay, mode, oid)?
+    overgit.model.Snapshot { mode: mode.clone(), data }
+}
+
+pub fn ReadCache.indexed(
+    mut cache: ReadCache,
+    mut repo: overgit.repo.Repo,
+    path: str,
+    overlay: bool,
+) -> Option<overgit.model.Snapshot> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let .Some(entry) = cache.index_file(mut repo, path, overlay)? else {
+        return .None
+    }
+    .Some(cache.blob(mut repo, path, overlay, entry.mode, entry.oid)?)
+}
+
+pub fn ReadCache.mounted_file(
+    mut cache: ReadCache,
+    mut repo: overgit.repo.Repo,
+    path: str,
+    kind: overgit.model.Kind,
+) -> Option<overgit.model.Snapshot> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if kind is .Delete {
+        .None
+    } else {
+        cache.indexed(mut repo, path, true)?
+    }
+}
+
+priv fn head_tree_snapshot_cached(
+    mut cache: ReadCache,
+    mut repo: overgit.repo.Repo,
+    path: str,
+    overlay: bool,
+    allow_non_blob: bool,
+) -> Option<overgit.model.Snapshot> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if overlay && !cache.head_exists(repo, true)? {
+        return .None
+    }
+    let bytes: Vec<u8> = cache.head_tree_entry(repo, path, overlay)?
+    let .Some(entry) = overgit.repo.parse_head_tree_record(
+        bytes.view_of(),
+        path,
+        overlay,
+        allow_non_blob,
+        repo.file_or_directory(path),
+    )? else {
+        return .None
+    }
+    let snap: overgit.model.Snapshot = cache.blob(mut repo, path, overlay, entry.mode, entry.oid)?
+    try {
+        snap.validate()?
+    } catch {
+        e => fail overgit.repo.model_err(e),
+    }
+    .Some(snap)
+}
+
+pub fn ReadCache.tree_snapshot(
+    mut cache: ReadCache,
+    mut repo: overgit.repo.Repo,
+    path: str,
+    overlay: bool,
+) -> Option<overgit.model.Snapshot> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if !overlay && !cache.base_head_exists(repo)? {
+        return cache.indexed(mut repo, path, false)?
+    }
+    head_tree_snapshot_cached(mut cache, mut repo, path, overlay, false)?
+}
+
+pub fn ReadCache.committed_snapshot(
+    mut cache: ReadCache,
+    mut repo: overgit.repo.Repo,
+    path: str,
+    overlay: bool,
+) -> Option<overgit.model.Snapshot> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if !cache.head_exists(repo, overlay)? {
+        return .None
+    }
+    head_tree_snapshot_cached(mut cache, mut repo, path, overlay, true)?
+}
+
+pub fn ReadCache.is_committed(
+    mut cache: ReadCache,
+    mut repo: overgit.repo.Repo,
+    path: str,
+    value: overgit.model.Snapshot,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if cache.committed_snapshot(mut repo, path, false)? is .Some(b) && b == value {
+        return true
+    }
+    cache.committed_snapshot(mut repo, path, true)? is .Some(o) && o == value
+}
+
+pub fn ReadCache.is_clean_work(
+    mut cache: ReadCache,
+    mut repo: overgit.repo.Repo,
+    path: str,
+    current: overgit.model.Snapshot,
+    saved: Option<overgit.model.Snapshot>,
+    trust_overlay_head: bool,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if saved is .Some(s) && s == current {
+        return true
+    }
+    if trust_overlay_head && cache.indexed(mut repo, path, true)? is .Some(ov) && ov == current {
+        return true
+    }
+    if cache.indexed(mut repo, path, false)? is .Some(bi) && bi == current {
+        return true
+    }
+    if cache.committed_snapshot(mut repo, path, false)? is .Some(bc) && bc == current {
+        return true
+    }
+    trust_overlay_head && cache.committed_snapshot(mut repo, path, true)? is .Some(oc) && oc == current
+}
+
+pub fn ReadCache.replace_with_head_policy(
+    mut cache: ReadCache,
+    mut repo: overgit.repo.Repo,
+    path: str,
+    value: Option<overgit.model.Snapshot>,
+    saved: Option<overgit.model.Snapshot>,
+    force: bool,
+    trust_overlay_head: bool,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if value.is_none() && repo.masked_leaf(path)? {
+        return
+    }
+    let absolute: str = repo.safe_path(path)?
+    let meta_opt: Option<std.sys.Stat> = try {
+        overgit.sys.lstat_opt(absolute)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot stat $absolute", e),
+    }
+    if meta_opt is .Some(st) {
+        if st.kind is .Dir && repo.file_or_directory(path) {
+            try {
+                std.sys.Fs.remove(absolute)?
+            } catch {
+                e => fail overgit.sys.io_err("cannot replace directory ${quote(path)}; move any remaining files first", e),
+            }
+        } else if (st.kind is .Dir) || !(st.kind is .File | .Symlink) {
+            if !force {
+                fail overgit.sys.err("directory obstruction at ${quote(path)}; remove it or use --force to overwrite")
+            }
+            let is_dir: bool = st.kind is .Dir
+            overgit.repo.remove_obstruction(absolute, is_dir)?
+            if is_dir || repo.affects_base_attributes(path) {
+                cache.invalidate_base_attributes()
+            }
+        } else if overgit.repo.read_snapshot(absolute)? is .Some(current) {
+            let matches_target: bool = match value {
+                .Some(v) => v == current,
+                .None => false,
+            }
+            if !matches_target && !force && !cache.is_clean_work(mut repo, path, current, saved, trust_overlay_head)? {
+                fail overgit.sys.err("uncommitted changes at ${quote(path)}; commit them or use --force to overwrite")
+            }
+        }
+    }
+    if repo.write_or_remove_leaf(path, absolute, value)? {
+        cache.invalidate_base_attributes()
+    }
+}
+
+pub fn ReadCache.replace(
+    mut cache: ReadCache,
+    mut repo: overgit.repo.Repo,
+    path: str,
+    value: Option<overgit.model.Snapshot>,
+    saved: Option<overgit.model.Snapshot>,
+    force: bool,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    cache.replace_with_head_policy(mut repo, path, value, saved, force, true)?
+}
+
+pub fn ReadCache.replace_managed(
+    mut cache: ReadCache,
+    mut repo: overgit.repo.Repo,
+    manifest: overgit.model.Manifest,
+    path: str,
+    value: Option<overgit.model.Snapshot>,
+    saved: Option<overgit.model.Snapshot>,
+    force: bool,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    cache.replace_managed_with_head_policy(mut repo, manifest, path, value, saved, force, true)?
+}
+
+pub fn ReadCache.replace_managed_with_head_policy(
+    mut cache: ReadCache,
+    mut repo: overgit.repo.Repo,
+    manifest: overgit.model.Manifest,
+    path: str,
+    value: Option<overgit.model.Snapshot>,
+    saved: Option<overgit.model.Snapshot>,
+    force: bool,
+    trust_overlay_head: bool,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let is_none: bool = value.is_none()
+    cache.replace_with_head_policy(mut repo, path, value, saved, force, trust_overlay_head)?
+    if is_none {
+        repo.prune_masked(manifest, path)?
+    }
+}
+
+pub fn ReadCache.restore_rollback_leaf(
+    mut cache: ReadCache,
+    mut repo: overgit.repo.Repo,
+    path: str,
+    value: Option<overgit.model.Snapshot>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if value.is_none() && repo.masked_leaf(path)? {
+        return
+    }
+    let absolute: str = repo.safe_path(path)?
+    let meta_opt: Option<std.sys.Stat> = try {
+        overgit.sys.lstat_opt(absolute)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot stat $absolute", e),
+    }
+    if meta_opt is .Some(st) {
+        if st.kind is .Dir && repo.file_or_directory(path) {
+            try {
+                std.sys.Fs.remove(absolute)?
+            } catch {
+                e => fail overgit.sys.io_err("cannot replace directory ${quote(path)}; move any remaining files first", e),
+            }
+        } else if (st.kind is .Dir) || !(st.kind is .File | .Symlink) {
+            fail overgit.sys.err("non-file obstruction at ${quote(path)}; remove it and retry")
+        }
+    }
+    if repo.write_or_remove_leaf(path, absolute, value)? {
+        cache.invalidate_base_attributes()
+    }
+}
+
+// --- Linear streaming `BlobStream` ---
+
+/// Linear streaming `cat-file --buffer --batch` iterator for `Repo.overlay_snapshots`.
+/// Writes all queued OIDs to stdin and closes stdin before streaming blobs back,
+/// reading one blob at a time with no size cap and falling back transparently to
+/// live per-blob reads on any batch error. Must be consumed by `BlobStream.close(move s)`
+/// or `BlobStream.collect_all(move s, repo)`.
+pub linear struct BlobStream {
+    priv entries: Vec<(str, overgit.repo.IndexEntry)>,
+    priv cursor: u64,
+    priv validate: bool,
+    priv pending_queries: Option<std.bytes.Bytes>,
+    priv child: Option<std.sys.IoChild>,
+    priv reader: StreamReader,
+    priv finished: bool,
+}
+
+pub fn BlobStream.new(
+    move entries: std.BTreeMap<str, overgit.repo.IndexEntry>,
+    validate: bool,
+) -> BlobStream {
+    let list: Vec<(str, overgit.repo.IndexEntry)> = entries.entries_cloned()
+    let queries: std.bytes.Bytes = std.bytes.Bytes.new()
+    let query_count: u64 = 0u64
+    let valid_queries: bool = for i in 0u64..list.len() {
+        let entry: overgit.repo.IndexEntry = list[i].1.clone()
+        if entry.mode == "160000" {
+            continue
+        }
+        if has_invalid_oid_chars(entry.oid) {
+            break false
+        }
+        queries.push_str(entry.oid)
+        queries.push_byte('\n')
+        query_count += 1u64
+    } else {
+        true
+    }
+    let pending_queries: Option<std.bytes.Bytes> = if valid_queries && query_count > 1u64 {
+        .Some(move queries)
+    } else {
+        .None
+    }
+    BlobStream {
+        entries: move list,
+        cursor: 0u64,
+        validate,
+        pending_queries,
+        child: .None,
+        reader: StreamReader.new(),
+        finished: false,
+    }
+}
+
+priv fn BlobStream.ensure_started(
+    mut s: BlobStream,
+    repo: overgit.repo.Repo,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env } {
+    let pending: Option<std.bytes.Bytes> = std.mem.replace(mut s.pending_queries, .None)
+    let .Some(queries) = move pending else {
+        return
+    }
+    let cmd_res: Result<std.sys.Command, overgit.sys.OvergitError> = try repo.spawn_std_command(
+        true,
+        ["--no-lazy-fetch", "cat-file", "--buffer", BATCH_FORMAT],
+        [],
+    )
+    let .Ok(std_cmd) = move cmd_res else {
+        return
+    }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let spawn_res: Result<std.sys.IoChild, std.sys.IoError> = try std.sys.spawn_io(std_cmd, opts)
+    let .Ok(c) = move spawn_res else {
+        return
+    }
+    let write_res: Result<(), std.sys.IoError> = try c.write_all(queries.view_of())
+    match write_res {
+        .Ok(()) => {
+            c.close_stdin()
+            let prev: Option<std.sys.IoChild> = std.mem.replace(mut s.child, .Some(move c))
+            match move prev {
+                .Some(p) => std.sys.IoChild.abort(move p),
+                .None => {},
+            }
+        },
+        .Err(_) => {
+            std.sys.IoChild.abort(move c)
+        },
+    }
+}
+
+priv fn BlobStream.abort_batch(mut s: BlobStream) needs { std.sys.Process } {
+    s.pending_queries = .None
+    let prev: Option<std.sys.IoChild> = std.mem.replace(mut s.child, .None)
+    match move prev {
+        .Some(c) => std.sys.IoChild.abort(move c),
+        .None => {},
+    }
+}
+
+pub fn BlobStream.next(
+    mut s: BlobStream,
+    repo: overgit.repo.Repo,
+) -> Option<(str, overgit.model.Snapshot)> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if s.cursor >= s.entries.len() {
+        s.finished = true
+        return .None
+    }
+    let idx: u64 = s.cursor
+    s.cursor += 1u64
+    let (path, entry): (str, overgit.repo.IndexEntry) = s.entries[idx].clone()
+    if entry.mode == "160000" {
+        fail overgit.sys.err("submodules are unsupported at ${quote(path)}")
+    }
+    s.ensure_started(repo)
+    let child_opt: Option<std.sys.IoChild> = std.mem.replace(mut s.child, .None)
+    let snap: overgit.model.Snapshot = match move child_opt {
+        .Some(c) => {
+            let read_res: Result<Vec<u8>, overgit.sys.OvergitError> = try read_batch_blob_frame(mut s.reader, mut c)
+            match read_res {
+                .Ok(data) => {
+                    if s.cursor >= s.entries.len() {
+                        s.finished = true
+                    }
+                    let prev: Option<std.sys.IoChild> = std.mem.replace(mut s.child, .Some(move c))
+                    match move prev {
+                        .Some(p) => std.sys.IoChild.abort(move p),
+                        .None => {},
+                    }
+                    overgit.model.Snapshot { mode: entry.mode, data }
+                },
+                .Err(_) => {
+                    std.sys.IoChild.abort(move c)
+                    s.pending_queries = .None
+                    repo.blob(path, true, entry.mode, entry.oid)?
+                },
+            }
+        },
+        .None => repo.blob(path, true, entry.mode, entry.oid)?,
+    }
+    if s.validate {
+        try {
+            snap.validate()?
+        } catch {
+            e => fail overgit.repo.model_err(e),
+        }
+    }
+    .Some((path, snap))
+}
+
+pub fn BlobStream.close(move s: BlobStream) needs { std.sys.Process } {
+    let BlobStream {
+        entries: _,
+        cursor: _,
+        validate: _,
+        pending_queries: _,
+        child,
+        reader: _,
+        finished,
+    } = move s
+    match move child {
+        .Some(c) => if finished {
+            let _ = try std.sys.IoChild.close_exit(move c)
+        } else {
+            std.sys.IoChild.abort(move c)
+        },
+        .None => {},
+    }
+}
+
+pub fn BlobStream.collect_all(
+    move s: BlobStream,
+    repo: overgit.repo.Repo,
+) -> std.BTreeMap<str, overgit.model.Snapshot> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    defer BlobStream.close(move s)
+    let out: std.BTreeMap<str, overgit.model.Snapshot> = std.BTreeMap.new<str, overgit.model.Snapshot>()
+    loop {
+        match s.next(repo)? {
+            .Some((path, snap)) => out.insert(move path, move snap),
+            .None => break,
+        }
+    }
+    out
+}
+
+// --- Linear SHA-256-fingerprinted speculative `OverlayReader` ---
+
+/// Linear fresh Git process for one speculative pass over the overlay index.
+/// Computes a SHA-256 fingerprint across all headers, payloads, and terminators.
+/// Writes all queued OIDs with `--buffer` and closes stdin up front (using `IoChild.write_all`
+/// so stdout is drained non-blockingly on `EAGAIN`), then reads records incrementally.
+/// Must be consumed by `OverlayReader.finish(move r)`, `OverlayReader.fingerprint(move r)`,
+/// or `OverlayReader.abort(move r)`.
+pub linear struct OverlayReader {
+    priv digest: std.crypto.Sha256,
+    priv child: Option<std.sys.IoChild>,
+    priv reader: StreamReader,
+    priv remaining: u64,
+}
+
+pub fn OverlayReader.new(
+    repo: overgit.repo.Repo,
+    manifest: overgit.model.Manifest,
+    index: std.BTreeMap<str, overgit.repo.IndexEntry>,
+) -> OverlayReader needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { overgit.sys.OvergitError } {
+    let queries: std.bytes.Bytes = std.bytes.Bytes.new()
+    let query_count: u64 = 0u64
+    let entries: Vec<(str, overgit.model.Entry)> = manifest.entries.entries_cloned()
+    for i in 0u64..entries.len() {
+        let (path, entry): (str, overgit.model.Entry) = entries[i].clone()
+        if !(entry.kind is .Delete) {
+            let .Some(ie) = index.get_cloned(path) else {
+                fail overgit.sys.err("index entry missing")
+            }
+            if has_invalid_oid_chars(ie.oid) {
+                fail overgit.sys.err("invalid Git object id")
+            }
+            queries.push_str(ie.oid)
+            queries.push_byte(' ')
+            queries.push_str(ie.mode)
+            queries.push_byte('\n')
+            query_count += 1u64
+        }
+    }
+    if query_count == 0u64 {
+        return OverlayReader {
+            digest: std.crypto.Sha256.new(),
+            child: .None,
+            reader: StreamReader.new(),
+            remaining: 0u64,
+        }
+    }
+    let std_cmd: std.sys.Command = repo.spawn_std_command(
+        true,
+        ["--no-lazy-fetch", "cat-file", "--buffer", OVERLAY_READER_FORMAT],
+        [],
+    )?
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Null,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(std_cmd, opts)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot start Git overlay reader", e),
+    }
+    let write_res: Result<(), std.sys.IoError> = try child.write_all(queries.view_of())
+    match write_res {
+        .Ok(()) => {},
+        .Err(e) => {
+            std.sys.IoChild.abort(move child)
+            fail overgit.sys.io_err("cannot write Git blob queries", e)
+        },
+    }
+    child.close_stdin()
+    OverlayReader {
+        digest: std.crypto.Sha256.new(),
+        child: .Some(move child),
+        reader: StreamReader.new(),
+        remaining: query_count,
+    }
+}
+
+priv fn read_overlay_header(
+    mut reader: StreamReader,
+    mut child: std.sys.IoChild,
+    mut digest: std.crypto.Sha256,
+) -> (str, u64) fails { overgit.sys.OvergitError } {
+    let header_bytes: Vec<u8> = reader.read_line_lf(mut child)?
+    digest.update(header_bytes.view_of())
+    let header_full: str = try {
+        std.text.from_utf8_slice(header_bytes.view_of())?
+    } catch {
+        std.Malformed { .. } => fail overgit.sys.err("invalid UTF-8 in Git blob header"),
+    }
+    if !header_full.ends_with("\n") {
+        fail overgit.sys.err("incomplete Git header")
+    }
+    let header: view str = header_full[0u64..(header_full.len() - 1u64)]
+    let split_pos: u64 = try {
+        header.find(" blob ")?
+    } catch {
+        NotFound => fail overgit.sys.err("invalid Git blob header"),
+    }
+    let mode_view: view str = header[0u64..split_pos]
+    let mode: str = mode_view.to_owned()
+    if !(mode == "100644" || mode == "100755" || mode == "120000") {
+        fail overgit.sys.err("invalid blob mode")
+    }
+    let size_view: view str = header[(split_pos + 6u64)..header.len()]
+    let size: u64 = try {
+        std.num.parse_u64(size_view.to_owned())?
+    } catch {
+        std.Malformed { .. } => fail overgit.sys.err("invalid Git blob size"),
+        std.Overflow {} => fail overgit.sys.err("Git blob size overflow"),
+    }
+    (mode, size)
+}
+
+pub fn OverlayReader.next_blob(
+    mut r: OverlayReader,
+) -> overgit.model.Snapshot needs { std.sys.Process } fails { overgit.sys.OvergitError } {
+    if r.remaining == 0u64 {
+        fail overgit.sys.err("unexpected Git blob read")
+    }
+    let child_opt: Option<std.sys.IoChild> = std.mem.replace(mut r.child, .None)
+    let child: std.sys.IoChild = match move child_opt {
+        .Some(c) => c,
+        .None => fail overgit.sys.err("unexpected Git blob read"),
+    }
+    r.remaining -= 1u64
+    let res: Result<overgit.model.Snapshot, overgit.sys.OvergitError> = try {
+        let (mode, size): (str, u64) = read_overlay_header(mut r.reader, mut child, mut r.digest)?
+        if size > MAX_SPECULATIVE_BLOB {
+            fail overgit.sys.err("large blob uses the live reader")
+        }
+        let data: Vec<u8> = r.reader.read_exact(mut child, size)?
+        let term: Vec<u8> = r.reader.read_exact(mut child, 1u64)?
+        if term.len() != 1u64 || term[0u64] != '\n' {
+            fail overgit.sys.err("incomplete Git blob")
+        }
+        r.digest.update(data.view_of())
+        r.digest.update(term.view_of())
+        overgit.model.Snapshot { mode, data }
+    }
+    let prev: Option<std.sys.IoChild> = std.mem.replace(mut r.child, .Some(move child))
+    match move prev {
+        .Some(p) => std.sys.IoChild.abort(move p),
+        .None => {},
+    }
+    match res {
+        .Ok(snap) => snap,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn OverlayReader.skip_blob(
+    mut r: OverlayReader,
+) needs { std.sys.Process } fails { overgit.sys.OvergitError } {
+    if r.remaining == 0u64 {
+        fail overgit.sys.err("unexpected Git blob read")
+    }
+    let child_opt: Option<std.sys.IoChild> = std.mem.replace(mut r.child, .None)
+    let child: std.sys.IoChild = match move child_opt {
+        .Some(c) => c,
+        .None => fail overgit.sys.err("unexpected Git blob read"),
+    }
+    r.remaining -= 1u64
+    let res: Result<(), overgit.sys.OvergitError> = try {
+        let (_, size): (str, u64) = read_overlay_header(mut r.reader, mut child, mut r.digest)?
+        r.reader.skip_and_hash(mut child, size, mut r.digest)?
+        let term: Vec<u8> = r.reader.read_exact(mut child, 1u64)?
+        if term.len() != 1u64 || term[0u64] != '\n' {
+            fail overgit.sys.err("incomplete Git blob")
+        }
+        r.digest.update(term.view_of())
+    }
+    let prev: Option<std.sys.IoChild> = std.mem.replace(mut r.child, .Some(move child))
+    match move prev {
+        .Some(p) => std.sys.IoChild.abort(move p),
+        .None => {},
+    }
+    match res {
+        .Ok(()) => {},
+        .Err(e) => fail e,
+    }
+}
+
+pub fn OverlayReader.fingerprint(
+    move r: OverlayReader,
+) -> [u8; 32] needs { std.sys.Process } fails { overgit.sys.OvergitError } {
+    let OverlayReader { digest, child, reader, remaining: _ } = move r
+    match move child {
+        .None => digest.finish(),
+        .Some(c) => {
+            let drain_res: Result<(), overgit.sys.OvergitError> = try {
+                reader.drain_into_hash(mut c, mut digest)?
+            }
+            match drain_res {
+                .Ok(()) => {
+                    let exit: std.sys.Exit = try {
+                        std.sys.IoChild.close_exit(move c)?
+                    } catch {
+                        e => fail overgit.sys.io_err("Git index reader failed", e),
+                    }
+                    if !(exit is .Code { code: 0u8 }) {
+                        fail overgit.sys.err("Git index reader failed")
+                    }
+                    digest.finish()
+                },
+                .Err(e) => {
+                    std.sys.IoChild.abort(move c)
+                    fail overgit.sys.err_code(e.msg, e.code)
+                },
+            }
+        },
+    }
+}
+
+pub fn OverlayReader.finish(
+    move r: OverlayReader,
+) -> [u8; 32] needs { std.sys.Process } fails { overgit.sys.OvergitError } {
+    let OverlayReader { digest, child, reader, remaining } = move r
+    if remaining > 0u64 {
+        match move child {
+            .Some(c) => std.sys.IoChild.abort(move c),
+            .None => {},
+        }
+        fail overgit.sys.err("unexpected Git records")
+    }
+    match move child {
+        .None => digest.finish(),
+        .Some(c) => {
+            let extra_res: Result<bool, overgit.sys.OvergitError> = try reader.has_more_data(mut c)
+            match extra_res {
+                .Ok(true) => {
+                    std.sys.IoChild.abort(move c)
+                    fail overgit.sys.err("unexpected Git records")
+                },
+                .Err(e) => {
+                    std.sys.IoChild.abort(move c)
+                    fail overgit.sys.err_code(e.msg, e.code)
+                },
+                .Ok(false) => {
+                    let exit: std.sys.Exit = try {
+                        std.sys.IoChild.close_exit(move c)?
+                    } catch {
+                        e => fail overgit.sys.io_err("Git index reader failed", e),
+                    }
+                    if !(exit is .Code { code: 0u8 }) {
+                        fail overgit.sys.err("Git index reader failed")
+                    }
+                    digest.finish()
+                },
+            }
+        },
+    }
+}
+
+pub fn OverlayReader.abort(move r: OverlayReader) needs { std.sys.Process } {
+    let OverlayReader { digest: _, child, reader: _, remaining: _ } = move r
+    match move child {
+        .Some(c) => std.sys.IoChild.abort(move c),
+        .None => {},
+    }
+}
+
+// --- Unit tests for inspection helpers ---
+
+test "inspection: ReadCache, BlobStream, and OverlayReader roundtrip on real Git repo" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("overgit-insp-")?
+        defer dir.close_quiet()
+        let root: str = dir.path()
+        let _ = overgit.git.run(root, ["init", "-b", "main"])?
+        let _ = overgit.git.run(root, ["config", "user.name", "Test"])?
+        let _ = overgit.git.run(root, ["config", "user.email", "test@example.com"])?
+        std.sys.Fs.write_atomic(dir.join("base.txt")?, b"base-content\n")?
+        let _ = overgit.git.run(root, ["add", "base.txt"])?
+        let _ = overgit.git.run(root, ["commit", "-m", "base init"])?
+
+        let repo: overgit.repo.Repo = overgit.repo.Repo.discover(root)?
+        std.sys.Fs.make_dir_all(repo.overlay_dir())?
+        let init_cmd: overgit.git.GitCmd = repo.overlay_cmd()
+        init_cmd.args(["init", "--initial-branch", "main"])
+        let _ = init_cmd.run_checked()?
+        let _ = repo.overlay(["config", "user.name", "Test"])?
+        let _ = repo.overlay(["config", "user.email", "test@example.com"])?
+
+        let m: overgit.model.Manifest = overgit.model.Manifest.default()
+        m.entries.insert("a.txt", overgit.model.Entry.owned(.None))
+        m.entries.insert("b.txt", overgit.model.Entry.owned(.None))
+        repo.stage("a.txt", overgit.model.Snapshot.regular(b"alpha\n"))?
+        repo.stage("b.txt", overgit.model.Snapshot.regular(b"beta\n"))?
+        repo.save_manifest(m)?
+
+        // 1. ReadCache reads base (exercising AttrChecker + BatchReader) and overlay blobs + HEAD trees cleanly.
+        {
+            let cache: ReadCache = ReadCache.new()
+            defer ReadCache.close(move cache)
+            let base_snap: Option<overgit.model.Snapshot> = cache.tree_snapshot(mut repo, "base.txt", false)?
+            assert(base_snap is .Some(bs) && bs.data.view_of() == b"base-content\n")
+            let base_snap2: Option<overgit.model.Snapshot> = cache.indexed(mut repo, "base.txt", false)?
+            assert(base_snap2 is .Some(bs2) && bs2.data.view_of() == b"base-content\n")
+            let a_snap: Option<overgit.model.Snapshot> = cache.indexed(mut repo, "a.txt", true)?
+            assert(a_snap is .Some(asnap) && asnap.data.view_of() == b"alpha\n")
+            let b_snap: Option<overgit.model.Snapshot> = cache.indexed(mut repo, "b.txt", true)?
+            assert(b_snap is .Some(bsnap) && bsnap.data.view_of() == b"beta\n")
+            cache.invalidate_base_attributes()
+            let base_snap3: Option<overgit.model.Snapshot> = cache.indexed(mut repo, "base.txt", false)?
+            assert(base_snap3 is .Some(bs3) && bs3.data.view_of() == b"base-content\n")
+        }
+
+        // 2. BlobStream collects all overlay snapshots via cat-file --batch.
+        let streamed: std.BTreeMap<str, overgit.model.Snapshot> = repo.collect_overlay_snapshots(true)?
+        assert(streamed.len() == 3u64)
+        assert(streamed.get_cloned("a.txt") is .Some(sa) && sa.data.view_of() == b"alpha\n")
+        assert(streamed.get_cloned("b.txt") is .Some(sb) && sb.data.view_of() == b"beta\n")
+
+        // 3. OverlayReader produces matching SHA-256 fingerprints across next_blob/skip_blob/fingerprint.
+        let idx: std.BTreeMap<str, overgit.repo.IndexEntry> = repo.index(true)?
+        let r1: OverlayReader = OverlayReader.new(repo, m, idx)?
+        let fp1: [u8; 32] = OverlayReader.fingerprint(move r1)?
+
+        let r2: OverlayReader = OverlayReader.new(repo, m, idx)?
+        let step_res: Result<overgit.model.Snapshot, overgit.sys.OvergitError> = try {
+            let s: overgit.model.Snapshot = r2.next_blob()?
+            r2.skip_blob()?
+            s
+        }
+        let s1: overgit.model.Snapshot = match step_res {
+            .Ok(v) => v,
+            .Err(e) => {
+                OverlayReader.abort(move r2)
+                fail e
+            },
+        }
+        assert(s1.data.view_of() == b"alpha\n")
+        let fp2: [u8; 32] = OverlayReader.finish(move r2)?
+        assert(fp1 == fp2)
+    }
+}

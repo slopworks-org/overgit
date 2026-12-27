@@ -22,6 +22,16 @@ use std::{
 use tempfile::TempDir;
 
 pub const OVERGIT: &str = env!("CARGO_BIN_EXE_overgit");
+pub fn overgit_bin() -> &'static str {
+    static BIN: OnceLock<String> = OnceLock::new();
+    BIN.get_or_init(|| {
+        std::env::var("OVERGIT_BIN")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| OVERGIT.to_owned())
+    })
+    .as_str()
+}
 const TEST_GITCONFIG: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/gitconfig");
 const TEMPLATE_CACHE_VERSION: &[u8] = b"overgit-test-template-v3\0";
 const SINGLE_F_FIXTURE: &[(&str, &[u8])] = &[("f", b"base\n")];
@@ -228,7 +238,7 @@ fn template_cache_root() -> &'static Path {
         let mut hasher = Sha256::new();
         hasher.update(TEMPLATE_CACHE_VERSION);
 
-        hash_file_metadata(&mut hasher, Path::new(OVERGIT));
+        hash_file_metadata(&mut hasher, Path::new(overgit_bin()));
 
         let real_git = find_executable_git(&test_path()).expect("git executable not found");
         hash_file_metadata(&mut hasher, &real_git);
@@ -305,7 +315,7 @@ fn overlay_layer_template() -> &'static Path {
             let work = staging.join("work");
             copy_dir_all(base_empty_template(), &work);
             checked(
-                sandbox_command(OVERGIT, &work, staging, false).arg("init"),
+                sandbox_command(overgit_bin(), &work, staging, false).arg("init"),
                 0,
             );
             let payload = staging.join("template");
@@ -475,7 +485,12 @@ pub fn isolated(command: &mut Command) -> &mut Command {
         .env("OVERGIT_TEST_LOCK_BACKOFF_MS", "1")
 }
 pub fn command(executable: &str, cwd: &Path) -> Command {
-    let mut cmd = Command::new(executable);
+    let resolved = if executable == OVERGIT {
+        overgit_bin()
+    } else {
+        executable
+    };
+    let mut cmd = Command::new(resolved);
     isolated(&mut cmd).current_dir(cwd);
     cmd
 }

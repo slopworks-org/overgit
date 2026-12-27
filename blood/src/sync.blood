@@ -1,0 +1,2590 @@
+namespace overgit.sync
+
+// Three-way merge synchronization of upstream base HEAD changes into owned overlay files,
+// conflict resolution (`overgit resolve`), `--inspect` JSON reporting, crash-safe `sync.json`
+// v2 state persistence, and full pre-sync rollback (`overgit sync --abort`).
+// Port of `src/sync.rs`.
+
+@derive(Copy, Eq)
+pub enum Situation {
+    Conflict,
+    Binary,
+    Deleted,
+    Collision,
+    Whiteout,
+}
+
+pub fn Situation.as_str(s: Situation) -> str {
+    match s {
+        .Conflict => "conflict",
+        .Binary => "binary",
+        .Deleted => "deleted",
+        .Collision => "collision",
+        .Whiteout => "whiteout",
+    }
+}
+
+pub fn Situation.parse(s: str) -> Situation fails { overgit.sys.OvergitError } {
+    if s == "conflict" {
+        .Conflict
+    } else if s == "binary" {
+        .Binary
+    } else if s == "deleted" {
+        .Deleted
+    } else if s == "collision" {
+        .Collision
+    } else if s == "whiteout" {
+        .Whiteout
+    } else {
+        fail overgit.sys.err("unknown sync situation ${quote(s)}")
+    }
+}
+
+@derive(Eq)
+pub struct Pending {
+    pub situation: Situation,
+    pub ours: overgit.model.Snapshot,
+    pub upstream: Option<overgit.model.Snapshot>,
+}
+
+@derive(Eq)
+pub struct SharedIndex {
+    pub name: str,
+    pub snapshot: overgit.model.Snapshot,
+}
+
+@derive(Eq)
+pub struct Checkout {
+    pub head: Option<str>,
+    pub reference: str,
+}
+
+@derive(Eq)
+pub struct SyncState {
+    pub version: u32,
+    pub checkout: Option<Checkout>,
+    pub completed: bool,
+    pub unapplied: bool,
+    pub manifest: overgit.model.Snapshot,
+    pub index: overgit.model.Snapshot,
+    pub indexed: std.BTreeMap<str, overgit.model.Snapshot>,
+    pub shared_index: Option<SharedIndex>,
+    pub work: std.BTreeMap<str, Option<overgit.model.Snapshot>>,
+    pub directories: std.BTreeMap<str, bool>,
+    pub base_flags: std.BTreeMap<str, overgit.git.IndexFlags>,
+    pub pending: std.BTreeMap<str, Pending>,
+}
+
+priv enum Action {
+    None,
+    Missing,
+    Hide,
+    Update {
+        entry: overgit.model.Entry,
+        value: Option<overgit.model.Snapshot>,
+    },
+    Pending {
+        pending: Pending,
+        markers: Option<overgit.model.Snapshot>,
+    },
+    Drop,
+}
+
+priv struct Plan {
+    work: std.BTreeMap<str, Option<overgit.model.Snapshot>>,
+    actions: Vec<(str, Action)>,
+}
+
+priv enum Merge {
+    Clean { snap: overgit.model.Snapshot },
+    Conflict { snap: overgit.model.Snapshot },
+    Binary,
+}
+
+@derive(Copy, Eq)
+priv enum OutputMode {
+    Normal { quiet: bool },
+    BaseAuto { quiet: bool },
+}
+
+priv fn OutputMode.is_base_auto(m: OutputMode) -> bool {
+    m is .BaseAuto { .. }
+}
+
+priv fn OutputMode.emit_stdout(m: OutputMode) -> bool {
+    match m {
+        .Normal { quiet } => !quiet,
+        .BaseAuto { .. } => false,
+    }
+}
+
+priv fn OutputMode.emit_stderr(m: OutputMode) -> bool {
+    match m {
+        .Normal { .. } => true,
+        .BaseAuto { quiet } => !quiet,
+    }
+}
+
+priv fn quote(s: str) -> str {
+    overgit.format.debug_quote(s)
+}
+
+priv fn write_stdout(bytes: [u8]) needs { std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    try {
+        std.sys.Stdio.write_out(bytes)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot write stdout", e),
+    }
+}
+
+priv fn say(quiet: bool, msg: str) needs { std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    if !quiet {
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(msg.len() + 1u64)
+        out.push_str(msg)
+        out.push_byte('\n')
+        write_stdout(out.view_of())?
+    }
+}
+
+priv fn exists_follow_bool(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        overgit.sys.exists_follow(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn lossy_utf8(raw: [u8]) -> str {
+    let valid: Result<str, std.Malformed> = try std.text.from_utf8_slice(raw)
+    match valid {
+        .Ok(s) => s,
+        .Err(_) => {
+            let out: str = std.text.with_capacity(raw.len())
+            for i in 0u64..raw.len() {
+                let b: u8 = raw[i]
+                if b < 128u8 {
+                    std.text.push_byte(mut out, b)
+                } else {
+                    out.push("\u{FFFD}")
+                }
+            }
+            out
+        },
+    }
+}
+
+// --- JSON serialization & strict `deny_unknown_fields` deserialization ---
+
+priv fn push_opt_str(mut out: std.bytes.Bytes, v: Option<str>) {
+    match v {
+        .None => out.push_str("null"),
+        .Some(s) => std.json.push_str(mut out, s),
+    }
+}
+
+priv fn push_opt_snap(mut out: std.bytes.Bytes, v: Option<overgit.model.Snapshot>) {
+    match v {
+        .None => out.push_str("null"),
+        .Some(snap) => snap.to_json_into(mut out),
+    }
+}
+
+priv fn push_checkout(mut out: std.bytes.Bytes, c: Checkout) {
+    out.push_str("{\"head\":")
+    push_opt_str(mut out, c.head)
+    out.push_str(",\"reference\":")
+    std.json.push_str(mut out, c.reference)
+    out.push_byte('}')
+}
+
+priv fn push_shared_index(mut out: std.bytes.Bytes, s: SharedIndex) {
+    out.push_str("{\"name\":")
+    std.json.push_str(mut out, s.name)
+    out.push_str(",\"snapshot\":")
+    s.snapshot.to_json_into(mut out)
+    out.push_byte('}')
+}
+
+priv fn push_pending(mut out: std.bytes.Bytes, p: Pending) {
+    out.push_str("{\"situation\":")
+    std.json.push_str(mut out, p.situation.as_str())
+    out.push_str(",\"ours\":")
+    p.ours.to_json_into(mut out)
+    out.push_str(",\"upstream\":")
+    push_opt_snap(mut out, p.upstream)
+    out.push_byte('}')
+}
+
+priv fn push_index_flags(mut out: std.bytes.Bytes, f: overgit.git.IndexFlags) {
+    out.push_str("{\"skip\":")
+    out.push_str(if f.skip { "true" } else { "false" })
+    out.push_str(",\"assume\":")
+    out.push_str(if f.assume { "true" } else { "false" })
+    out.push_byte('}')
+}
+
+priv fn push_snap_map(mut out: std.bytes.Bytes, m: std.BTreeMap<str, overgit.model.Snapshot>) {
+    out.push_byte('{')
+    let first: bool = true
+    m.for_each { k, v =>
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        std.json.push_str(mut out, k)
+        out.push_byte(':')
+        v.to_json_into(mut out)
+    }
+    out.push_byte('}')
+}
+
+priv fn push_work_map(mut out: std.bytes.Bytes, m: std.BTreeMap<str, Option<overgit.model.Snapshot>>) {
+    out.push_byte('{')
+    let first: bool = true
+    m.for_each { k, v =>
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        std.json.push_str(mut out, k)
+        out.push_byte(':')
+        push_opt_snap(mut out, v)
+    }
+    out.push_byte('}')
+}
+
+priv fn push_bool_map(mut out: std.bytes.Bytes, m: std.BTreeMap<str, bool>) {
+    out.push_byte('{')
+    let first: bool = true
+    m.for_each { k, v =>
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        std.json.push_str(mut out, k)
+        out.push_byte(':')
+        out.push_str(if v { "true" } else { "false" })
+    }
+    out.push_byte('}')
+}
+
+priv fn push_flags_map(mut out: std.bytes.Bytes, m: std.BTreeMap<str, overgit.git.IndexFlags>) {
+    out.push_byte('{')
+    let first: bool = true
+    m.for_each { k, v =>
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        std.json.push_str(mut out, k)
+        out.push_byte(':')
+        push_index_flags(mut out, v)
+    }
+    out.push_byte('}')
+}
+
+priv fn push_pending_map(mut out: std.bytes.Bytes, m: std.BTreeMap<str, Pending>) {
+    out.push_byte('{')
+    let first: bool = true
+    m.for_each { k, v =>
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        std.json.push_str(mut out, k)
+        out.push_byte(':')
+        push_pending(mut out, v)
+    }
+    out.push_byte('}')
+}
+
+pub fn SyncState.to_json_into(s: SyncState, mut out: std.bytes.Bytes) {
+    out.push_str("{\"version\":")
+    out.push_u64(s.version.to_u64())
+    out.push_str(",\"checkout\":")
+    match s.checkout {
+        .None => out.push_str("null"),
+        .Some(c) => push_checkout(mut out, c),
+    }
+    out.push_str(",\"completed\":")
+    out.push_str(if s.completed { "true" } else { "false" })
+    if s.unapplied {
+        out.push_str(",\"unapplied\":true")
+    }
+    out.push_str(",\"manifest\":")
+    s.manifest.to_json_into(mut out)
+    out.push_str(",\"index\":")
+    s.index.to_json_into(mut out)
+    out.push_str(",\"indexed\":")
+    push_snap_map(mut out, s.indexed)
+    out.push_str(",\"shared_index\":")
+    match s.shared_index {
+        .None => out.push_str("null"),
+        .Some(si) => push_shared_index(mut out, si),
+    }
+    out.push_str(",\"work\":")
+    push_work_map(mut out, s.work)
+    if !s.directories.is_empty() {
+        out.push_str(",\"directories\":")
+        push_bool_map(mut out, s.directories)
+    }
+    out.push_str(",\"base_flags\":")
+    push_flags_map(mut out, s.base_flags)
+    out.push_str(",\"pending\":")
+    push_pending_map(mut out, s.pending)
+    out.push_byte('}')
+}
+
+pub fn SyncState.to_json_pretty_bytes(s: SyncState) -> Vec<u8> {
+    let compact: std.bytes.Bytes = std.bytes.Bytes.new()
+    s.to_json_into(mut compact)
+    let pretty: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ok: Result<(), std.json.Bad> = try std.json.format_pretty_into(
+        compact.view_of(),
+        std.json.PrettyOptions {},
+        mut pretty,
+    )
+    if ok is .Ok(()) {
+        std.bytes.Bytes.into_vec(move pretty)
+    } else {
+        std.bytes.Bytes.into_vec(move compact)
+    }
+}
+
+priv fn parse_opt_str(c: std.json.Cursor, label: str) -> Option<str> fails { overgit.sys.OvergitError } {
+    let k: std.json.Kind = try {
+        c.kind()?
+    } catch {
+        std.json.Bad { .. } => fail overgit.sys.err("invalid $label in sync state"),
+    }
+    match k {
+        .Null => {
+            try {
+                c.as_null()?
+            } catch {
+                std.json.Bad { .. } => fail overgit.sys.err("invalid $label in sync state"),
+            }
+            .None
+        },
+        .Str => {
+            let s: str = try {
+                c.as_str()?
+            } catch {
+                std.json.Bad { .. } => fail overgit.sys.err("invalid $label in sync state"),
+            }
+            .Some(move s)
+        },
+        _ => fail overgit.sys.err("invalid $label in sync state"),
+    }
+}
+
+priv fn parse_snap(c: std.json.Cursor) -> overgit.model.Snapshot fails { overgit.sys.OvergitError } {
+    try {
+        overgit.model.Snapshot.from_cursor(c)?
+    } catch {
+        e => fail overgit.repo.model_err(e),
+    }
+}
+
+priv fn parse_opt_snap(c: std.json.Cursor, label: str) -> Option<overgit.model.Snapshot> fails { overgit.sys.OvergitError } {
+    let k: std.json.Kind = try {
+        c.kind()?
+    } catch {
+        std.json.Bad { .. } => fail overgit.sys.err("invalid $label in sync state"),
+    }
+    match k {
+        .Null => {
+            try {
+                c.as_null()?
+            } catch {
+                std.json.Bad { .. } => fail overgit.sys.err("invalid $label in sync state"),
+            }
+            .None
+        },
+        .Object => .Some(parse_snap(c)?),
+        _ => fail overgit.sys.err("invalid $label in sync state"),
+    }
+}
+
+priv fn parse_checkout(c: std.json.Cursor) -> Checkout fails { overgit.sys.OvergitError } {
+    let cur: std.json.Cursor = c
+    let head: Option<str> = .None
+    let seen_head: bool = false
+    let reference: Option<str> = .None
+    loop {
+        let next: Option<std.json.Field> = try {
+            cur.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid checkout in sync state"),
+        }
+        let .Some(field) = next else { break }
+        let key: str = try {
+            field.key_str()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid checkout key in sync state"),
+        }
+        if key == "head" {
+            if seen_head {
+                fail overgit.sys.err("duplicate field \"head\" in checkout")
+            }
+            seen_head = true
+            head = parse_opt_str(field.value, "checkout.head")?
+        } else if key == "reference" {
+            if reference.is_some() {
+                fail overgit.sys.err("duplicate field \"reference\" in checkout")
+            }
+            let r: str = try {
+                field.value.as_str()?
+            } catch {
+                std.json.Bad { .. } => fail overgit.sys.err("invalid checkout.reference in sync state"),
+            }
+            reference = .Some(move r)
+        } else {
+            try {
+                field.value.skip_value()?
+            } catch {
+                std.json.Bad { .. } => fail overgit.sys.err("invalid field in checkout"),
+            }
+        }
+    }
+    let .Some(ref_val) = reference else {
+        fail overgit.sys.err("missing field \"reference\" in checkout")
+    }
+    Checkout { head, reference: move ref_val }
+}
+
+priv fn parse_opt_checkout(c: std.json.Cursor) -> Option<Checkout> fails { overgit.sys.OvergitError } {
+    let k: std.json.Kind = try {
+        c.kind()?
+    } catch {
+        std.json.Bad { .. } => fail overgit.sys.err("invalid checkout in sync state"),
+    }
+    match k {
+        .Null => {
+            try {
+                c.as_null()?
+            } catch {
+                std.json.Bad { .. } => fail overgit.sys.err("invalid checkout in sync state"),
+            }
+            .None
+        },
+        .Object => .Some(parse_checkout(c)?),
+        _ => fail overgit.sys.err("invalid checkout in sync state"),
+    }
+}
+
+priv fn parse_shared_index(c: std.json.Cursor) -> SharedIndex fails { overgit.sys.OvergitError } {
+    let cur: std.json.Cursor = c
+    let name: Option<str> = .None
+    let snapshot: Option<overgit.model.Snapshot> = .None
+    loop {
+        let next: Option<std.json.Field> = try {
+            cur.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid shared_index in sync state"),
+        }
+        let .Some(field) = next else { break }
+        let key: str = try {
+            field.key_str()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid shared_index key in sync state"),
+        }
+        if key == "name" {
+            if name.is_some() {
+                fail overgit.sys.err("duplicate field \"name\" in shared_index")
+            }
+            let n: str = try {
+                field.value.as_str()?
+            } catch {
+                std.json.Bad { .. } => fail overgit.sys.err("invalid shared_index.name in sync state"),
+            }
+            name = .Some(move n)
+        } else if key == "snapshot" {
+            if snapshot.is_some() {
+                fail overgit.sys.err("duplicate field \"snapshot\" in shared_index")
+            }
+            snapshot = .Some(parse_snap(field.value)?)
+        } else {
+            fail overgit.sys.err("unknown field ${quote(key)} in shared_index")
+        }
+    }
+    let .Some(name_val) = name else {
+        fail overgit.sys.err("missing field \"name\" in shared_index")
+    }
+    let .Some(snap_val) = snapshot else {
+        fail overgit.sys.err("missing field \"snapshot\" in shared_index")
+    }
+    SharedIndex { name: move name_val, snapshot: move snap_val }
+}
+
+priv fn parse_opt_shared_index(c: std.json.Cursor) -> Option<SharedIndex> fails { overgit.sys.OvergitError } {
+    let k: std.json.Kind = try {
+        c.kind()?
+    } catch {
+        std.json.Bad { .. } => fail overgit.sys.err("invalid shared_index in sync state"),
+    }
+    match k {
+        .Null => {
+            try {
+                c.as_null()?
+            } catch {
+                std.json.Bad { .. } => fail overgit.sys.err("invalid shared_index in sync state"),
+            }
+            .None
+        },
+        .Object => .Some(parse_shared_index(c)?),
+        _ => fail overgit.sys.err("invalid shared_index in sync state"),
+    }
+}
+
+priv fn parse_index_flags(c: std.json.Cursor) -> overgit.git.IndexFlags fails { overgit.sys.OvergitError } {
+    let cur: std.json.Cursor = c
+    let skip: Option<bool> = .None
+    let assume: Option<bool> = .None
+    loop {
+        let next: Option<std.json.Field> = try {
+            cur.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid index flags in sync state"),
+        }
+        let .Some(field) = next else { break }
+        let key: str = try {
+            field.key_str()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid index flags key in sync state"),
+        }
+        if key == "skip" {
+            if skip.is_some() {
+                fail overgit.sys.err("duplicate field \"skip\" in index flags")
+            }
+            let v: bool = try {
+                field.value.as_bool()?
+            } catch {
+                std.json.Bad { .. } => fail overgit.sys.err("invalid skip flag in sync state"),
+            }
+            skip = .Some(v)
+        } else if key == "assume" {
+            if assume.is_some() {
+                fail overgit.sys.err("duplicate field \"assume\" in index flags")
+            }
+            let v: bool = try {
+                field.value.as_bool()?
+            } catch {
+                std.json.Bad { .. } => fail overgit.sys.err("invalid assume flag in sync state"),
+            }
+            assume = .Some(v)
+        } else {
+            fail overgit.sys.err("unknown field ${quote(key)} in index flags")
+        }
+    }
+    let .Some(skip_val) = skip else {
+        fail overgit.sys.err("missing field \"skip\" in index flags")
+    }
+    let .Some(assume_val) = assume else {
+        fail overgit.sys.err("missing field \"assume\" in index flags")
+    }
+    overgit.git.IndexFlags { skip: skip_val, assume: assume_val }
+}
+
+priv fn parse_pending(c: std.json.Cursor) -> Pending fails { overgit.sys.OvergitError } {
+    let cur: std.json.Cursor = c
+    let situation: Option<Situation> = .None
+    let ours: Option<overgit.model.Snapshot> = .None
+    let upstream: Option<overgit.model.Snapshot> = .None
+    let seen_upstream: bool = false
+    loop {
+        let next: Option<std.json.Field> = try {
+            cur.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid pending entry in sync state"),
+        }
+        let .Some(field) = next else { break }
+        let key: str = try {
+            field.key_str()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid pending key in sync state"),
+        }
+        if key == "situation" {
+            if situation.is_some() {
+                fail overgit.sys.err("duplicate field \"situation\" in pending")
+            }
+            let sit_str: str = try {
+                field.value.as_str()?
+            } catch {
+                std.json.Bad { .. } => fail overgit.sys.err("invalid situation in pending"),
+            }
+            situation = .Some(Situation.parse(sit_str)?)
+        } else if key == "ours" {
+            if ours.is_some() {
+                fail overgit.sys.err("duplicate field \"ours\" in pending")
+            }
+            ours = .Some(parse_snap(field.value)?)
+        } else if key == "upstream" {
+            if seen_upstream {
+                fail overgit.sys.err("duplicate field \"upstream\" in pending")
+            }
+            seen_upstream = true
+            upstream = parse_opt_snap(field.value, "pending.upstream")?
+        } else {
+            fail overgit.sys.err("unknown field ${quote(key)} in pending")
+        }
+    }
+    let .Some(sit_val) = situation else {
+        fail overgit.sys.err("missing field \"situation\" in pending")
+    }
+    let .Some(ours_val) = ours else {
+        fail overgit.sys.err("missing field \"ours\" in pending")
+    }
+    Pending { situation: sit_val, ours: move ours_val, upstream }
+}
+
+priv fn parse_snap_map(c: std.json.Cursor, label: str) -> std.BTreeMap<str, overgit.model.Snapshot> fails { overgit.sys.OvergitError } {
+    let cur: std.json.Cursor = c
+    let map: std.BTreeMap<str, overgit.model.Snapshot> = std.BTreeMap.new<str, overgit.model.Snapshot>()
+    loop {
+        let next: Option<std.json.Field> = try {
+            cur.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid $label in sync state"),
+        }
+        let .Some(field) = next else { break }
+        let key: str = try {
+            field.key_str()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid key in $label"),
+        }
+        let snap: overgit.model.Snapshot = parse_snap(field.value)?
+        map.insert(move key, move snap)
+    }
+    map
+}
+
+priv fn parse_work_map(c: std.json.Cursor) -> std.BTreeMap<str, Option<overgit.model.Snapshot>> fails { overgit.sys.OvergitError } {
+    let cur: std.json.Cursor = c
+    let map: std.BTreeMap<str, Option<overgit.model.Snapshot>> = std.BTreeMap.new<str, Option<overgit.model.Snapshot>>()
+    loop {
+        let next: Option<std.json.Field> = try {
+            cur.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid work map in sync state"),
+        }
+        let .Some(field) = next else { break }
+        let key: str = try {
+            field.key_str()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid key in work map"),
+        }
+        let val: Option<overgit.model.Snapshot> = parse_opt_snap(field.value, "work entry")?
+        map.insert(move key, move val)
+    }
+    map
+}
+
+priv fn parse_bool_map(c: std.json.Cursor) -> std.BTreeMap<str, bool> fails { overgit.sys.OvergitError } {
+    let cur: std.json.Cursor = c
+    let map: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+    loop {
+        let next: Option<std.json.Field> = try {
+            cur.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid directories map in sync state"),
+        }
+        let .Some(field) = next else { break }
+        let key: str = try {
+            field.key_str()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid key in directories map"),
+        }
+        let val: bool = try {
+            field.value.as_bool()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid boolean in directories map"),
+        }
+        map.insert(move key, val)
+    }
+    map
+}
+
+priv fn parse_flags_map(c: std.json.Cursor) -> std.BTreeMap<str, overgit.git.IndexFlags> fails { overgit.sys.OvergitError } {
+    let cur: std.json.Cursor = c
+    let map: std.BTreeMap<str, overgit.git.IndexFlags> = std.BTreeMap.new<str, overgit.git.IndexFlags>()
+    loop {
+        let next: Option<std.json.Field> = try {
+            cur.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid base_flags map in sync state"),
+        }
+        let .Some(field) = next else { break }
+        let key: str = try {
+            field.key_str()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid key in base_flags map"),
+        }
+        let flags: overgit.git.IndexFlags = parse_index_flags(field.value)?
+        map.insert(move key, flags)
+    }
+    map
+}
+
+priv fn parse_pending_map(c: std.json.Cursor) -> std.BTreeMap<str, Pending> fails { overgit.sys.OvergitError } {
+    let cur: std.json.Cursor = c
+    let map: std.BTreeMap<str, Pending> = std.BTreeMap.new<str, Pending>()
+    loop {
+        let next: Option<std.json.Field> = try {
+            cur.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid pending map in sync state"),
+        }
+        let .Some(field) = next else { break }
+        let key: str = try {
+            field.key_str()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid key in pending map"),
+        }
+        let p: Pending = parse_pending(field.value)?
+        map.insert(move key, move p)
+    }
+    map
+}
+
+pub fn SyncState.parse(data: [u8]) -> SyncState fails { overgit.sys.OvergitError } {
+    let check: std.json.Cursor = std.json.Cursor.new(data)
+    try {
+        check.skip_value()?
+    } catch {
+        std.json.Bad { .. } => fail overgit.sys.err("invalid sync state JSON"),
+    }
+    if !check.at_end() {
+        fail overgit.sys.err("trailing characters in sync state JSON")
+    }
+    let cur: std.json.Cursor = std.json.Cursor.new(data)
+    let version: Option<u32> = .None
+    let checkout: Option<Checkout> = .None
+    let seen_checkout: bool = false
+    let completed: Option<bool> = .None
+    let unapplied: bool = false
+    let seen_unapplied: bool = false
+    let manifest: Option<overgit.model.Snapshot> = .None
+    let index: Option<overgit.model.Snapshot> = .None
+    let indexed: Option<std.BTreeMap<str, overgit.model.Snapshot>> = .None
+    let shared_index: Option<SharedIndex> = .None
+    let seen_shared_index: bool = false
+    let work: Option<std.BTreeMap<str, Option<overgit.model.Snapshot>>> = .None
+    let directories: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+    let seen_directories: bool = false
+    let base_flags: Option<std.BTreeMap<str, overgit.git.IndexFlags>> = .None
+    let pending: Option<std.BTreeMap<str, Pending>> = .None
+
+    loop {
+        let next: Option<std.json.Field> = try {
+            cur.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid sync state object"),
+        }
+        let .Some(field) = next else { break }
+        let key: str = try {
+            field.key_str()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid sync state key"),
+        }
+        if key == "version" {
+            if version.is_some() {
+                fail overgit.sys.err("duplicate field \"version\"")
+            }
+            let raw: u64 = try {
+                field.value.as_u64()?
+            } catch {
+                std.json.Bad { .. } => fail overgit.sys.err("invalid version in sync state"),
+            }
+            if raw > std.u32.MAX.to_u64() {
+                fail overgit.sys.err("sync state version out of range")
+            }
+            version = .Some(raw.to_u32())
+        } else if key == "checkout" {
+            if seen_checkout {
+                fail overgit.sys.err("duplicate field \"checkout\"")
+            }
+            seen_checkout = true
+            checkout = parse_opt_checkout(field.value)?
+        } else if key == "completed" {
+            if completed.is_some() {
+                fail overgit.sys.err("duplicate field \"completed\"")
+            }
+            let v: bool = try {
+                field.value.as_bool()?
+            } catch {
+                std.json.Bad { .. } => fail overgit.sys.err("invalid completed flag in sync state"),
+            }
+            completed = .Some(v)
+        } else if key == "unapplied" {
+            if seen_unapplied {
+                fail overgit.sys.err("duplicate field \"unapplied\"")
+            }
+            seen_unapplied = true
+            let v: bool = try {
+                field.value.as_bool()?
+            } catch {
+                std.json.Bad { .. } => fail overgit.sys.err("invalid unapplied flag in sync state"),
+            }
+            unapplied = v
+        } else if key == "manifest" {
+            if manifest.is_some() {
+                fail overgit.sys.err("duplicate field \"manifest\"")
+            }
+            manifest = .Some(parse_snap(field.value)?)
+        } else if key == "index" {
+            if index.is_some() {
+                fail overgit.sys.err("duplicate field \"index\"")
+            }
+            index = .Some(parse_snap(field.value)?)
+        } else if key == "indexed" {
+            if indexed.is_some() {
+                fail overgit.sys.err("duplicate field \"indexed\"")
+            }
+            indexed = .Some(parse_snap_map(field.value, "indexed")?)
+        } else if key == "shared_index" {
+            if seen_shared_index {
+                fail overgit.sys.err("duplicate field \"shared_index\"")
+            }
+            seen_shared_index = true
+            shared_index = parse_opt_shared_index(field.value)?
+        } else if key == "work" {
+            if work.is_some() {
+                fail overgit.sys.err("duplicate field \"work\"")
+            }
+            work = .Some(parse_work_map(field.value)?)
+        } else if key == "directories" {
+            if seen_directories {
+                fail overgit.sys.err("duplicate field \"directories\"")
+            }
+            seen_directories = true
+            directories = parse_bool_map(field.value)?
+        } else if key == "base_flags" {
+            if base_flags.is_some() {
+                fail overgit.sys.err("duplicate field \"base_flags\"")
+            }
+            base_flags = .Some(parse_flags_map(field.value)?)
+        } else if key == "pending" {
+            if pending.is_some() {
+                fail overgit.sys.err("duplicate field \"pending\"")
+            }
+            pending = .Some(parse_pending_map(field.value)?)
+        } else {
+            fail overgit.sys.err("unknown field ${quote(key)} in sync state")
+        }
+    }
+
+    let .Some(version_val) = version else {
+        fail overgit.sys.err("missing field \"version\"")
+    }
+    let .Some(completed_val) = completed else {
+        fail overgit.sys.err("missing field \"completed\"")
+    }
+    let .Some(manifest_val) = manifest else {
+        fail overgit.sys.err("missing field \"manifest\"")
+    }
+    let .Some(index_val) = index else {
+        fail overgit.sys.err("missing field \"index\"")
+    }
+    let .Some(indexed_val) = indexed else {
+        fail overgit.sys.err("missing field \"indexed\"")
+    }
+    let .Some(work_val) = work else {
+        fail overgit.sys.err("missing field \"work\"")
+    }
+    let .Some(flags_val) = base_flags else {
+        fail overgit.sys.err("missing field \"base_flags\"")
+    }
+    let .Some(pending_val) = pending else {
+        fail overgit.sys.err("missing field \"pending\"")
+    }
+    SyncState {
+        version: version_val,
+        checkout,
+        completed: completed_val,
+        unapplied,
+        manifest: move manifest_val,
+        index: move index_val,
+        indexed: move indexed_val,
+        shared_index,
+        work: move work_val,
+        directories: move directories,
+        base_flags: move flags_val,
+        pending: move pending_val,
+    }
+}
+
+// --- State I/O, validation, and shared index helpers ---
+
+priv fn check_checkout(state: SyncState, repo: overgit.repo.Repo) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if state.checkout is .Some(checkout) {
+        if repo.head(true)? != checkout.head || repo.overlay_head_ref()? != checkout.reference {
+            fail overgit.sys.err("overlay HEAD changed during sync; return to the original checkout before recovery")
+        }
+    }
+}
+
+priv fn validate_shared_name(name: str) fails { overgit.sys.OvergitError } {
+    if !name.starts_with("sharedindex.") {
+        fail overgit.sys.err("invalid shared index name")
+    }
+    let oid: view str = name[12u64..name.len()]
+    let bytes: [u8] = oid
+    if bytes.len() != 40u64 && bytes.len() != 64u64 {
+        fail overgit.sys.err("invalid shared index identifier")
+    }
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        let hex: bool = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+        if !hex {
+            fail overgit.sys.err("invalid shared index identifier")
+        }
+    }
+}
+
+priv fn read_state(
+    mut repo: overgit.repo.Repo,
+) -> Option<SyncState> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let path: str = repo.local("sync.json")
+    overgit.repo.ensure_not_symlink(path)?
+    let .Some(data) = overgit.repo.optional_bytes(path)? else {
+        return .None
+    }
+    let parsed_res: Result<SyncState, overgit.sys.OvergitError> = try SyncState.parse(data.view_of())
+    let state: SyncState = match move parsed_res {
+        .Ok(s) => s,
+        .Err(e) => fail overgit.sys.err("sync state is corrupt; preserve it before attempting recovery: ${e.msg}"),
+    }
+    if state.version != 2u32 {
+        fail overgit.sys.err("unsupported sync state version; preserve state and recover it before retrying")
+    }
+    let manifest: overgit.model.Manifest = try {
+        overgit.model.Manifest.parse(state.manifest.data.view_of())?
+    } catch {
+        e => fail overgit.repo.model_err(e),
+    }
+    let layout_paths: Vec<str> = state.work.keys_cloned()
+    let m_keys: Vec<str> = manifest.entries.keys_cloned()
+    for i in 0u64..m_keys.len() {
+        layout_paths.push(m_keys[i].clone())
+    }
+    let layout_repo: overgit.repo.Repo = repo.with_layout(layout_paths.view_of())
+    let indexed_entries: Vec<(str, overgit.model.Snapshot)> = state.indexed.entries_cloned()
+    for i in 0u64..indexed_entries.len() {
+        try {
+            indexed_entries[i].1.validate()?
+        } catch {
+            e => fail overgit.repo.model_err(e),
+        }
+    }
+    if state.shared_index is .Some(shared) {
+        validate_shared_name(shared.name)?
+        try {
+            shared.snapshot.validate()?
+        } catch {
+            e => fail overgit.repo.model_err(e),
+        }
+    }
+    layout_repo.validate_work(state.work)?
+    let bf_keys: Vec<str> = state.base_flags.keys_cloned()
+    for i in 0u64..bf_keys.len() {
+        let p: str = bf_keys[i].clone()
+        if !state.work.contains(p) {
+            fail overgit.sys.err("base flags refer to an unrelated path ${quote(p)}")
+        }
+    }
+    let pending_entries: Vec<(str, Pending)> = state.pending.entries_cloned()
+    for i in 0u64..pending_entries.len() {
+        let (p, pend): (str, Pending) = pending_entries[i].clone()
+        try {
+            overgit.model.validate_path(p)?
+        } catch {
+            e => fail overgit.repo.model_err(e),
+        }
+        if !state.work.contains(p) {
+            fail overgit.sys.err("sync state is missing its original file for ${quote(p)}")
+        }
+        try {
+            pend.ours.validate()?
+        } catch {
+            e => fail overgit.repo.model_err(e),
+        }
+        if pend.upstream is .Some(up) {
+            try {
+                up.validate()?
+            } catch {
+                e => fail overgit.repo.model_err(e),
+            }
+        }
+    }
+    .Some(move state)
+}
+
+priv fn save_state(
+    repo: overgit.repo.Repo,
+    state: SyncState,
+) needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let bytes: Vec<u8> = state.to_json_pretty_bytes()
+    overgit.repo.atomic_write(repo.local("sync.json"), bytes.view_of())?
+}
+
+priv fn shared_index(
+    mut repo: overgit.repo.Repo,
+) -> Option<SharedIndex> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let path_str: str = overgit.git.text(repo.overlay(["rev-parse", "--shared-index-path"])?)?
+    if path_str.is_empty() {
+        return .None
+    }
+    let full_path: str = overgit.repo.path_join(repo.root, path_str)
+    let index_path: str = repo.index_path(true)?
+    let .Some(idx_parent) = overgit.repo.path_parent(index_path) else {
+        fail overgit.sys.err("index has no parent")
+    }
+    let canon_parent: str = overgit.sys.canonicalize_existing(idx_parent)?
+    let .Some(shared_parent) = overgit.repo.path_parent(full_path) else {
+        fail overgit.sys.err("shared index has no parent")
+    }
+    let canon_shared_parent: str = overgit.sys.canonicalize_existing(shared_parent)?
+    if canon_shared_parent != canon_parent {
+        fail overgit.sys.err("shared index is outside overlay metadata")
+    }
+    let .Some(name) = overgit.repo.path_file_name(full_path) else {
+        fail overgit.sys.err("invalid shared index path")
+    }
+    validate_shared_name(name)?
+    overgit.repo.ensure_not_symlink(full_path)?
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(full_path)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot read $full_path", e),
+    }
+    .Some(SharedIndex {
+        name,
+        snapshot: overgit.model.Snapshot.regular(move bytes),
+    })
+}
+
+priv fn restore_shared_index(
+    mut repo: overgit.repo.Repo,
+    shared: Option<SharedIndex>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let .Some(si) = shared else {
+        return
+    }
+    let index_path: str = repo.index_path(true)?
+    let .Some(parent) = overgit.repo.path_parent(index_path) else {
+        fail overgit.sys.err("index has no parent")
+    }
+    let path: str = overgit.repo.path_join(parent, si.name)
+    overgit.repo.ensure_not_symlink(path)?
+    overgit.repo.atomic_write(path, si.snapshot.data.view_of())?
+}
+
+priv fn base_flags(
+    repo: overgit.repo.Repo,
+    work: std.BTreeMap<str, Option<overgit.model.Snapshot>>,
+) -> std.BTreeMap<str, overgit.git.IndexFlags> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let bytes: Vec<u8> = repo.flag_bytes(.None)?
+    let raw_recs: Vec<Vec<u8>> = overgit.git.records(bytes.view_of())
+    for i in 0u64..raw_recs.len() {
+        if raw_recs[i].len() < 2u64 {
+            fail overgit.sys.err("invalid base flag record")
+        }
+    }
+    let out: std.BTreeMap<str, overgit.git.IndexFlags> = std.BTreeMap.new<str, overgit.git.IndexFlags>()
+    let recs: Vec<overgit.git.FlagRecord> = overgit.git.flag_records(bytes.view_of())
+    for i in 0u64..recs.len() {
+        if work.contains(recs[i].path) {
+            out.insert(recs[i].path.clone(), overgit.git.IndexFlags.from_tag(recs[i].tag))
+        }
+    }
+    out
+}
+
+priv fn original_state(
+    mut repo: overgit.repo.Repo,
+    move work: std.BTreeMap<str, Option<overgit.model.Snapshot>>,
+) -> SyncState needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let checkout: Checkout = Checkout {
+        head: repo.head(true)?,
+        reference: repo.overlay_head_ref()?,
+    }
+    let manifest_path: str = overgit.repo.path_join(repo.root, overgit.model.MANIFEST)
+    let manifest_bytes: Vec<u8> = try {
+        std.sys.Fs.read(manifest_path)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot read $manifest_path", e),
+    }
+    let manifest: overgit.model.Snapshot = overgit.model.Snapshot.regular(move manifest_bytes)
+    let _ = try {
+        overgit.model.Manifest.parse(manifest.data.view_of())?
+    } catch {
+        e => fail overgit.repo.model_err(e),
+    }
+    let index_path: str = repo.index_path(true)?
+    let index_bytes: Vec<u8> = try {
+        std.sys.Fs.read(index_path)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot read $index_path", e),
+    }
+    let index: overgit.model.Snapshot = overgit.model.Snapshot.regular(move index_bytes)
+    let shared: Option<SharedIndex> = shared_index(mut repo)?
+    let stream: overgit.inspection.BlobStream = repo.overlay_snapshots(true)?
+    let index_after: Vec<u8> = try {
+        std.sys.Fs.read(index_path)?
+    } catch {
+        e => {
+            overgit.inspection.BlobStream.close(move stream)
+            fail overgit.sys.io_err("cannot read $index_path", e)
+        },
+    }
+    if index_after.view_of() != index.data.view_of() {
+        overgit.inspection.BlobStream.close(move stream)
+        fail overgit.sys.err("overlay index changed during snapshot; retry")
+    }
+    let indexed: std.BTreeMap<str, overgit.model.Snapshot> = overgit.inspection.BlobStream.collect_all(move stream, repo)?
+    let bf: std.BTreeMap<str, overgit.git.IndexFlags> = base_flags(repo, work)?
+    let work_keys: Vec<str> = work.keys_cloned()
+    let dirs: std.BTreeMap<str, bool> = overgit.mutation.directory_state(repo, work_keys.view_of())?
+    SyncState {
+        version: 2u32,
+        checkout: .Some(move checkout),
+        completed: false,
+        unapplied: false,
+        manifest: move manifest,
+        index: move index,
+        indexed: move indexed,
+        shared_index: move shared,
+        work: move work,
+        directories: move dirs,
+        base_flags: move bf,
+        pending: std.BTreeMap.new<str, Pending>(),
+    }
+}
+
+// --- Linear scratch-index editor holding `GitIndexLock` ---
+
+priv linear struct IndexEdit {
+    original: str,
+    scratch: str,
+    guard: overgit.sys.GitIndexLock,
+}
+
+priv fn IndexEdit.new(
+    index: str,
+) -> IndexEdit needs { std.sys.Fs, std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    let guard: overgit.sys.GitIndexLock = overgit.sys.GitIndexLock.acquire(index)?
+    let parent_opt: Option<str> = overgit.repo.path_parent(index)
+    let .Some(parent) = parent_opt else {
+        overgit.sys.GitIndexLock.release(move guard)
+        fail overgit.sys.err("index has no parent")
+    }
+    let bytes_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(index)
+    let bytes: Vec<u8> = match move bytes_res {
+        .Ok(b) => b,
+        .Err(e) => {
+            overgit.sys.GitIndexLock.release(move guard)
+            fail overgit.sys.io_err("cannot read $index", e)
+        },
+    }
+    let seed: (i32, u64) = std.sys.Fs.temp_seed("overgit-index-scratch")
+    let pid: i32 = seed.0
+    let nonce: u64 = seed.1
+    let scratch_res: Result<str, overgit.sys.OvergitError> = loop (attempt: u64 = 0u64) {
+        if attempt >= 128u64 {
+            break .Err(overgit.sys.err("exhausted temporary index names beside $index"))
+        }
+        let candidate: str = overgit.repo.path_join(parent, ".overgit-index-${pid}-${nonce + attempt}")
+        let open_res: Result<std.os.Fd, std.sys.IoError> = try std.sys.Fs.open(candidate, .CreateNew)
+        match move open_res {
+            .Ok(fd) => {
+                let wr: Result<(), std.sys.IoError> = try {
+                    std.sys.Fs.write_all(fd, bytes.view_of())?
+                    .Ok(())
+                } catch {
+                    e => .Err(e),
+                }
+                let cl: Result<(), std.sys.IoError> = try {
+                    std.sys.Fs.close(move fd)?
+                    .Ok(())
+                } catch {
+                    e => .Err(e),
+                }
+                match wr {
+                    .Err(e) => {
+                        let _ = try std.sys.Fs.remove(candidate)
+                        break .Err(overgit.sys.io_err("cannot write scratch index $candidate", e))
+                    },
+                    .Ok(()) => match cl {
+                        .Err(e) => {
+                            let _ = try std.sys.Fs.remove(candidate)
+                            break .Err(overgit.sys.io_err("cannot close scratch index $candidate", e))
+                        },
+                        .Ok(()) => break .Ok(move candidate),
+                    },
+                }
+            },
+            .Err(e) => if e.kind is .Exists {
+                continue(attempt + 1u64)
+            } else {
+                break .Err(overgit.sys.io_err("cannot create scratch index beside $index", e))
+            },
+        }
+    }
+    match move scratch_res {
+        .Ok(scratch) => IndexEdit {
+            original: index.clone(),
+            scratch,
+            guard,
+        },
+        .Err(e) => {
+            overgit.sys.GitIndexLock.release(move guard)
+            fail e
+        },
+    }
+}
+
+priv fn IndexEdit.publish(e: IndexEdit) needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(e.scratch)?
+    } catch {
+        err => fail overgit.sys.io_err("cannot read scratch index ${e.scratch}", err),
+    }
+    overgit.repo.atomic_write(e.original, bytes.view_of())?
+}
+
+priv fn IndexEdit.close(move e: IndexEdit) needs { std.sys.Fs, std.sys.Stdio } {
+    let IndexEdit { original: _, scratch, guard } = move e
+    let _ = try std.sys.Fs.remove(scratch)
+    overgit.sys.GitIndexLock.release(move guard)
+}
+
+// --- Three-way merge & planning ---
+
+priv fn has_nul_in_prefix(data: [u8]) -> bool {
+    let limit: u64 = if data.len() < 8000u64 { data.len() } else { 8000u64 }
+    for i in 0u64..limit {
+        if data[i] == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+priv fn merge_snapshots(
+    repo: overgit.repo.Repo,
+    base: overgit.model.Snapshot,
+    ours: overgit.model.Snapshot,
+    theirs: overgit.model.Snapshot,
+    style: str,
+) -> Merge needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if ours == theirs || theirs == base {
+        return .Clean { snap: ours.clone() }
+    }
+    if ours == base {
+        return .Clean { snap: theirs.clone() }
+    }
+    if ours.mode == "120000"
+        || theirs.mode == "120000"
+        || base.mode == "120000"
+        || has_nul_in_prefix(base.data.view_of())
+        || has_nul_in_prefix(ours.data.view_of())
+        || has_nul_in_prefix(theirs.data.view_of())
+    {
+        return .Binary
+    }
+    let mode: str = if ours.mode == base.mode {
+        theirs.mode.clone()
+    } else {
+        ours.mode.clone()
+    }
+    let dir: overgit.repo.ScratchDir = overgit.repo.ScratchDir.new("overgit-merge-")?
+    defer overgit.repo.ScratchDir.close_quiet(move dir)
+    let ours_path: str = overgit.repo.path_join(dir.path, "ours")
+    let base_path: str = overgit.repo.path_join(dir.path, "base")
+    let upstream_path: str = overgit.repo.path_join(dir.path, "upstream")
+    try {
+        std.sys.Fs.write_atomic(ours_path, ours.data.view_of())?
+        std.sys.Fs.write_atomic(base_path, base.data.view_of())?
+        std.sys.Fs.write_atomic(upstream_path, theirs.data.view_of())?
+    } catch {
+        e => fail overgit.sys.io_err("cannot stage merge inputs", e),
+    }
+    let cmd: overgit.git.GitCmd = overgit.git.command(repo.root)
+    cmd.args([
+        "merge-file",
+        "-p",
+        "-L",
+        "overlay",
+        "-L",
+        "fork point",
+        "-L",
+        "base",
+    ])
+    if style != "merge" {
+        cmd.arg("--$style")
+    }
+    cmd.args([ours_path, base_path, upstream_path])
+    let output: overgit.git.GitOutput = cmd.run_output()?
+    let .Some(code) = output.exit_code() else {
+        fail overgit.sys.err("Git merge-file was interrupted")
+    }
+    if code > 127u8 {
+        let stderr_txt: str = lossy_utf8(output.stderr.view_of())
+        fail overgit.sys.err("Git merge-file failed\n$stderr_txt")
+    }
+    let snap: overgit.model.Snapshot = overgit.model.Snapshot {
+        mode,
+        data: output.stdout,
+    }
+    if code == 0u8 {
+        .Clean { snap }
+    } else {
+        .Conflict { snap }
+    }
+}
+
+priv fn plan_action(
+    mut repo: overgit.repo.Repo,
+    path: str,
+    entry: overgit.model.Entry,
+    work: Option<overgit.model.Snapshot>,
+    style: str,
+) -> Action needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let upstream: Option<overgit.model.Snapshot> = repo.tree_snapshot(path, false)?
+    if entry.kind is .Delete {
+        return match upstream {
+            .None => .Drop,
+            .Some(base) => {
+                let changed_base: bool = match entry.base {
+                    .Some(eb) => eb != base,
+                    .None => true,
+                }
+                if changed_base || work.is_some() {
+                    .Update {
+                        entry: overgit.model.Entry {
+                            kind: .Delete,
+                            base: .Some(move base),
+                        },
+                        value: .None,
+                    }
+                } else {
+                    .None
+                }
+            },
+        }
+    }
+    let .Some(work_snap) = work else {
+        return .Missing
+    }
+    // Git may have written the base checkout over a saved overlay.
+    let saved: Option<overgit.model.Snapshot> = repo.indexed(path, true)?
+    let ours: overgit.model.Snapshot = match saved {
+        .Some(saved_snap) if saved_snap != work_snap => {
+            let matches_upstream: bool = match upstream {
+                .Some(up) => work_snap == up,
+                .None => false,
+            }
+            let matches_base: bool = if matches_upstream {
+                true
+            } else {
+                match repo.indexed(path, false)? {
+                    .Some(bi) => work_snap == bi,
+                    .None => false,
+                }
+            }
+            if matches_base { saved_snap } else { work_snap.clone() }
+        },
+        _ => work_snap.clone(),
+    }
+    if entry.kind is .Replace {
+        return if upstream.is_none() {
+            if path.contains("\n") || path.ends_with("\r") {
+                fail overgit.sys.err("added path cannot be represented in Git exclude at ${quote(path)}")
+            }
+            .Update {
+                entry: overgit.model.Entry.owned(.None),
+                value: .Some(move ours),
+            }
+        } else {
+            .None
+        }
+    }
+    let (situation, markers): (Situation, Option<overgit.model.Snapshot>) = match (entry.base, upstream) {
+        (.None, .None) => return .None,
+        (.None, .Some(_)) => (.Collision, .None),
+        (.Some(_), .None) => (.Deleted, .None),
+        (.Some(fork), .Some(theirs)) => {
+            if fork == theirs {
+                return .None
+            }
+            match merge_snapshots(repo, fork, ours, theirs, style)? {
+                .Clean { snap } => {
+                    return .Update {
+                        entry: overgit.model.Entry.owned(upstream),
+                        value: .Some(move snap),
+                    }
+                },
+                .Conflict { snap } => (.Conflict, .Some(move snap)),
+                .Binary => (.Binary, .None),
+            }
+        },
+    }
+    .Pending {
+        pending: Pending {
+            situation,
+            ours,
+            upstream,
+        },
+        markers,
+    }
+}
+
+priv fn selected(manifest: overgit.model.Manifest, only: [str], path: str) -> bool {
+    if only.is_empty() {
+        return true
+    }
+    let opaque: Option<str> = manifest.opaque_directory(path)
+    for i in 0u64..only.len() {
+        if only[i] == path {
+            return true
+        }
+        if opaque is .Some(dir) && dir == only[i] {
+            return true
+        }
+    }
+    false
+}
+
+priv fn build_plan(
+    mut repo: overgit.repo.Repo,
+    only: [str],
+    style: str,
+) -> Plan needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if !(style == "merge" || style == "diff3" || style == "zdiff3") {
+        fail overgit.sys.err("invalid conflict style ${quote(style)}")
+    }
+    let manifest: overgit.model.Manifest = repo.manifest()?
+    let files: std.BTreeMap<str, overgit.model.Kind> = repo.managed_files(manifest)?
+    let staged: std.BTreeSet<str> = repo.staged_masked_files(manifest)?
+    let file_keys: Vec<str> = files.keys_cloned()
+    let layout_repo: overgit.repo.Repo = repo.with_layout(file_keys.view_of())
+    for i in 0u64..only.len() {
+        let p: str = only[i].clone()
+        if !files.contains(p) && !manifest.opaque.contains(p) {
+            fail overgit.sys.err("overlay does not own ${quote(p)}")
+        }
+    }
+    let skipped: std.BTreeSet<str> = if manifest.has_masks() {
+        layout_repo.skipped()?
+    } else {
+        std.BTreeSet.new<str>()
+    }
+    let work: std.BTreeMap<str, Option<overgit.model.Snapshot>> = std.BTreeMap.new<str, Option<overgit.model.Snapshot>>()
+    let actions: Vec<(str, Action)> = []
+    for i in 0u64..file_keys.len() {
+        let path: str = file_keys[i].clone()
+        if !selected(manifest, only, path) {
+            continue
+        }
+        let before: Option<overgit.model.Snapshot> = layout_repo.work(path)?
+        let planned: Action = match manifest.entries.get_cloned(path) {
+            .Some(entry) => plan_action(mut layout_repo, path, entry, before, style)?,
+            .None => if before.is_some() || !skipped.contains(path) {
+                if staged.contains(path) {
+                    fail overgit.sys.err("base has staged changes at ${quote(path)}; commit or unstage them before syncing the mask")
+                }
+                .Hide
+            } else {
+                .None
+            },
+        }
+        work.insert(path.clone(), move before)
+        actions.push((move path, move planned))
+    }
+    Plan { work, actions }
+}
+
+priv fn finish(mut repo: overgit.repo.Repo) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let _ = overgit.repo.excludes(mut repo)?
+    let state_path: str = repo.local("sync.json")
+    try {
+        std.sys.Fs.remove(state_path)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot remove $state_path", e),
+    }
+}
+
+priv fn pending_hint(path: str, situation: Situation) -> str {
+    let q: str = quote(path)
+    match situation {
+        .Conflict => "edit markers, then run overgit resolve $q, or run overgit resolve --keep $q, overgit resolve --replace $q, or overgit resolve --take-upstream $q",
+        .Binary => "run overgit resolve --keep $q or overgit resolve --take-upstream $q (or --replace to ignore future upstream changes)",
+        .Deleted => "run overgit resolve --keep $q or overgit resolve --take-upstream $q",
+        .Collision => "run overgit resolve --adopt $q or overgit resolve --take-upstream $q (or --replace to ignore future upstream changes)",
+        .Whiteout => "run overgit resolve --keep $q, or inspect with overgit sync --inspect $q",
+    }
+}
+
+priv fn summarize_plan(
+    plan: Plan,
+    dry_run: bool,
+    mode: OutputMode,
+) -> (bool, bool) needs { overgit.format.ColorConfig, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Tty } fails { overgit.sys.OvergitError } {
+    let changed: bool = false
+    let missing: bool = false
+    for i in 0u64..plan.actions.len() {
+        let path: str = plan.actions[i].0.clone()
+        let label: str = match plan.actions[i].1 {
+            .None => continue,
+            .Missing => {
+                missing = true
+                if !dry_run && mode.emit_stderr() {
+                    overgit.format.eprintln_labeled(
+                        "",
+                        "warning:",
+                        .Warning,
+                        "missing ${quote(path)}; run overgit attach before syncing it",
+                    )
+                }
+                "missing"
+            },
+            _ => {
+                changed = true
+                "sync"
+            },
+        }
+        if dry_run && mode.emit_stdout() {
+            say(false, "$label\t${quote(path)}")?
+        }
+    }
+    (changed, missing)
+}
+
+priv fn apply_plans(
+    mut repo: overgit.repo.Repo,
+    move plan: Plan,
+    edit: IndexEdit,
+    force: bool,
+    mode: OutputMode,
+) -> u8 needs { overgit.format.ColorConfig, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty } fails { overgit.sys.OvergitError } {
+    let manifest: overgit.model.Manifest = repo.manifest()?
+    let layout_paths: Vec<str> = plan.work.keys_cloned()
+    let m_keys: Vec<str> = manifest.entries.keys_cloned()
+    for i in 0u64..m_keys.len() {
+        layout_paths.push(m_keys[i].clone())
+    }
+    let layout_repo: overgit.repo.Repo = repo.with_layout(layout_paths.view_of())
+    // Check dirty uncommitted content before writing sync state or touching disk.
+    for i in 0u64..plan.actions.len() {
+        let path: str = plan.actions[i].0.clone()
+        let check_unmerged_delete: bool = match plan.actions[i].1 {
+            .Hide => true,
+            .Drop => true,
+            .Update { value, .. } => value.is_none(),
+            _ => false,
+        }
+        if check_unmerged_delete && !force {
+            if plan.work.get_cloned(path) is .Some(.Some(current)) {
+                let base: Option<overgit.model.Snapshot> = layout_repo.indexed(path, false)?
+                if !layout_repo.is_clean_work(path, current, base, false)? {
+                    fail overgit.sys.err("uncommitted changes at ${quote(path)}; commit them or use --force to overwrite")
+                }
+            }
+        }
+    }
+    let Plan { work, actions } = move plan
+    let state: SyncState = original_state(mut layout_repo, move work)?
+    for i in 0u64..actions.len() {
+        if actions[i].1 is .Pending { pending, .. } {
+            state.pending.insert(actions[i].0.clone(), pending.clone())
+        }
+    }
+    save_state(layout_repo, state)?
+    apply_plans_inner(mut layout_repo, move actions, mut state, edit, force, mode)?
+}
+
+priv fn apply_plans_inner(
+    mut repo: overgit.repo.Repo,
+    move actions: Vec<(str, Action)>,
+    mut state: SyncState,
+    edit: IndexEdit,
+    force: bool,
+    mode: OutputMode,
+) -> u8 needs { overgit.format.ColorConfig, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty } fails { overgit.sys.OvergitError } {
+    let manifest: overgit.model.Manifest = repo.manifest()?
+    let update_manifest: bool = false
+    let hide_paths: Vec<str> = []
+    for i in 0u64..actions.len() {
+        match actions[i].1 {
+            .Hide => hide_paths.push(actions[i].0.clone()),
+            .Drop | .Update { .. } | .Pending { .. } => {
+                update_manifest = true
+            },
+            .None | .Missing => {},
+        }
+    }
+    repo.skip_many(hide_paths.view_of(), true)?
+    let synced_explicit: u64 = 0u64
+    for i in 0u64..actions.len() {
+        let path: str = actions[i].0.clone()
+        let before: Option<overgit.model.Snapshot> = match state.work.get_cloned(path) {
+            .Some(v) => v,
+            .None => .None,
+        }
+        match actions[i].1 {
+            .None | .Missing => {},
+            .Hide => {
+                if before.is_some() {
+                    let base: Option<overgit.model.Snapshot> = repo.indexed(path, false)?
+                    repo.replace_managed(manifest, path, .None, base, force)?
+                }
+                if mode.emit_stdout() {
+                    say(false, "hid ${quote(path)}")?
+                }
+            },
+            .Drop => {
+                let _ = manifest.entries.remove(path)
+                repo.unstage_path(path)?
+                repo.skip(path, false)?
+                repo.replace(path, .None, .None, force)?
+                synced_explicit += 1u64
+            },
+            .Update { entry, value } => {
+                repo.skip(path, true)?
+                match value {
+                    .Some(val) => {
+                        repo.stage(path, val)?
+                        repo.replace(path, .Some(val.clone()), before, force)?
+                    },
+                    .None => {
+                        repo.unstage_path(path)?
+                        repo.replace(path, .None, .None, force)?
+                    },
+                }
+                manifest.entries.insert(path.clone(), entry.clone())
+                synced_explicit += 1u64
+                if mode.emit_stdout() {
+                    say(false, "synced ${quote(path)}")?
+                }
+            },
+            .Pending { pending, markers } => {
+                repo.skip(path, true)?
+                if markers is .Some(m) {
+                    repo.replace(path, .Some(m.clone()), before, force)?
+                }
+                if mode.emit_stderr() {
+                    let action_hint: str = pending_hint(path, pending.situation)
+                    overgit.format.eprintln_labeled(
+                        "",
+                        "warning:",
+                        .Warning,
+                        "decision pending ${quote(path)}  $action_hint",
+                    )
+                }
+            },
+        }
+    }
+    if update_manifest {
+        repo.save_manifest(manifest)?
+        edit.publish()?
+    }
+    if state.pending.is_empty() {
+        finish(mut repo)?
+        if mode.is_base_auto() && mode.emit_stderr() && synced_explicit > 0u64 {
+            let noun: str = if synced_explicit == 1u64 { "path" } else { "paths" }
+            overgit.format.eprintln_labeled(
+                "",
+                "overgit:",
+                .Info,
+                "synced $synced_explicit owned $noun.",
+            )
+        }
+        0u8
+    } else {
+        let _ = overgit.repo.excludes(mut repo)?
+        state.completed = true
+        save_state(repo, state)?
+        3u8
+    }
+}
+
+priv fn preview_pending(
+    state: SyncState,
+    only: [str],
+    quiet: bool,
+) -> u8 needs { std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    let manifest: overgit.model.Manifest = try {
+        overgit.model.Manifest.parse(state.manifest.data.view_of())?
+    } catch {
+        e => fail overgit.repo.model_err(e),
+    }
+    let work_keys: Vec<str> = state.work.keys_cloned()
+    for i in 0u64..only.len() {
+        let path: str = only[i].clone()
+        let in_opaque: bool = if manifest.opaque.contains(path) {
+            for j in 0u64..work_keys.len() {
+                if manifest.opaque_directory(work_keys[j]) is .Some(dir) && dir == path {
+                    break true
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if !state.work.contains(path) && !in_opaque {
+            fail overgit.sys.err("path ${quote(path)} is outside the pending sync")
+        }
+    }
+    if !state.completed {
+        say(quiet, "sync was interrupted; run overgit sync --abort before retrying")?
+        return 4u8
+    }
+    let has_pending: bool = false
+    let pending_keys: Vec<str> = state.pending.keys_cloned()
+    for i in 0u64..pending_keys.len() {
+        let path: str = pending_keys[i].clone()
+        if selected(manifest, only, path) {
+            let q: str = quote(path)
+            say(quiet, "pending\t$q; run overgit sync --inspect $q, then overgit resolve or overgit sync --abort")?
+            has_pending = true
+        }
+    }
+    if has_pending { 4u8 } else { 0u8 }
+}
+
+priv fn run_with_mode(
+    mut repo: overgit.repo.Repo,
+    only: [str],
+    style: str,
+    dry_run: bool,
+    force: bool,
+    mode: OutputMode,
+) -> u8 needs { overgit.format.ColorConfig, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty } fails { overgit.sys.OvergitError } {
+    repo.assert_no_pull()?
+    if dry_run {
+        if read_state(mut repo)? is .Some(state) {
+            return preview_pending(state, only, !mode.emit_stdout())?
+        }
+    }
+    repo.assert_no_sync()?
+    if dry_run {
+        let plan: Plan = build_plan(mut repo, only, style)?
+        let (changed, missing): (bool, bool) = summarize_plan(plan, true, mode)?
+        return if changed || missing { 4u8 } else { 0u8 }
+    }
+    let index: str = repo.index_path(true)?
+    let result: Result<u8, overgit.sys.OvergitError> = {
+        let edit_res: Result<IndexEdit, overgit.sys.OvergitError> = try IndexEdit.new(index)
+        let edit: IndexEdit = match move edit_res {
+            .Ok(e) => e,
+            .Err(error) => {
+                let lock_path: str = overgit.sys.sibling_path(index, "index.lock")
+                if exists_follow_bool(lock_path) {
+                    let st: SyncState = original_state(
+                        mut repo,
+                        std.BTreeMap.new<str, Option<overgit.model.Snapshot>>(),
+                    )?
+                    st.unapplied = true
+                    save_state(repo, st)?
+                    fail overgit.sys.err("sync could not acquire the overlay index; run overgit sync --abort and retry: ${error.msg}")
+                }
+                fail error
+            },
+        }
+        defer IndexEdit.close(move edit)
+        let refs: overgit.git.RefTransaction = repo.hold_overlay_head()?
+        defer overgit.git.RefTransaction.abort(move refs)
+        let indexed_repo: overgit.repo.Repo = repo.with_overlay_index(edit.scratch)
+        try {
+            let plan: Plan = build_plan(mut indexed_repo, only, style)?
+            let (changed, missing): (bool, bool) = summarize_plan(plan, false, mode)?
+            if !changed {
+                if missing {
+                    .Ok(4u8)
+                } else {
+                    if mode.emit_stdout() {
+                        say(false, "already up to date")?
+                    }
+                    .Ok(0u8)
+                }
+            } else {
+                let code: u8 = apply_plans(mut indexed_repo, move plan, edit, force, mode)?
+                .Ok(if code == 0u8 && missing { 4u8 } else { code })
+            }
+        } catch {
+            e => .Err(e),
+        }
+    }
+    repo.invalidate_all()
+    match result {
+        .Ok(code) => code,
+        .Err(error) => {
+            if exists_follow_bool(repo.local("sync.json")) {
+                let rb: Result<u8, overgit.sys.OvergitError> = try abort_inner(mut repo, false, true)
+                match rb {
+                    .Ok(_) => fail overgit.sys.err("sync failed and was rolled back: ${error.msg}"),
+                    .Err(rollback) => fail overgit.sys.err("sync failed and rollback was incomplete (${rollback.msg}); run overgit sync --abort after removing the obstruction: ${error.msg}"),
+                }
+            }
+            fail error
+        },
+    }
+}
+
+// --- Abort / rollback ---
+
+priv fn abort_inner(
+    mut repo: overgit.repo.Repo,
+    announce: bool,
+    quiet: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    defer repo.invalidate_all()
+    repo.assert_no_pull()?
+    let .Some(state) = read_state(mut repo)? else {
+        fail overgit.sys.err("no sync is in progress")
+    }
+    if state.unapplied {
+        let state_path: str = repo.local("sync.json")
+        try {
+            std.sys.Fs.remove(state_path)?
+        } catch {
+            e => fail overgit.sys.io_err("cannot remove $state_path", e),
+        }
+        return 0u8
+    }
+    let manifest: overgit.model.Manifest = try {
+        overgit.model.Manifest.parse(state.manifest.data.view_of())?
+    } catch {
+        e => fail overgit.repo.model_err(e),
+    }
+    let layout_paths: Vec<str> = state.work.keys_cloned()
+    let m_keys: Vec<str> = manifest.entries.keys_cloned()
+    for i in 0u64..m_keys.len() {
+        layout_paths.push(m_keys[i].clone())
+    }
+    let layout_repo: overgit.repo.Repo = repo.with_layout(layout_paths.view_of())
+    let index: str = layout_repo.index_path(true)?
+    let index_guard: overgit.sys.GitIndexLock = overgit.sys.GitIndexLock.acquire(index)?
+    defer overgit.sys.GitIndexLock.release(move index_guard)
+    let refs: overgit.git.RefTransaction = layout_repo.hold_overlay_head()?
+    defer overgit.git.RefTransaction.abort(move refs)
+    check_checkout(state, layout_repo)?
+    let base_index: str = layout_repo.index_path(false)?
+    let base_guard: overgit.sys.GitIndexLock = overgit.sys.GitIndexLock.acquire(base_index)?
+    defer overgit.sys.GitIndexLock.release(move base_guard)
+
+    let current_flags: std.BTreeMap<str, overgit.git.IndexFlags> = base_flags(layout_repo, state.work)?
+    let cur_keys: Vec<str> = current_flags.keys_cloned()
+    for i in 0u64..cur_keys.len() {
+        let p: str = cur_keys[i].clone()
+        if !state.base_flags.contains(p) {
+            fail overgit.sys.err("base started tracking ${quote(p)} while sync was pending; resolve it before aborting")
+        }
+    }
+    restore_shared_index(mut layout_repo, state.shared_index)?
+    let _ = layout_repo.collect_overlay_snapshots(true)?
+    layout_repo.restore_objects(state.indexed)?
+    overgit.mutation.restore_checkout(
+        mut layout_repo,
+        index,
+        state.manifest,
+        state.index.data.view_of(),
+        state.work,
+        state.directories,
+    )?
+    let flag_updates: Vec<(str, overgit.git.IndexFlags)> = state.base_flags.entries_cloned()
+    layout_repo.set_base_flags(flag_updates.view_of(), .Some(base_index))?
+    finish(mut layout_repo)?
+    if announce {
+        say(quiet, "sync aborted")?
+    }
+    0u8
+}
+
+// --- Resolution logic ---
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == 12u8 || b == '\r'
+}
+
+priv fn starts_with_bytes(line: [u8], prefix: [u8]) -> bool {
+    if line.len() < prefix.len() {
+        return false
+    }
+    for i in 0u64..prefix.len() {
+        if line[i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn line_has_conflict_marker(line: [u8]) -> bool {
+    let hit: bool = starts_with_bytes(line, b"<<<<<<<")
+        || starts_with_bytes(line, b"=======")
+        || starts_with_bytes(line, b">>>>>>>")
+    hit && (line.len() == 7u64 || (line.len() > 7u64 && is_ascii_ws(line[7u64])))
+}
+
+priv fn markers_remain(data: [u8]) -> bool {
+    let start: u64 = 0u64
+    let n: u64 = data.len()
+    for i in 0u64..n {
+        if data[i] == '\n' {
+            if line_has_conflict_marker(data[start..i]) {
+                return true
+            }
+            start = i + 1u64
+        }
+    }
+    line_has_conflict_marker(data[start..n])
+}
+
+priv fn valid_decision(pending: Pending, decision: Option<str>) -> bool {
+    match decision {
+        .None => pending.situation is .Conflict,
+        .Some(d) => if d == "adopt" {
+            pending.situation is .Collision
+        } else if d == "keep" {
+            !(pending.situation is .Collision)
+        } else if d == "replace" || d == "take-upstream" || d == "drop" {
+            !(pending.situation is .Whiteout)
+        } else {
+            false
+        },
+    }
+}
+
+priv fn resolved(
+    mut repo: overgit.repo.Repo,
+    path: str,
+    pending: Pending,
+    decision: Option<str>,
+    force: bool,
+) -> (Option<overgit.model.Snapshot>, Option<Situation>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    match decision {
+        .None => {
+            let .Some(work) = repo.work(path)? else {
+                fail overgit.sys.err("resolved file is missing")
+            }
+            if !force && markers_remain(work.data.view_of()) {
+                fail overgit.sys.err("conflict markers remain at ${quote(path)}; edit them or use --force")
+            }
+            (.Some(move work), .None)
+        },
+        .Some(d) => if d == "keep" && (pending.situation is .Whiteout) {
+            (.None, .None)
+        } else if d == "keep" || d == "replace" {
+            (.Some(pending.ours.clone()), .None)
+        } else if d == "take-upstream" || d == "drop" {
+            (pending.upstream.clone(), .None)
+        } else if d == "adopt" {
+            let .Some(up) = pending.upstream else {
+                fail overgit.sys.err("collision has no upstream snapshot")
+            }
+            let empty_base: overgit.model.Snapshot = overgit.model.Snapshot {
+                mode: pending.ours.mode.clone(),
+                data: [],
+            }
+            match merge_snapshots(repo, empty_base, pending.ours, up, "merge")? {
+                .Clean { snap } => (.Some(move snap), .None),
+                .Conflict { snap } => (.Some(move snap), .Some(.Conflict)),
+                .Binary => (.Some(pending.ours.clone()), .Some(.Binary)),
+            }
+        } else {
+            fail overgit.sys.err("invalid resolve decision")
+        },
+    }
+}
+
+priv fn resolution_state(
+    mut repo: overgit.repo.Repo,
+    paths: [str],
+    decision: Option<str>,
+) -> SyncState needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let existing: Option<SyncState> = read_state(mut repo)?
+    let state: SyncState = match move existing {
+        .Some(st) => {
+            check_checkout(st, repo)?
+            st
+        },
+        .None => {
+            if decision.is_none() {
+                fail overgit.sys.err("no sync is in progress")
+            }
+            let plan: Plan = build_plan(mut repo, paths, "merge")?
+            let Plan { work, actions } = move plan
+            let st: SyncState = original_state(mut repo, move work)?
+            for i in 0u64..actions.len() {
+                let p: str = actions[i].0.clone()
+                let pend: Pending = match actions[i].1 {
+                    .Pending { pending, .. } => pending.clone(),
+                    .Update { entry, value } if (entry.kind is .Delete) && value.is_none() && decision == .Some("keep") => {
+                        let .Some(base) = entry.base else {
+                            fail overgit.sys.err("whiteout has no base snapshot")
+                        }
+                        Pending {
+                            situation: .Whiteout,
+                            ours: base.clone(),
+                            upstream: .Some(base.clone()),
+                        }
+                    },
+                    _ => fail overgit.sys.err("path ${quote(p)} does not need a decision"),
+                }
+                st.pending.insert(move p, move pend)
+            }
+            st
+        },
+    }
+    if !state.completed && exists_follow_bool(repo.local("sync.json")) {
+        fail overgit.sys.err("sync was interrupted before applying every path; run overgit sync --abort and retry")
+    }
+    state
+}
+
+priv fn report_still_pending(
+    quiet: bool,
+    path: str,
+    situation: Situation,
+) needs { std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    let shown: str = overgit.format.display_path(path)
+    match situation {
+        .Conflict => say(quiet, "conflict in $shown: edit conflict markers, then run overgit resolve $shown")?,
+        .Binary => say(quiet, "binary conflict in $shown: run overgit resolve --keep $shown or overgit resolve --take-upstream $shown")?,
+        _ => say(quiet, "still pending $shown")?,
+    }
+}
+
+priv fn format_path_list(paths: [str]) -> str {
+    let out: str = ""
+    for i in 0u64..paths.len() {
+        if i > 0u64 {
+            out.push(", ")
+        }
+        out.push(overgit.format.display_path(paths[i]))
+    }
+    out
+}
+
+priv fn resolved_entry(decision: Option<str>, pending: Pending) -> overgit.model.Entry {
+    if decision == .Some("replace") {
+        if pending.upstream.is_some() {
+            overgit.model.Entry.replace()
+        } else {
+            overgit.model.Entry.owned(.None)
+        }
+    } else {
+        let entry: overgit.model.Entry = overgit.model.Entry.owned(pending.upstream.clone())
+        if pending.situation is .Whiteout {
+            entry.kind = .Delete
+        }
+        entry
+    }
+}
+
+// --- Public API ---
+
+pub fn is_interrupted(repo: overgit.repo.Repo) -> bool needs { std.sys.Fs } {
+    let data: Vec<u8> = try {
+        std.sys.Fs.read(repo.local("sync.json"))?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let check: std.json.Cursor = std.json.Cursor.new(data.view_of())
+    let valid_doc: bool = try {
+        check.skip_value()?
+        check.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !valid_doc {
+        return false
+    }
+    let cur: std.json.Cursor = std.json.Cursor.new(data.view_of())
+    let completed: Option<bool> = try {
+        cur.opt_bool("completed")?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    completed is .Some(false)
+}
+
+pub fn pending_paths(
+    mut repo: overgit.repo.Repo,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    match read_state(mut repo)? {
+        .Some(state) => state.pending.keys_cloned(),
+        .None => [],
+    }
+}
+
+pub fn inspect(
+    mut repo: overgit.repo.Repo,
+    path: str,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    repo.assert_no_pull()?
+    let .Some(state) = read_state(mut repo)? else {
+        fail overgit.sys.err("no sync is in progress")
+    }
+    let .Some(pending) = state.pending.get_cloned(path) else {
+        fail overgit.sys.err("path ${quote(path)} is not pending")
+    }
+    let worktree: Option<overgit.model.Snapshot> = repo.work(path)?
+    let saved_overlay: Option<overgit.model.Snapshot> = repo.indexed(path, true)?
+
+    // Keys sorted alphabetically to match Rust `serde_json::json!` output.
+    let compact: std.bytes.Bytes = std.bytes.Bytes.new()
+    compact.push_str("{\"ours\":")
+    pending.ours.to_json_into(mut compact)
+    compact.push_str(",\"path\":")
+    std.json.push_str(mut compact, path)
+    compact.push_str(",\"saved_overlay\":")
+    push_opt_snap(mut compact, saved_overlay)
+    compact.push_str(",\"situation\":")
+    std.json.push_str(mut compact, pending.situation.as_str())
+    compact.push_str(",\"upstream\":")
+    push_opt_snap(mut compact, pending.upstream)
+    compact.push_str(",\"worktree\":")
+    push_opt_snap(mut compact, worktree)
+    compact.push_byte('}')
+
+    let pretty: std.bytes.Bytes = std.bytes.Bytes.new()
+    let fmt_ok: Result<(), std.json.Bad> = try std.json.format_pretty_into(
+        compact.view_of(),
+        std.json.PrettyOptions {},
+        mut pretty,
+    )
+    if fmt_ok is .Ok(()) {
+        pretty.push_byte('\n')
+        write_stdout(pretty.view_of())?
+    } else {
+        compact.push_byte('\n')
+        write_stdout(compact.view_of())?
+    }
+    0u8
+}
+
+pub fn abort(
+    mut repo: overgit.repo.Repo,
+    quiet: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    abort_inner(mut repo, true, quiet)?
+}
+
+pub fn run(
+    mut repo: overgit.repo.Repo,
+    dry_run: bool,
+    abort: bool,
+    inspect_path: Option<str>,
+    force: bool,
+    only: Vec<str>,
+    style: overgit.cli.SyncStyle,
+    quiet: bool,
+) -> u8 needs { overgit.format.ColorConfig, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty } fails { overgit.sys.OvergitError } {
+    repo.assert_attached()?
+    repo.assert_no_pull()?
+    if inspect_path is .Some(raw_path) {
+        let rel: str = repo.path(raw_path)?
+        return inspect(mut repo, rel)?
+    }
+    if abort {
+        return abort_inner(mut repo, true, quiet)?
+    }
+    let only_paths: Vec<str> = repo.paths(only.view_of())?
+    run_with_mode(
+        mut repo,
+        only_paths.view_of(),
+        style.as_str(),
+        dry_run,
+        force,
+        .Normal { quiet },
+    )?
+}
+
+pub fn run_auto(
+    mut repo: overgit.repo.Repo,
+    quiet: bool,
+) -> u8 needs { overgit.format.ColorConfig, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty } fails { overgit.sys.OvergitError } {
+    run_with_mode(
+        mut repo,
+        [],
+        "merge",
+        false,
+        false,
+        .BaseAuto { quiet },
+    )?
+}
+
+pub fn resolve(
+    mut repo: overgit.repo.Repo,
+    decision: Option<overgit.cli.ResolveDecision>,
+    force: bool,
+    paths: Vec<str>,
+    quiet: bool,
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    repo.assert_attached()?
+    repo.assert_no_pull()?
+    let rel_paths: Vec<str> = repo.paths(paths.view_of())?
+    if rel_paths.is_empty() {
+        fail overgit.sys.err("resolve needs at least one path")
+    }
+    let decision_str: Option<str> = match decision {
+        .Some(d) => .Some(d.as_str()),
+        .None => .None,
+    }
+    let index_path: str = repo.index_path(true)?
+    let edit: IndexEdit = IndexEdit.new(index_path)?
+    defer IndexEdit.close(move edit)
+    defer repo.invalidate_all()
+    let indexed_repo: overgit.repo.Repo = repo.with_overlay_index(edit.scratch)
+    let refs: overgit.git.RefTransaction = indexed_repo.hold_overlay_head()?
+    defer overgit.git.RefTransaction.abort(move refs)
+
+    let state: SyncState = resolution_state(mut indexed_repo, rel_paths.view_of(), decision_str)?
+    state.completed = true
+    let is_drop: bool = decision_str == .Some("drop") || decision_str == .Some("take-upstream")
+    let values: std.BTreeMap<str, (Option<overgit.model.Snapshot>, Option<Situation>)> =
+        std.BTreeMap.new<str, (Option<overgit.model.Snapshot>, Option<Situation>)>()
+    for i in 0u64..rel_paths.len() {
+        let path: str = rel_paths[i].clone()
+        let .Some(pending) = state.pending.get_cloned(path) else {
+            fail overgit.sys.err("path ${quote(path)} is not waiting for resolution")
+        }
+        if !valid_decision(pending, decision_str) {
+            fail overgit.sys.err("invalid decision for ${quote(path)}; use the choices reported by sync")
+        }
+        if indexed_repo.tree_snapshot(path, false)? != pending.upstream {
+            fail overgit.sys.err("base HEAD changed at ${quote(path)} since sync; abort and retry the sync")
+        }
+        indexed_repo.assert_base_unstaged(path)?
+        if !is_drop && pending.upstream.is_none() {
+            if path.contains("\n") || path.ends_with("\r") {
+                fail overgit.sys.err("added path cannot be represented in Git exclude at ${quote(path)}")
+            }
+        }
+        let outcome: (Option<overgit.model.Snapshot>, Option<Situation>) =
+            resolved(mut indexed_repo, path, pending, decision_str, force)?
+        values.insert(move path, move outcome)
+    }
+    save_state(indexed_repo, state)?
+    let manifest: overgit.model.Manifest = indexed_repo.manifest()?
+    let resolved_clean: Vec<str> = []
+    let value_entries: Vec<(str, (Option<overgit.model.Snapshot>, Option<Situation>))> = values.entries_cloned()
+    for i in 0u64..value_entries.len() {
+        let (path, (val_init, remaining)): (str, (Option<overgit.model.Snapshot>, Option<Situation>)) =
+            value_entries[i].clone()
+        let .Some(pending) = state.pending.remove(path) else {
+            fail overgit.sys.err("resolution disappeared")
+        }
+        let hidden: bool = is_drop && manifest.is_masked(path)
+        let value: Option<overgit.model.Snapshot> = if hidden { .None } else { val_init }
+        if is_drop {
+            let _ = manifest.entries.remove(path)
+            indexed_repo.unstage_path(path)?
+            indexed_repo.skip(path, hidden)?
+        } else {
+            manifest.entries.insert(path.clone(), resolved_entry(decision_str, pending))
+            if value is .Some(v) {
+                indexed_repo.stage(path, v)?
+            }
+            indexed_repo.skip(path, true)?
+        }
+        indexed_repo.replace(path, value, .None, true)?
+        if hidden {
+            indexed_repo.prune_masked(manifest, path)?
+        }
+        if remaining is .Some(sit) {
+            report_still_pending(quiet, path, sit)?
+            pending.situation = sit
+            state.pending.insert(path.clone(), move pending)
+        } else {
+            resolved_clean.push(path.clone())
+        }
+        indexed_repo.save_manifest(manifest)?
+        edit.publish()?
+        save_state(indexed_repo, state)?
+    }
+    let _ = overgit.repo.excludes(mut indexed_repo)?
+    if state.pending.is_empty() {
+        finish(mut indexed_repo)?
+        say(quiet, "resolved ${format_path_list(resolved_clean.view_of())}; sync complete")?
+        0u8
+    } else {
+        if !resolved_clean.is_empty() {
+            let rem: u64 = state.pending.len()
+            let noun: str = if rem == 1u64 { "pending path" } else { "pending paths" }
+            say(quiet, "resolved ${format_path_list(resolved_clean.view_of())} ($rem $noun remaining)")?
+        }
+        3u8
+    }
+}
+
+// --- Inline unit tests ---
+
+test "sync: state v2 JSON round-trip and deny_unknown_fields" {
+    let indexed: std.BTreeMap<str, overgit.model.Snapshot> = std.BTreeMap.new<str, overgit.model.Snapshot>()
+    indexed.insert("z.txt", overgit.model.Snapshot.regular(b"z\n"))
+    indexed.insert("a.txt", overgit.model.Snapshot.regular(b"a\n"))
+
+    let work: std.BTreeMap<str, Option<overgit.model.Snapshot>> = std.BTreeMap.new<str, Option<overgit.model.Snapshot>>()
+    work.insert("b.txt", .None)
+    work.insert("a.txt", .Some(overgit.model.Snapshot.regular(b"ours\n")))
+
+    let dirs: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+    dirs.insert("sub", true)
+
+    let flags: std.BTreeMap<str, overgit.git.IndexFlags> = std.BTreeMap.new<str, overgit.git.IndexFlags>()
+    flags.insert("a.txt", overgit.git.IndexFlags { skip: true, assume: false })
+
+    let pending: std.BTreeMap<str, Pending> = std.BTreeMap.new<str, Pending>()
+    pending.insert(
+        "a.txt",
+        Pending {
+            situation: .Conflict,
+            ours: overgit.model.Snapshot.regular(b"ours\n"),
+            upstream: .Some(overgit.model.Snapshot.regular(b"theirs\n")),
+        },
+    )
+
+    let state: SyncState = SyncState {
+        version: 2u32,
+        checkout: .Some(Checkout {
+            head: .Some("0123456789abcdef0123456789abcdef01234567"),
+            reference: "refs/heads/main",
+        }),
+        completed: true,
+        unapplied: false,
+        manifest: overgit.model.Snapshot.regular(overgit.model.Manifest.default().to_json_bytes()),
+        index: overgit.model.Snapshot.regular(b"DIRC"),
+        indexed,
+        shared_index: .Some(SharedIndex {
+            name: "sharedindex.0123456789abcdef0123456789abcdef01234567",
+            snapshot: overgit.model.Snapshot.regular(b"SI"),
+        }),
+        work,
+        directories: dirs,
+        base_flags: flags,
+        pending,
+    }
+
+    let bytes: Vec<u8> = state.to_json_pretty_bytes()
+    let text: str = std.text.from_utf8_slice(bytes.view_of())?
+    // `unapplied: false` must be omitted (skip_serializing_if = Not::not).
+    assert(!text.contains("\"unapplied\""))
+    // Sorted keys inside maps (`a.txt` before `z.txt`).
+    assert(text.find("\"a.txt\"")? < text.find("\"z.txt\"")?)
+    assert(text.contains("\"situation\": \"conflict\""))
+
+    let decoded: SyncState = SyncState.parse(bytes.view_of())?
+    assert(decoded == state)
+
+    // `unapplied: true` is serialized when set.
+    let unapplied_state: SyncState = decoded
+    unapplied_state.unapplied = true
+    unapplied_state.directories.clear()
+    let unapplied_bytes: Vec<u8> = unapplied_state.to_json_pretty_bytes()
+    let unapplied_text: str = std.text.from_utf8_slice(unapplied_bytes.view_of())?
+    assert(unapplied_text.contains("\"unapplied\": true"))
+    assert(!unapplied_text.contains("\"directories\""))
+    assert(SyncState.parse(unapplied_bytes.view_of())? == unapplied_state)
+
+    // Unknown top-level field rejected (`deny_unknown_fields`).
+    let bad_top: str = text.replace("\"version\": 2,", "\"version\": 2, \"bogus\": 1,")
+    let bad_top_bytes: Vec<u8> = std.bytes.of_str(bad_top)
+    let r1: Result<SyncState, overgit.sys.OvergitError> = try SyncState.parse(bad_top_bytes.view_of())
+    assert(r1.is_err())
+
+    // Unknown pending field rejected (`deny_unknown_fields`).
+    let bad_pend: str = text.replace("\"situation\": \"conflict\",", "\"situation\": \"conflict\", \"extra\": true,")
+    let bad_pend_bytes: Vec<u8> = std.bytes.of_str(bad_pend)
+    let r2: Result<SyncState, overgit.sys.OvergitError> = try SyncState.parse(bad_pend_bytes.view_of())
+    assert(r2.is_err())
+
+    // Unknown base_flags field rejected (`deny_unknown_fields`).
+    let bad_flags: str = text.replace("\"skip\": true,", "\"skip\": true, \"other\": false,")
+    let bad_flags_bytes: Vec<u8> = std.bytes.of_str(bad_flags)
+    let r3: Result<SyncState, overgit.sys.OvergitError> = try SyncState.parse(bad_flags_bytes.view_of())
+    assert(r3.is_err())
+}
+
+test "sync: markers_remain, valid_decision, and resolved_entry rules" {
+    assert(markers_remain(b"<<<<<<< overlay\na\n=======\nb\n>>>>>>> base\n"))
+    assert(markers_remain(b"ok\n=======\n"))
+    assert(markers_remain(b"<<<<<<<\tfoo"))
+    assert(markers_remain(b">>>>>>>\r\n"))
+    assert(!markers_remain(b"<<<<<<<< not a marker\n"))
+    assert(!markers_remain(b"=======extra\n"))
+    assert(!markers_remain(b"clean text\n"))
+
+    let conflict: Pending = Pending {
+        situation: .Conflict,
+        ours: overgit.model.Snapshot.regular(b"ours"),
+        upstream: .Some(overgit.model.Snapshot.regular(b"theirs")),
+    }
+    assert(valid_decision(conflict, .None))
+    assert(valid_decision(conflict, .Some("keep")))
+    assert(valid_decision(conflict, .Some("replace")))
+    assert(valid_decision(conflict, .Some("take-upstream")))
+    assert(valid_decision(conflict, .Some("drop")))
+    assert(!valid_decision(conflict, .Some("adopt")))
+
+    let collision: Pending = Pending {
+        situation: .Collision,
+        ours: overgit.model.Snapshot.regular(b"ours"),
+        upstream: .Some(overgit.model.Snapshot.regular(b"theirs")),
+    }
+    assert(!valid_decision(collision, .None))
+    assert(valid_decision(collision, .Some("adopt")))
+    assert(!valid_decision(collision, .Some("keep")))
+    assert(valid_decision(collision, .Some("replace")))
+    assert(valid_decision(collision, .Some("take-upstream")))
+
+    let whiteout: Pending = Pending {
+        situation: .Whiteout,
+        ours: overgit.model.Snapshot.regular(b"base"),
+        upstream: .Some(overgit.model.Snapshot.regular(b"base")),
+    }
+    assert(!valid_decision(whiteout, .None))
+    assert(valid_decision(whiteout, .Some("keep")))
+    assert(!valid_decision(whiteout, .Some("replace")))
+    assert(!valid_decision(whiteout, .Some("take-upstream")))
+    assert(!valid_decision(whiteout, .Some("drop")))
+    assert(!valid_decision(whiteout, .Some("adopt")))
+
+    let deleted: Pending = Pending {
+        situation: .Deleted,
+        ours: overgit.model.Snapshot.regular(b"ours"),
+        upstream: .None,
+    }
+    assert(!valid_decision(deleted, .None))
+    assert(valid_decision(deleted, .Some("keep")))
+    assert(valid_decision(deleted, .Some("replace")))
+    assert(valid_decision(deleted, .Some("take-upstream")))
+
+    // resolved_entry: replace with upstream -> Replace; replace without upstream -> Add.
+    assert(resolved_entry(.Some("replace"), conflict).kind is .Replace)
+    assert(resolved_entry(.Some("replace"), conflict).base.is_none())
+    assert(resolved_entry(.Some("replace"), deleted).kind is .Add)
+    assert(resolved_entry(.Some("replace"), deleted).base.is_none())
+    assert(resolved_entry(.Some("keep"), whiteout).kind is .Delete)
+    assert(resolved_entry(.Some("keep"), whiteout).base.is_some())
+    assert(resolved_entry(.None, conflict).kind is .Override)
+    assert(resolved_entry(.None, conflict).base == conflict.upstream)
+}
+
+test "sync: end-to-end 3-way merge, conflict inspect, abort, and resolve" {
+    provide { overgit.format.ColorConfig.Fixed(.Never), std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("overgit-sync-e2e-")?
+        defer dir.close_quiet()
+        let root: str = dir.path()
+
+        // Initialize base repo with `app.txt`.
+        let _ = overgit.git.run(root, ["init", "-b", "main"])?
+        let _ = overgit.git.run(root, ["config", "user.name", "Test"])?
+        let _ = overgit.git.run(root, ["config", "user.email", "test@example.com"])?
+        std.sys.Fs.write_atomic(overgit.repo.path_join(root, "app.txt"), b"line1\nline2\nline3\n")?
+        let _ = overgit.git.run(root, ["add", "app.txt"])?
+        let _ = overgit.git.run(root, ["commit", "-m", "base init"])?
+
+        // Initialize overlay owning `app.txt` as Override.
+        let repo: overgit.repo.Repo = overgit.repo.Repo.discover(root)?
+        std.sys.Fs.make_dir_all(repo.overlay_dir())?
+        let init_cmd: overgit.git.GitCmd = repo.overlay_cmd()
+        init_cmd.args(["init", "--initial-branch", "main"])
+        let _ = init_cmd.run_checked()?
+        let _ = repo.overlay(["config", "core.bare", "false"])?
+        let _ = repo.overlay(["config", "core.worktree", "../.."])?
+        let _ = repo.overlay(["config", "status.showUntrackedFiles", "no"])?
+        let _ = repo.overlay(["config", "user.name", "Test"])?
+        let _ = repo.overlay(["config", "user.email", "test@example.com"])?
+
+        let manifest: overgit.model.Manifest = overgit.model.Manifest.default()
+        let fork_snap: overgit.model.Snapshot = overgit.model.Snapshot.regular(b"line1\nline2\nline3\n")
+        manifest.entries.insert("app.txt", overgit.model.Entry.owned(.Some(fork_snap)))
+        repo.save_manifest(manifest)?
+        let ours_snap: overgit.model.Snapshot = overgit.model.Snapshot.regular(b"line1-ours\nline2\nline3\n")
+        std.sys.Fs.write_atomic(overgit.repo.path_join(root, "app.txt"), ours_snap.data.view_of())?
+        repo.stage("app.txt", ours_snap)?
+        repo.skip("app.txt", true)?
+        let _ = overgit.repo.excludes(mut repo)?
+        let _ = repo.overlay(["commit", "-m", "overlay init"])?
+
+        // Advance base HEAD on non-overlapping line3 -> clean 3-way merge.
+        let base_v2: Vec<u8> = b"line1\nline2\nline3-upstream\n"
+        let base_blob_cmd: overgit.git.GitCmd = repo.base_cmd()
+        base_blob_cmd.args(["hash-object", "-w", "--stdin"])
+        base_blob_cmd.stdin_bytes(base_v2.view_of())
+        let blob_oid: str = overgit.git.text(base_blob_cmd.run_checked()?)?
+        let _ = repo.base(["update-index", "--cacheinfo", "100644,$blob_oid,app.txt"])?
+        let tree_oid: str = overgit.git.text(repo.base(["write-tree"])?)?
+        let parent_oid: str = overgit.git.text(repo.base(["rev-parse", "HEAD"])?)?
+        let commit_cmd: overgit.git.GitCmd = repo.base_cmd()
+        commit_cmd.args(["commit-tree", tree_oid, "-p", parent_oid, "-m", "base v2"])
+        let commit_oid: str = overgit.git.text(commit_cmd.run_checked()?)?
+        let _ = repo.base(["update-ref", "HEAD", commit_oid])?
+        repo.invalidate_all()
+
+        // Dry-run returns exit 4.
+        let dry_code: u8 = run(mut repo, true, false, .None, false, [], .Merge, false)?
+        assert(dry_code == 4u8)
+
+        // Clean sync merges line1-ours + line3-upstream and returns exit 0.
+        let clean_code: u8 = run(mut repo, false, false, .None, false, [], .Merge, false)?
+        assert(clean_code == 0u8)
+        let merged: Vec<u8> = std.sys.Fs.read(overgit.repo.path_join(root, "app.txt"))?
+        assert(merged.view_of() == b"line1-ours\nline2\nline3-upstream\n")
+        assert(!is_interrupted(repo))
+        assert(pending_paths(mut repo)?.is_empty())
+
+        // Now create a conflict on line1.
+        let base_v3: Vec<u8> = b"line1-theirs\nline2\nline3-upstream\n"
+        let b3_cmd: overgit.git.GitCmd = repo.base_cmd()
+        b3_cmd.args(["hash-object", "-w", "--stdin"])
+        b3_cmd.stdin_bytes(base_v3.view_of())
+        let b3_oid: str = overgit.git.text(b3_cmd.run_checked()?)?
+        let _ = repo.base(["update-index", "--cacheinfo", "100644,$b3_oid,app.txt"])?
+        let t3_oid: str = overgit.git.text(repo.base(["write-tree"])?)?
+        let p3_oid: str = overgit.git.text(repo.base(["rev-parse", "HEAD"])?)?
+        let c3_cmd: overgit.git.GitCmd = repo.base_cmd()
+        c3_cmd.args(["commit-tree", t3_oid, "-p", p3_oid, "-m", "base v3"])
+        let c3_oid: str = overgit.git.text(c3_cmd.run_checked()?)?
+        let _ = repo.base(["update-ref", "HEAD", c3_oid])?
+        repo.invalidate_all()
+
+        // Sync detects conflict -> exit 3, conflict markers written, pending_paths = ["app.txt"].
+        let conflict_code: u8 = run(mut repo, false, false, .None, false, [], .Diff3, false)?
+        assert(conflict_code == 3u8)
+        assert(!is_interrupted(repo))
+        let pending: Vec<str> = pending_paths(mut repo)?
+        assert(pending.len() == 1u64 && pending[0u64] == "app.txt")
+        let conflicted_bytes: Vec<u8> = std.sys.Fs.read(overgit.repo.path_join(root, "app.txt"))?
+        assert(markers_remain(conflicted_bytes.view_of()))
+
+        // Inspect emits JSON with expected fields.
+        std.sys.Stdio.Capture.clear_stdout()
+        let inspect_code: u8 = run(mut repo, false, false, .Some("app.txt"), false, [], .Merge, false)?
+        assert(inspect_code == 0u8)
+        let inspected: str = std.sys.Stdio.Capture.stdout_text()?
+        assert(inspected.contains("\"path\": \"app.txt\""))
+        assert(inspected.contains("\"situation\": \"conflict\""))
+        assert(inspected.contains("\"saved_overlay\""))
+
+        // Abort restores pre-sync working content and clears sync.json.
+        let abort_code: u8 = run(mut repo, false, true, .None, false, [], .Merge, false)?
+        assert(abort_code == 0u8)
+        assert(pending_paths(mut repo)?.is_empty())
+        let restored: Vec<u8> = std.sys.Fs.read(overgit.repo.path_join(root, "app.txt"))?
+        assert(restored.view_of() == b"line1-ours\nline2\nline3-upstream\n")
+
+        // Re-run conflict sync and resolve with --keep -> exit 0, sync.json removed.
+        let conflict_code2: u8 = run(mut repo, false, false, .None, false, [], .Merge, false)?
+        assert(conflict_code2 == 3u8)
+        let res_code: u8 = resolve(mut repo, .Some(.Keep), false, ["app.txt"], false)?
+        assert(res_code == 0u8)
+        assert(pending_paths(mut repo)?.is_empty())
+        let kept: Vec<u8> = std.sys.Fs.read(overgit.repo.path_join(root, "app.txt"))?
+        assert(kept.view_of() == b"line1-ours\nline2\nline3-upstream\n")
+    }
+}

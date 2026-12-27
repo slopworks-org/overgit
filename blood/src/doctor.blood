@@ -1,0 +1,2250 @@
+namespace overgit.doctor
+
+// Repository health diagnostics, automatic safe repairs (`--fix`), manifest
+// reconstruction (`--rebuild`), legacy `.overgit/.git` -> `.overgit/gitdir`
+// migration, porcelain JSON output, and human/verbose report rendering.
+// Port of `src/doctor.rs`.
+
+priv fn quote(s: str) -> str {
+    overgit.format.debug_quote(s)
+}
+
+priv fn write_stdout(bytes: [u8]) needs { std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    try {
+        std.sys.Stdio.write_out(bytes)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot write stdout", e),
+    }
+}
+
+priv fn exists_follow_bool(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        overgit.sys.exists_follow(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let ab: [u8] = a
+    let bb: [u8] = b
+    for i in 0u64..ab.len() {
+        if std.text.ascii_lower(ab[i]) != std.text.ascii_lower(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn str_to_bytes(s: str) -> Vec<u8> {
+    std.bytes.of_str(s)
+}
+
+priv fn has_code(problems: [overgit.doctor_findings.Problem], code: str) -> bool {
+    for i in 0u64..problems.len() {
+        if problems[i].code == code {
+            return true
+        }
+    }
+    false
+}
+
+priv fn has_fixable_code(problems: [overgit.doctor_findings.Problem], code: str) -> bool {
+    for i in 0u64..problems.len() {
+        if problems[i].code == code && problems[i].fixable {
+            return true
+        }
+    }
+    false
+}
+
+priv fn any_fixable(problems: [overgit.doctor_findings.Problem]) -> bool {
+    for i in 0u64..problems.len() {
+        if problems[i].fixable {
+            return true
+        }
+    }
+    false
+}
+
+priv fn any_warning(problems: [overgit.doctor_findings.Problem]) -> bool {
+    for i in 0u64..problems.len() {
+        if problems[i].severity is .Warning {
+            return true
+        }
+    }
+    false
+}
+
+priv struct FixActions {
+    recovered_mutation: bool,
+    migrated_legacy: bool,
+    pruned_worktrees: Vec<str>,
+    refreshed_hooks: bool,
+}
+
+priv fn FixActions.default() -> FixActions {
+    FixActions {
+        recovered_mutation: false,
+        migrated_legacy: false,
+        pruned_worktrees: [],
+        refreshed_hooks: false,
+    }
+}
+
+@derive(Copy, Eq)
+priv enum MutationOutcome {
+    Ran {
+        has_valid_manifest_candidate: bool,
+        indexed_manifest_repair: Option<bool>,
+    },
+    Skipped {
+        can_mutate: bool,
+        has_valid_manifest_candidate: bool,
+    },
+}
+
+priv struct FixReport {
+    fixed: Vec<str>,
+    skipped: Vec<str>,
+}
+
+priv fn FixReport.default() -> FixReport {
+    FixReport {
+        fixed: [],
+        skipped: [],
+    }
+}
+
+priv struct ResolvedGroup {
+    code: str,
+    count: u64,
+    first_path: Option<str>,
+    all_have_paths: bool,
+}
+
+pub fn run(
+    mut repo: overgit.repo.Repo,
+    fix: bool,
+    rebuild: bool,
+    porcelain: bool,
+    verbose: bool,
+    quiet: bool,
+) -> u8 needs { overgit.format.ColorConfig, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty } fails { overgit.sys.OvergitError } {
+    let (problems, fix_report): (Vec<overgit.doctor_findings.Problem>, Option<FixReport>) = if fix {
+        let (probs, report): (Vec<overgit.doctor_findings.Problem>, FixReport) = run_fix(mut repo, rebuild)?
+        (probs, .Some(report))
+    } else {
+        (diagnose(mut repo)?, .None)
+    }
+    if porcelain {
+        let json: str = overgit.doctor_findings.problems_to_json_pretty(problems.view_of())
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(json.len() + 1u64)
+        out.push_str(json)
+        out.push_byte('\n')
+        write_stdout(out.view_of())?
+    } else if !quiet {
+        let out: std.bytes.Bytes = std.bytes.Bytes.new()
+        let cfg: overgit.format.RenderConfig = overgit.format.RenderConfig.stdout()
+        render_human_with(mut out, problems.view_of(), fix_report, verbose, cfg)
+        write_stdout(out.view_of())?
+    }
+    if any_warning(problems.view_of()) {
+        4u8
+    } else {
+        0u8
+    }
+}
+
+priv fn has_valid_manifest_candidate_live(
+    mut repo: overgit.repo.Repo,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let indexed_opt: Option<overgit.model.Snapshot> = repo.indexed(overgit.model.MANIFEST, true)?
+    let head_opt: Option<overgit.model.Snapshot> = repo.tree_snapshot(overgit.model.MANIFEST, true)?
+    if indexed_opt is .Some(v) {
+        if (try v.manifest("manifest")).is_ok() {
+            return true
+        }
+    }
+    if head_opt is .Some(v) {
+        if (try v.manifest("manifest")).is_ok() {
+            return true
+        }
+    }
+    false
+}
+
+priv fn run_fix(
+    mut repo: overgit.repo.Repo,
+    rebuild: bool,
+) -> (Vec<overgit.doctor_findings.Problem>, FixReport) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    let actions: FixActions = FixActions.default()
+    let broken_ext: bool = repo.is_broken_external_worktree()?
+    let can_recover: bool = !broken_ext
+        && (try repo.require_overlay()).is_ok()
+        && (try repo.assert_idle()).is_ok()
+    if can_recover && overgit.mutation.pending(repo) {
+        try {
+            overgit.mutation.recover(mut repo)?
+        } catch {
+            e => fail overgit.sys.err_code(
+                "cannot recover interrupted local mutation; original snapshots remain in mutation.json: ${e.msg}",
+                e.code,
+            ),
+        }
+        actions.recovered_mutation = true
+    }
+    let initial: Vec<overgit.doctor_findings.Problem> = diagnose(mut repo)?
+    let no_sync: bool = !exists_follow_bool(repo.local("sync.json"))
+    let no_pull: bool = match (try overgit.pull.state_summary(mut repo)) {
+        .Ok(.None) => true,
+        _ => false,
+    }
+    let can_mutate: bool = can_recover && no_sync && no_pull
+    let mutation_ran: bool = false
+    let has_valid_manifest_candidate: bool = false
+    let indexed_manifest_repair: Option<bool> = .None
+    if can_mutate {
+        actions.migrated_legacy = has_fixable_code(initial.view_of(), "legacy-overlay-gitdir")
+        actions.refreshed_hooks = has_fixable_code(initial.view_of(), "stale-managed-hooks")
+        if !rebuild && has_code(initial.view_of(), "manifest-invalid") {
+            has_valid_manifest_candidate = has_valid_manifest_candidate_live(mut repo)?
+        }
+        let no_manifest_or_index_issue: bool = !has_code(initial.view_of(), "manifest-invalid")
+            && !has_code(initial.view_of(), "manifest-untracked")
+            && !has_code(initial.view_of(), "overlay-index-invalid")
+        let invalid_indexed_manifest: bool = if no_manifest_or_index_issue {
+            match repo.indexed(overgit.model.MANIFEST, true)? {
+                .Some(v) => (try v.manifest("manifest")).is_err(),
+                .None => false,
+            }
+        } else {
+            false
+        }
+        let actionable: bool = for i in 0u64..initial.len() {
+            if is_actionable_in_mutation(initial[i], rebuild, has_valid_manifest_candidate) {
+                break true
+            }
+        } else {
+            false
+        }
+        mutation_ran = invalid_indexed_manifest || actionable
+        if actions.migrated_legacy {
+            actions.pruned_worktrees = migrate_legacy_overlay(mut repo)?
+        }
+        if actions.refreshed_hooks {
+            let _ = overgit.bootstrap.refresh_managed_hooks(mut repo)?
+        }
+        if mutation_ran {
+            run_mutation_repair(mut repo, rebuild)?
+            if invalid_indexed_manifest {
+                let repaired: bool = match repo.indexed(overgit.model.MANIFEST, true)? {
+                    .Some(v) => (try v.manifest("manifest")).is_ok(),
+                    .None => false,
+                }
+                indexed_manifest_repair = .Some(repaired)
+            }
+        }
+    }
+    let mutation_outcome: MutationOutcome = if mutation_ran {
+        .Ran {
+            has_valid_manifest_candidate,
+            indexed_manifest_repair,
+        }
+    } else {
+        .Skipped {
+            can_mutate,
+            has_valid_manifest_candidate,
+        }
+    }
+    let did_run_fix: bool = actions.migrated_legacy || actions.refreshed_hooks || mutation_ran
+    if did_run_fix {
+        let problems: Vec<overgit.doctor_findings.Problem> = diagnose(mut repo)?
+        let report: FixReport = build_fix_report(
+            initial.view_of(),
+            problems.view_of(),
+            actions,
+            mutation_outcome,
+            rebuild,
+        )
+        (problems, report)
+    } else {
+        let report: FixReport = build_fix_report(
+            initial.view_of(),
+            initial.view_of(),
+            actions,
+            mutation_outcome,
+            rebuild,
+        )
+        (initial, report)
+    }
+}
+
+priv fn run_mutation_repair(
+    mut repo: overgit.repo.Repo,
+    rebuild: bool,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    let paths_set: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    {
+        let cache: overgit.inspection.ReadCache = overgit.inspection.ReadCache.new()
+        defer overgit.inspection.ReadCache.close(move cache)
+        let idx: std.BTreeMap<str, overgit.repo.IndexEntry> = cache.index(mut repo, true)?
+        let idx_keys: Vec<str> = idx.keys_cloned()
+        for i in 0u64..idx_keys.len() {
+            if idx_keys[i] != overgit.model.MANIFEST {
+                let _ = paths_set.insert(idx_keys[i].clone())
+            }
+        }
+        let dummy: Vec<overgit.doctor_findings.Problem> = []
+        if load_manifest(mut cache, mut repo, rebuild, mut dummy)? is .Some(manifest) {
+            let managed: std.BTreeMap<str, overgit.model.Kind> = repo.managed_files(manifest)?
+            let managed_keys: Vec<str> = managed.keys_cloned()
+            for i in 0u64..managed_keys.len() {
+                let _ = paths_set.insert(managed_keys[i].clone())
+            }
+        }
+    }
+    let all_paths: Vec<str> = paths_set.to_vec_cloned()
+    let layout_repo: overgit.repo.Repo = repo.with_layout(all_paths.view_of())
+    let journal_paths: Vec<str> = []
+    for i in 0u64..all_paths.len() {
+        if (try overgit.model.validate_path(all_paths[i])).is_ok()
+            && (try layout_repo.work(all_paths[i])).is_ok()
+        {
+            journal_paths.push(all_paths[i].clone())
+        }
+    }
+    let _ = overgit.mutation.run(mut layout_repo, journal_paths.view_of(), { mut r =>
+        try examine(mut r, true, rebuild)
+    })?
+    repo.invalidate_all()
+}
+
+priv fn is_actionable_in_mutation(
+    finding: overgit.doctor_findings.Problem,
+    rebuild: bool,
+    has_valid_manifest_candidate: bool,
+) -> bool {
+    let c: str = finding.code
+    if c == "manifest-invalid" {
+        rebuild || has_valid_manifest_candidate
+    } else if c == "orphan-overlay-file" {
+        rebuild
+    } else if c == "manifest-untracked"
+        || c == "overlay-worktree-invalid"
+        || c == "overlay-config-drift"
+        || c == "overlay-exclude-drift"
+        || c == "overlay-content-missing"
+        || c == "base-exclude-drift"
+    {
+        true
+    } else if c == "opaque-file-visible"
+        || c == "pattern-file-visible"
+        || c == "whiteout-tracked"
+        || c == "worktree-drift"
+        || c == "assume-unchanged"
+        || c == "owned-skip-missing"
+    {
+        finding.fixable
+    } else {
+        false
+    }
+}
+
+priv fn build_fix_report(
+    initial: [overgit.doctor_findings.Problem],
+    final_problems: [overgit.doctor_findings.Problem],
+    actions: FixActions,
+    mutation: MutationOutcome,
+    rebuild: bool,
+) -> FixReport {
+    let report: FixReport = FixReport.default()
+    if actions.recovered_mutation {
+        report.fixed.push("recovered interrupted local mutation")
+    }
+    if actions.migrated_legacy && !has_code(final_problems, "legacy-overlay-gitdir") {
+        if actions.pruned_worktrees.len() == 1u64 {
+            report.fixed.push(
+                "pruned 1 stale overlay worktree (${quote(actions.pruned_worktrees[0u64])})",
+            )
+        } else if actions.pruned_worktrees.len() > 1u64 {
+            let quoted_ids: Vec<str> = Vec.with_capacity(actions.pruned_worktrees.len())
+            for i in 0u64..actions.pruned_worktrees.len() {
+                quoted_ids.push(quote(actions.pruned_worktrees[i]))
+            }
+            let ids: str = std.text.join(quoted_ids, ", ")
+            report.fixed.push(
+                "pruned ${actions.pruned_worktrees.len()} stale overlay worktrees ($ids)",
+            )
+        }
+        report.fixed.push("migrated .overgit/.git to .overgit/gitdir")
+    }
+    if actions.refreshed_hooks && !has_code(final_problems, "stale-managed-hooks") {
+        report.fixed.push("refreshed managed base hooks")
+    }
+    let (can_mutate, has_valid_manifest_candidate): (bool, bool) = match mutation {
+        .Ran {
+            has_valid_manifest_candidate,
+            indexed_manifest_repair,
+        } => {
+            match indexed_manifest_repair {
+                .Some(true) => report.fixed.push(
+                    "repaired invalid indexed manifest ${quote(overgit.model.MANIFEST)}",
+                ),
+                .Some(false) => report.skipped.push(
+                    "invalid indexed manifest ${quote(overgit.model.MANIFEST)}: remained unresolved after repair",
+                ),
+                .None => {},
+            }
+            record_mutation_outcomes(
+                mut report,
+                initial,
+                final_problems,
+                rebuild,
+                has_valid_manifest_candidate,
+            )
+            (true, has_valid_manifest_candidate)
+        },
+        .Skipped {
+            can_mutate,
+            has_valid_manifest_candidate,
+        } => (can_mutate, has_valid_manifest_candidate),
+    }
+    record_skipped_blockers(
+        mut report,
+        final_problems,
+        can_mutate,
+        rebuild,
+        has_valid_manifest_candidate,
+    )
+    report
+}
+
+priv fn problem_key(code: str, path: Option<str>) -> str {
+    match path {
+        .None => "0\0$code",
+        .Some(p) => "1\0$code\0$p",
+    }
+}
+
+priv fn record_mutation_outcomes(
+    mut report: FixReport,
+    initial: [overgit.doctor_findings.Problem],
+    final_problems: [overgit.doctor_findings.Problem],
+    rebuild: bool,
+    has_valid_manifest_candidate: bool,
+) {
+    let remaining_counts: Map<str, u64> = Map.new()
+    for i in 0u64..final_problems.len() {
+        let key: str = problem_key(final_problems[i].code, final_problems[i].path)
+        let prev: u64 = remaining_counts.lookup(key) ?? 0u64
+        remaining_counts.insert(move key, prev + 1u64)
+    }
+    let resolved_groups: Vec<ResolvedGroup> = []
+    let resolved_index: Map<str, u64> = Map.new()
+    for i in 0u64..initial.len() {
+        if !is_actionable_in_mutation(initial[i], rebuild, has_valid_manifest_candidate) {
+            continue
+        }
+        let key: str = problem_key(initial[i].code, initial[i].path)
+        let rem: u64 = remaining_counts.lookup(key) ?? 0u64
+        if rem > 0u64 {
+            remaining_counts.insert(move key, rem - 1u64)
+            report.skipped.push(
+                "${initial[i].code}${initial[i].location()}: remained unresolved after repair",
+            )
+            continue
+        }
+        if resolved_index.lookup(initial[i].code) is .Some(idx) {
+            resolved_groups[idx].count += 1u64
+            resolved_groups[idx].all_have_paths =
+                resolved_groups[idx].all_have_paths && initial[i].path.is_some()
+        } else {
+            let idx: u64 = resolved_groups.len()
+            resolved_index.insert(initial[i].code.clone(), idx)
+            resolved_groups.push(ResolvedGroup {
+                code: initial[i].code.clone(),
+                count: 1u64,
+                first_path: initial[i].path.clone(),
+                all_have_paths: initial[i].path.is_some(),
+            })
+        }
+    }
+    for i in 0u64..resolved_groups.len() {
+        let count: u64 = resolved_groups[i].count
+        let code: str = resolved_groups[i].code.clone()
+        if count == 1u64 {
+            let location: str = match resolved_groups[i].first_path {
+                .None => "",
+                .Some(p) => " ${quote(p)}",
+            }
+            report.fixed.push("repaired ${code}${location}")
+        } else if resolved_groups[i].all_have_paths {
+            report.fixed.push("repaired ${code} (${count} paths)")
+        } else {
+            report.fixed.push("repaired ${code} (${count})")
+        }
+    }
+}
+
+priv const MUTATION_BLOCKERS: [str; 9] = [
+    "external-overlay-worktree",
+    "overlay-unavailable",
+    "base-operation-in-progress",
+    "base-sparse-checkout",
+    "sync-in-progress",
+    "sync-interrupted",
+    "sync-state-invalid",
+    "pull-in-progress",
+    "pull-state-invalid",
+]
+
+priv fn record_skipped_blockers(
+    mut report: FixReport,
+    final_problems: [overgit.doctor_findings.Problem],
+    can_mutate: bool,
+    rebuild: bool,
+    has_valid_manifest_candidate: bool,
+) {
+    let orphan_count: u64 = 0u64
+    let orphan_first_location: Option<str> = .None
+    let orphan_all_have_paths: bool = true
+    for i in 0u64..final_problems.len() {
+        let code: str = final_problems[i].code.clone()
+        if code == "legacy-overlay-gitdir" && !final_problems[i].fixable {
+            report.skipped.push(
+                "${code}${final_problems[i].location()}: blocked; see warning below",
+            )
+        } else if code == "orphan-overlay-file" && can_mutate && !rebuild {
+            orphan_count += 1u64
+            orphan_all_have_paths = orphan_all_have_paths && final_problems[i].path.is_some()
+            if orphan_first_location.is_none() {
+                orphan_first_location = .Some(final_problems[i].location())
+            }
+        } else if code == "manifest-invalid"
+            && can_mutate
+            && !rebuild
+            && !has_valid_manifest_candidate
+        {
+            report.skipped.push(
+                "${code}${final_problems[i].location()}: no valid index or HEAD copy survives; requires --rebuild",
+            )
+        }
+    }
+    if orphan_count == 1u64 {
+        let location: str = orphan_first_location ?? ""
+        report.skipped.push("orphan-overlay-file${location}: requires --rebuild")
+    } else if orphan_count > 1u64 {
+        let label: str = if orphan_all_have_paths {
+            "orphan-overlay-file (${orphan_count} paths)"
+        } else {
+            "orphan-overlay-file (${orphan_count})"
+        }
+        report.skipped.push("${label}: requires --rebuild")
+    }
+    if !can_mutate && any_fixable(final_problems) {
+        let active: Vec<str> = []
+        let bi: u64 = 0u64
+        while bi < MUTATION_BLOCKERS.len {
+            let blocker: str = MUTATION_BLOCKERS[bi]
+            if has_code(final_problems, blocker) {
+                active.push(blocker.clone())
+            }
+            bi += 1u64
+        }
+        if active.is_empty() {
+            report.skipped.push(
+                "automatic repairs: blocked by active repository state or operation",
+            )
+        } else {
+            let joined: str = std.text.join(active, ", ")
+            report.skipped.push("automatic repairs: blocked by $joined")
+        }
+    }
+}
+
+priv fn render_human_with(
+    mut out: std.bytes.Bytes,
+    problems: [overgit.doctor_findings.Problem],
+    fix_report: Option<FixReport>,
+    verbose: bool,
+    cfg: overgit.format.RenderConfig,
+) {
+    let warnings: Vec<u64> = []
+    let other_infos: Vec<u64> = []
+    let opaque_count: u64 = 0u64
+    let pattern_count: u64 = 0u64
+    for i in 0u64..problems.len() {
+        match problems[i].severity {
+            .Warning => warnings.push(i),
+            .Info => {
+                if !verbose && problems[i].code == "opaque-directory" {
+                    opaque_count += 1u64
+                } else if !verbose && problems[i].code == "delete-pattern" {
+                    pattern_count += 1u64
+                } else {
+                    other_infos.push(i)
+                }
+            },
+        }
+    }
+    if fix_report is .Some(report) {
+        render_fix_summary(mut out, report, !warnings.is_empty(), cfg)
+    }
+    if warnings.is_empty() {
+        overgit.format.write_labeled(mut out, cfg, "", "healthy", .Success, "")
+    } else {
+        render_warnings(mut out, problems, warnings.view_of(), verbose, cfg)
+    }
+    let has_info: bool = !other_infos.is_empty() || opaque_count > 0u64 || pattern_count > 0u64
+    if !warnings.is_empty() && has_info {
+        out.push_byte('\n')
+    }
+    render_infos(mut out, problems, other_infos.view_of(), opaque_count, pattern_count, cfg)
+}
+
+priv fn render_fix_summary(
+    mut out: std.bytes.Bytes,
+    report: FixReport,
+    has_warnings: bool,
+    cfg: overgit.format.RenderConfig,
+) {
+    for i in 0u64..report.fixed.len() {
+        overgit.format.write_labeled(mut out, cfg, "", "fixed:", .Success, report.fixed[i])
+    }
+    if report.fixed.is_empty() {
+        let message: str = if has_warnings {
+            "nothing to fix automatically"
+        } else {
+            "nothing to fix"
+        }
+        overgit.format.write_labeled(mut out, cfg, "", "fix:", .Info, message)
+    }
+    for i in 0u64..report.skipped.len() {
+        overgit.format.write_labeled(mut out, cfg, "", "skipped:", .Warning, report.skipped[i])
+    }
+    if has_warnings {
+        out.push_byte('\n')
+    }
+}
+
+priv fn warning_group_key(p: overgit.doctor_findings.Problem) -> str {
+    let fix_flag: str = if p.fixable { "1" } else { "0" }
+    "${p.code}\0${p.message}\0${p.hint}\0${fix_flag}"
+}
+
+priv fn render_warnings(
+    mut out: std.bytes.Bytes,
+    problems: [overgit.doctor_findings.Problem],
+    warnings: [u64],
+    verbose: bool,
+    cfg: overgit.format.RenderConfig,
+) {
+    let groups: Vec<Vec<u64>> = []
+    let group_index: Map<str, u64> = Map.new()
+    for i in 0u64..warnings.len() {
+        let p_idx: u64 = warnings[i]
+        let key: str = warning_group_key(problems[p_idx])
+        if group_index.lookup(key) is .Some(g_idx) {
+            groups[g_idx].push(p_idx)
+        } else {
+            let g_idx: u64 = groups.len()
+            group_index.insert(move key, g_idx)
+            groups.push([p_idx])
+        }
+    }
+    for g in 0u64..groups.len() {
+        if g > 0u64 {
+            out.push_byte('\n')
+        }
+        let first_idx: u64 = groups[g][0u64]
+        let count: u64 = groups[g].len()
+        if count == 1u64 {
+            let body: str =
+                "${problems[first_idx].code}${problems[first_idx].location()}  ${problems[first_idx].message}"
+            overgit.format.write_labeled(mut out, cfg, "", "warning:", .Warning, body)
+            overgit.format.write_labeled(mut out, cfg, "  ", "hint:", .Hint, problems[first_idx].hint)
+            continue
+        }
+        let paths: Vec<str> = []
+        for j in 0u64..count {
+            let item_idx: u64 = groups[g][j]
+            if problems[item_idx].path is .Some(p) {
+                paths.push(p.clone())
+            }
+        }
+        let body: str = if paths.len() == count {
+            "${problems[first_idx].code} (${count} paths)  ${problems[first_idx].message}"
+        } else {
+            "${problems[first_idx].code} (${count})  ${problems[first_idx].message}"
+        }
+        overgit.format.write_labeled(mut out, cfg, "", "warning:", .Warning, body)
+        if !paths.is_empty() {
+            if verbose || paths.len() <= 5u64 {
+                overgit.format.write_path_list(mut out, cfg, "  ", "paths:", paths.view_of(), 0u64)
+            } else {
+                overgit.format.write_path_list(
+                    mut out,
+                    cfg,
+                    "  ",
+                    "paths:",
+                    paths.view_of()[0u64..5u64],
+                    paths.len() - 5u64,
+                )
+            }
+        }
+        overgit.format.write_labeled(mut out, cfg, "  ", "hint:", .Hint, problems[first_idx].hint)
+    }
+}
+
+priv fn render_infos(
+    mut out: std.bytes.Bytes,
+    problems: [overgit.doctor_findings.Problem],
+    other_infos: [u64],
+    opaque_count: u64,
+    pattern_count: u64,
+    cfg: overgit.format.RenderConfig,
+) {
+    for i in 0u64..other_infos.len() {
+        if i > 0u64 {
+            out.push_byte('\n')
+        }
+        let p_idx: u64 = other_infos[i]
+        let body: str =
+            "${problems[p_idx].code}${problems[p_idx].location()}  ${problems[p_idx].message}"
+        overgit.format.write_labeled(mut out, cfg, "", "info:", .Info, body)
+        overgit.format.write_labeled(mut out, cfg, "  ", "hint:", .Hint, problems[p_idx].hint)
+    }
+    let routine: Vec<str> = []
+    if opaque_count > 0u64 {
+        let noun: str = if opaque_count == 1u64 {
+            "opaque directory"
+        } else {
+            "opaque directories"
+        }
+        routine.push("${opaque_count} ${noun}")
+    }
+    if pattern_count > 0u64 {
+        let noun: str = if pattern_count == 1u64 {
+            "delete pattern"
+        } else {
+            "delete patterns"
+        }
+        routine.push("${pattern_count} ${noun}")
+    }
+    if !routine.is_empty() {
+        if !other_infos.is_empty() {
+            out.push_byte('\n')
+        }
+        let joined: str = std.text.join(routine, ", ")
+        let body: str =
+            "${joined} active; run overgit list or overgit doctor --verbose to view"
+        overgit.format.write_labeled(mut out, cfg, "", "info:", .Info, body)
+    }
+}
+
+pub fn diagnose(
+    mut repo: overgit.repo.Repo,
+) -> Vec<overgit.doctor_findings.Problem> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let cache: overgit.inspection.ReadCache = overgit.inspection.ReadCache.new()
+    defer overgit.inspection.ReadCache.close(move cache)
+    diagnose_with_cache(mut repo, mut cache)?
+}
+
+pub fn diagnose_with_cache(
+    mut repo: overgit.repo.Repo,
+    mut cache: overgit.inspection.ReadCache,
+) -> Vec<overgit.doctor_findings.Problem> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    examine_with_cache(mut repo, mut cache, false, false)?
+}
+
+priv struct AuditState {
+    fix: bool,
+    problems: Vec<overgit.doctor_findings.Problem>,
+    to_stage: Vec<(str, overgit.model.Snapshot)>,
+    to_unstage: Vec<str>,
+}
+
+priv fn AuditState.new(fix: bool) -> AuditState {
+    AuditState {
+        fix,
+        problems: [],
+        to_stage: [],
+        to_unstage: [],
+    }
+}
+
+priv fn AuditState.report(mut audit: AuditState, move finding: overgit.doctor_findings.Problem) {
+    audit.problems.push(move finding)
+}
+
+priv fn examine(
+    mut repo: overgit.repo.Repo,
+    fix: bool,
+    rebuild: bool,
+) -> Vec<overgit.doctor_findings.Problem> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let cache: overgit.inspection.ReadCache = overgit.inspection.ReadCache.new()
+    defer overgit.inspection.ReadCache.close(move cache)
+    examine_with_cache(mut repo, mut cache, fix, rebuild)?
+}
+
+priv fn examine_with_cache(
+    mut repo: overgit.repo.Repo,
+    mut cache: overgit.inspection.ReadCache,
+    fix: bool,
+    rebuild: bool,
+) -> Vec<overgit.doctor_findings.Problem> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let audit: AuditState = AuditState.new(fix)
+    audit_context(mut audit, mut cache, mut repo)?
+    if repo.has_conflicting_overlay_dirs() {
+        audit.report(overgit.doctor_findings.overlay_gitdir_conflict().at(".overgit"))
+    }
+    if repo.is_broken_external_worktree()? {
+        audit.report(overgit.doctor_findings.external_overlay_worktree().at(".overgit"))
+        return audit.problems
+    }
+    if (try repo.require_overlay()) is .Err(error) {
+        audit.report(
+            overgit.doctor_findings.overlay_unavailable()
+                .because("overlay storage is absent or damaged (${error.msg})"),
+        )
+        if exists_follow_bool(overgit.repo.path_join(repo.root, ".overgit")) {
+            audit.report(overgit.doctor_findings.clean_unprotected())
+        }
+        return audit.problems
+    }
+    if repo.uses_legacy_overlay_dir() {
+        report_legacy_overlay_gitdir(mut audit, repo)
+    }
+    if overgit.bootstrap.has_stale_managed_hooks(mut repo)? {
+        audit.report(overgit.doctor_findings.stale_managed_hooks())
+    }
+    let index: std.BTreeMap<str, overgit.repo.IndexEntry> = match (try cache.index(mut repo, true)) {
+        .Ok(idx) => idx,
+        .Err(error) => {
+            audit.report(overgit.doctor_findings.overlay_index_invalid().because(error.msg))
+            return audit.problems
+        },
+    }
+    let .Some(manifest) = load_manifest(mut cache, mut repo, rebuild, mut audit.problems)? else {
+        return audit.problems
+    }
+    if !index.contains(overgit.model.MANIFEST) {
+        audit.report(overgit.doctor_findings.manifest_untracked().at(overgit.model.MANIFEST))
+    }
+    let orphans: Vec<str> = []
+    let idx_keys: Vec<str> = index.keys_cloned()
+    for i in 0u64..idx_keys.len() {
+        let p: str = idx_keys[i].clone()
+        if p != overgit.model.MANIFEST && !manifest.entries.contains(p) {
+            orphans.push(move p)
+        }
+    }
+    for i in 0u64..orphans.len() {
+        audit.report(overgit.doctor_findings.orphan_overlay_file().at(orphans[i]))
+        if fix && rebuild {
+            let inferred: overgit.model.Entry = inferred_entry(mut cache, mut repo, orphans[i])?
+            manifest.entries.insert(orphans[i].clone(), move inferred)
+        }
+    }
+    try {
+        manifest.validate()?
+    } catch {
+        e => fail overgit.repo.model_err(e),
+    }
+    if fix {
+        protect_and_save_manifest(mut cache, mut repo, manifest, rebuild && !orphans.is_empty())?
+    }
+    let files: std.BTreeMap<str, overgit.model.Kind> = repo.managed_files(manifest)?
+    let file_keys: Vec<str> = files.keys_cloned()
+    let layout_repo: overgit.repo.Repo = repo.with_layout(file_keys.view_of())
+    audit_base_context(mut audit, mut cache, mut layout_repo, manifest)?
+    audit_detach_context(mut audit, mut cache, mut layout_repo, manifest, files)?
+    audit_check_config(mut audit, mut layout_repo)?
+    let staged: std.BTreeSet<str> = audit_opaque_context(mut audit, mut layout_repo, manifest)?
+    audit_check_flags(mut audit, mut layout_repo, files, staged)?
+    // Stable partition matching Rust `paths.sort_by_key(|path| manifest.entries.contains_key(*path))`:
+    // non-manifest-entry (masked) paths first, then explicit manifest entries, each in BTreeMap order.
+    let ordered_paths: Vec<str> = Vec.with_capacity(file_keys.len())
+    for i in 0u64..file_keys.len() {
+        if !manifest.entries.contains(file_keys[i]) {
+            ordered_paths.push(file_keys[i].clone())
+        }
+    }
+    for i in 0u64..file_keys.len() {
+        if manifest.entries.contains(file_keys[i]) {
+            ordered_paths.push(file_keys[i].clone())
+        }
+    }
+    for i in 0u64..ordered_paths.len() {
+        let path: str = ordered_paths[i].clone()
+        let result: Result<(), overgit.sys.OvergitError> = if manifest.entries.get_cloned(path) is .Some(entry) {
+            try {
+                audit_check_file(mut audit, mut cache, mut layout_repo, path, entry)?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            }
+        } else if !layout_repo.detached() && !index.contains(path) && !staged.contains(path) {
+            try {
+                audit_check_opaque_file(mut audit, mut cache, mut layout_repo, manifest, path)?
+                .Ok(())
+            } catch {
+                e => .Err(e),
+            }
+        } else {
+            .Ok(())
+        }
+        if result is .Err(error) {
+            audit.report(
+                overgit.doctor_findings.path_unavailable()
+                    .at(path)
+                    .because(error.msg),
+            )
+        }
+    }
+    if audit.fix {
+        if !audit.to_stage.is_empty() {
+            layout_repo.stage_many(audit.to_stage.view_of())?
+            cache.invalidate_overlay_index()
+        }
+        if !audit.to_unstage.is_empty() {
+            layout_repo.unstage_many(audit.to_unstage.view_of())?
+            cache.invalidate_overlay_index()
+        }
+    }
+    audit_check_excludes(mut audit, mut layout_repo, manifest)?
+    audit.problems
+}
+
+priv fn report_legacy_overlay_gitdir(
+    mut audit: AuditState,
+    repo: overgit.repo.Repo,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    match legacy_migration_plan(repo) {
+        .Ok(.Main { stale_unlocked, .. }) if !stale_unlocked.is_empty() => {
+            let message: str = if stale_unlocked.len() == 1u64 {
+                "overlay uses legacy .overgit/.git layout with 1 stale unlocked worktree (${quote(stale_unlocked[0u64].id)})"
+            } else {
+                "overlay uses legacy .overgit/.git layout with ${stale_unlocked.len()} stale unlocked worktrees"
+            }
+            audit.report(
+                overgit.doctor_findings.legacy_overlay_gitdir()
+                    .at(overgit.repo.LEGACY_OVERLAY_GIT_DIR)
+                    .with_fixable(true)
+                    .with_hint(
+                        "run overgit doctor --fix to prune stale unlocked worktrees and migrate, or run overgit worktree prune first",
+                    )
+                    .because(move message),
+            )
+        },
+        .Ok(_) => audit.report(
+            overgit.doctor_findings.legacy_overlay_gitdir()
+                .at(overgit.repo.LEGACY_OVERLAY_GIT_DIR),
+        ),
+        .Err(.LockedWorktree { id }) => audit.report(
+            overgit.doctor_findings.legacy_overlay_gitdir()
+                .at(overgit.repo.LEGACY_OVERLAY_GIT_DIR)
+                .with_fixable(false)
+                .with_hint(
+                    "unlock the worktree with overgit git worktree unlock <path> or remove its lock file, run overgit worktree prune, then retry overgit doctor --fix",
+                )
+                .because(
+                    "legacy .overgit/.git migration blocked: linked worktree $id is locked and unreachable",
+                ),
+        ),
+        .Err(.BrokenExternal { id, overgit_dir }) => audit.report(
+            overgit.doctor_findings.legacy_overlay_gitdir()
+                .at(overgit.repo.LEGACY_OVERLAY_GIT_DIR)
+                .with_fixable(false)
+                .with_hint(
+                    "remove the broken checkout, run overgit worktree prune, then retry overgit doctor --fix",
+                )
+                .because(
+                    "legacy .overgit/.git migration blocked: linked worktree $id is a broken external checkout at $overgit_dir",
+                ),
+        ),
+        .Err(.Other { reason }) => audit.report(
+            overgit.doctor_findings.legacy_overlay_gitdir()
+                .at(overgit.repo.LEGACY_OVERLAY_GIT_DIR)
+                .with_fixable(false)
+                .with_hint(
+                    "repair the worktree or run overgit worktree prune, then retry overgit doctor --fix",
+                )
+                .because("legacy .overgit/.git migration blocked: $reason"),
+        ),
+    }
+}
+
+priv fn audit_opaque_context(
+    mut audit: AuditState,
+    mut repo: overgit.repo.Repo,
+    manifest: overgit.model.Manifest,
+) -> std.BTreeSet<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let staged: std.BTreeSet<str> = repo.staged_masked_files(manifest)?
+    let staged_list: Vec<str> = staged.to_vec_cloned()
+    for i in 0u64..staged_list.len() {
+        let path: str = staged_list[i].clone()
+        let message: str = if manifest.opaque_directory(path).is_some() {
+            "base has staged changes inside an opaque directory"
+        } else {
+            "base has staged changes matching a delete pattern"
+        }
+        audit.report(
+            overgit.doctor_findings.staged_masked_file()
+                .at(path)
+                .because(move message),
+        )
+    }
+    let opaque_list: Vec<str> = manifest.opaque.to_vec_cloned()
+    for i in 0u64..opaque_list.len() {
+        audit.report(overgit.doctor_findings.opaque_directory().at(opaque_list[i]))
+    }
+    let pattern_list: Vec<str> = manifest.patterns.to_vec_cloned()
+    for i in 0u64..pattern_list.len() {
+        audit.report(overgit.doctor_findings.delete_pattern().at(pattern_list[i]))
+    }
+    staged
+}
+
+priv fn audit_check_excludes(
+    mut audit: AuditState,
+    mut repo: overgit.repo.Repo,
+    manifest: overgit.model.Manifest,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    match (try overgit.ops.exclude_bytes(mut repo, .Some(manifest.clone()), !repo.detached())) {
+        .Ok(wanted) => {
+            if !repo.excludes_match(wanted.view_of()) {
+                audit.report(overgit.doctor_findings.base_exclude_drift())
+                if audit.fix {
+                    repo.protect(wanted.view_of())?
+                }
+            }
+        },
+        .Err(error) => {
+            audit.report(
+                overgit.doctor_findings.base_exclude_unavailable()
+                    .because(error.msg),
+            )
+        },
+    }
+}
+
+@derive(Copy, Eq)
+priv enum DetachMarkerStatus {
+    Ok,
+    Interrupted,
+    Invalid,
+}
+
+priv fn inspect_detach_marker(path: str) -> DetachMarkerStatus needs { std.sys.Fs } {
+    let bytes: Vec<u8> = match (try std.sys.Fs.read(path)) {
+        .Ok(b) => b,
+        .Err(_) => return .Invalid,
+    }
+    let slice: [u8] = bytes.view_of()
+    let check: std.json.Cursor = std.json.Cursor.new(slice)
+    let valid: bool = try {
+        check.skip_value()?
+        check.at_end()
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !valid {
+        return .Invalid
+    }
+    let root: std.json.Cursor = std.json.Cursor.new(slice)
+    let is_obj: bool = try {
+        root.kind()? is .Object
+    } catch {
+        std.json.Bad { .. } => false,
+    }
+    if !is_obj {
+        return .Ok
+    }
+    let complete_is_false: bool = false
+    let cur: std.json.Cursor = std.json.Cursor.new(slice)
+    loop {
+        let next: Option<std.json.Field> = try {
+            cur.next_field()?
+        } catch {
+            std.json.Bad { .. } => return .Invalid,
+        }
+        let .Some(field) = next else { break }
+        let key: str = try {
+            field.key_str()?
+        } catch {
+            std.json.Bad { .. } => return .Invalid,
+        }
+        if key == "complete" {
+            let val_false: bool = try {
+                if field.value.kind()? is .Bool {
+                    !(field.value.as_bool()?)
+                } else {
+                    false
+                }
+            } catch {
+                std.json.Bad { .. } => false,
+            }
+            complete_is_false = val_false
+        }
+    }
+    if complete_is_false {
+        .Interrupted
+    } else {
+        .Ok
+    }
+}
+
+priv fn bytes_eq_str(slice: [u8], expected: str) -> bool {
+    let eb: [u8] = expected
+    if slice.len() != eb.len() {
+        return false
+    }
+    for i in 0u64..slice.len() {
+        if slice[i] != eb[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn has_managed_ignore_marker(bytes: [u8]) -> bool {
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == '\n' {
+            let end: u64 = if i > start && bytes[i - 1u64] == '\r' {
+                i - 1u64
+            } else {
+                i
+            }
+            let line: [u8] = bytes[start..end]
+            if bytes_eq_str(line, "# overgit begin") || bytes_eq_str(line, "# overgit end") {
+                return true
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn audit_context(
+    mut audit: AuditState,
+    mut cache: overgit.inspection.ReadCache,
+    mut repo: overgit.repo.Repo,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if (try repo.assert_idle()) is .Err(error) {
+        let message: str = error.msg
+        let problem: overgit.doctor_findings.Problem = if message.contains("sparse") {
+            overgit.doctor_findings.base_sparse_checkout()
+        } else {
+            overgit.doctor_findings.base_operation_in_progress()
+        }
+        audit.report(problem.because(move message))
+    }
+    if overgit.mutation.pending(repo) {
+        audit.report(overgit.doctor_findings.mutation_interrupted())
+    }
+    audit_sync_context(mut audit, mut repo)
+    match (try overgit.pull.state_summary(mut repo)) {
+        .Ok(.Some(state)) => {
+            let message: str = if state.install_interrupted {
+                "pull installation was interrupted"
+            } else {
+                let count: u64 = state.conflicted.len()
+                if count == 1u64 {
+                    "pull has 1 conflicted path"
+                } else {
+                    "pull has $count conflicted paths"
+                }
+            }
+            audit.report(overgit.doctor_findings.pull_in_progress().because(move message))
+        },
+        .Err(error) => {
+            audit.report(overgit.doctor_findings.pull_state_invalid().because(error.msg))
+        },
+        .Ok(.None) => {},
+    }
+    if repo.detached() {
+        match inspect_detach_marker(repo.local("detached.json")) {
+            .Interrupted => audit.report(overgit.doctor_findings.detach_interrupted()),
+            .Invalid => audit.report(overgit.doctor_findings.detach_marker_invalid()),
+            .Ok => {},
+        }
+    }
+    let ignore: str = overgit.repo.path_join(repo.root, ".gitignore")
+    if cache.index_file(mut repo, ".gitignore", false)?.is_some() {
+        if (try std.sys.Fs.read(ignore)) is .Ok(bytes) {
+            if has_managed_ignore_marker(bytes.view_of()) {
+                audit.report(overgit.doctor_findings.tracked_ignore_overgit().at(".gitignore"))
+            }
+        }
+    }
+}
+
+priv fn audit_sync_context(
+    mut audit: AuditState,
+    mut repo: overgit.repo.Repo,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let interrupted: bool = overgit.sync.is_interrupted(repo)
+    match (try overgit.sync.pending_paths(mut repo)) {
+        .Ok(paths) => {
+            if exists_follow_bool(repo.local("sync.json")) && !interrupted {
+                let count: u64 = paths.len()
+                let noun: str = if count == 1u64 { "path" } else { "paths" }
+                audit.report(
+                    overgit.doctor_findings.sync_in_progress()
+                        .because("sync has $count pending $noun"),
+                )
+            }
+        },
+        .Err(error) => {
+            audit.report(overgit.doctor_findings.sync_state_invalid().because(error.msg))
+        },
+    }
+    if interrupted {
+        audit.report(overgit.doctor_findings.sync_interrupted())
+    }
+}
+
+priv fn audit_config_drift(
+    mut audit: AuditState,
+    mut repo: overgit.repo.Repo,
+    move problem: overgit.doctor_findings.Problem,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    audit.report(move problem)
+    if audit.fix {
+        overgit.bootstrap.configure(mut repo)?
+    }
+}
+
+priv fn audit_check_config(
+    mut audit: AuditState,
+    mut repo: overgit.repo.Repo,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let configured_opt: Option<str> = try {
+        repo.config_get(true, "core.worktree")?
+    } catch {
+        e => fail overgit.sys.err("cannot read overlay core.worktree: ${e.msg}"),
+    }
+    let configured: str = configured_opt ?? ""
+    let actual_git: str = repo.overlay_git_dir()?
+    let resolved_worktree: str = overgit.repo.path_join(actual_git, configured)
+    let worktree_ok: bool = match (try overgit.sys.canonicalize_existing(resolved_worktree)) {
+        .Ok(canon) => canon == repo.root,
+        .Err(_) => false,
+    }
+    if !worktree_ok {
+        audit_config_drift(mut audit, mut repo, overgit.doctor_findings.overlay_worktree_invalid())?
+    }
+    let expected_pairs: [(str, str); 2] = [
+        ("core.bare", "false"),
+        ("status.showUntrackedFiles", "no"),
+    ]
+    let pi: u64 = 0u64
+    while pi < expected_pairs.len {
+        let (key, expected): (str, str) = expected_pairs[pi]
+        let actual: Option<str> = try {
+            repo.config_get(true, key)?
+        } catch {
+            e => fail overgit.sys.err("cannot read overlay config: ${e.msg}"),
+        }
+        let matches: bool = match actual {
+            .Some(v) => v == expected,
+            .None => false,
+        }
+        if !matches {
+            audit_config_drift(
+                mut audit,
+                mut repo,
+                overgit.doctor_findings.overlay_config_drift().because("$key should be $expected"),
+            )?
+        }
+        pi += 1u64
+    }
+    if overgit.bootstrap.overlay_excludes(mut repo)?.is_some() {
+        audit_config_drift(mut audit, mut repo, overgit.doctor_findings.overlay_exclude_drift())?
+    }
+    if repo.head_bytes(true, "cannot read overlay HEAD")?.is_none() {
+        audit.report(overgit.doctor_findings.overlay_unborn())
+    }
+}
+
+priv fn audit_check_flags(
+    mut audit: AuditState,
+    mut repo: overgit.repo.Repo,
+    files: std.BTreeMap<str, overgit.model.Kind>,
+    staged: std.BTreeSet<str>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let flags: Vec<u8> = repo.flag_bytes(.None)?
+    let records: Vec<overgit.git.FlagRecord> = overgit.git.flag_records(flags.view_of())
+    let flag_updates: std.BTreeMap<str, overgit.git.IndexFlags> =
+        std.BTreeMap.new<str, overgit.git.IndexFlags>()
+    for i in 0u64..records.len() {
+        let path: str = records[i].path.clone()
+        let current: overgit.git.IndexFlags = overgit.git.IndexFlags.from_tag(records[i].tag)
+        let desired: overgit.git.IndexFlags = current
+        let owned: bool = files.contains(path)
+        if current.assume {
+            let can_fix: bool = owned && !staged.contains(path) && (try repo.work(path)).is_ok()
+            let hint: str = if can_fix {
+                "run overgit doctor --fix to clear this flag"
+            } else if owned {
+                "fix the staged change or path error first"
+            } else {
+                "left under your control; clear it with git update-index --no-assume-unchanged <path> if unwanted"
+            }
+            audit.report(
+                overgit.doctor_findings.assume_unchanged()
+                    .at(path)
+                    .with_fixable(can_fix)
+                    .with_hint(move hint),
+            )
+            if audit.fix && can_fix {
+                desired.assume = false
+            }
+        }
+        if current.skip {
+            if !owned {
+                audit.report(overgit.doctor_findings.unowned_skip().at(path))
+            }
+        } else if owned && !repo.detached() && !staged.contains(path) {
+            let can_fix: bool = (try repo.work(path)).is_ok()
+            let finding: overgit.doctor_findings.Problem =
+                overgit.doctor_findings.owned_skip_missing().at(path)
+            if !can_fix {
+                finding = finding
+                    .with_fixable(false)
+                    .with_hint("fix the path error above before hiding it from the base")
+            }
+            audit.report(move finding)
+            if audit.fix && can_fix {
+                desired.skip = true
+            }
+        }
+        if desired.assume != current.assume || desired.skip != current.skip {
+            flag_updates.insert(move path, desired)
+        }
+    }
+    let updates: Vec<(str, overgit.git.IndexFlags)> = flag_updates.entries_cloned()
+    repo.set_base_flags(updates.view_of(), .None)?
+}
+
+priv fn audit_check_opaque_file(
+    mut audit: AuditState,
+    mut cache: overgit.inspection.ReadCache,
+    mut repo: overgit.repo.Repo,
+    manifest: overgit.model.Manifest,
+    path: str,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if audit_case_mismatch(mut audit, mut repo, path)? {
+        return
+    }
+    if repo.work(path)? is .Some(current) {
+        let issue: overgit.doctor_findings.Problem = if manifest.opaque_directory(path).is_some() {
+            overgit.doctor_findings.opaque_file_visible()
+        } else {
+            overgit.doctor_findings.pattern_file_visible()
+        }
+        let base: Option<overgit.model.Snapshot> = cache.indexed(mut repo, path, false)?
+        let clean: bool = cache.is_clean_work(mut repo, path, current, base, false)?
+        let finding: overgit.doctor_findings.Problem = issue.at(path)
+        if !clean {
+            finding = finding
+                .with_fixable(false)
+                .because("visible masked base file has uncommitted local edits")
+                .with_hint(
+                    "commit or discard local edits, or run overgit sync --force to hide it",
+                )
+        }
+        audit.report(move finding)
+        if audit.fix && clean {
+            cache.replace_managed(mut repo, manifest, path, .None, base, false)?
+        }
+    }
+}
+
+priv fn audit_check_file(
+    mut audit: AuditState,
+    mut cache: overgit.inspection.ReadCache,
+    mut repo: overgit.repo.Repo,
+    path: str,
+    entry: overgit.model.Entry,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    repo.validate_leaf(path)?
+    let base: Option<overgit.model.Snapshot> = cache.indexed(mut repo, path, false)?
+    let upstream: Option<overgit.model.Snapshot> = cache.tree_snapshot(mut repo, path, false)?
+    if base != upstream {
+        audit.report(overgit.doctor_findings.base_index_divergence().at(path))
+    }
+    match entry.kind {
+        .Add if base.is_some() => audit.report(overgit.doctor_findings.add_collision().at(path)),
+        .Override | .Delete if upstream.is_none() => {
+            audit.report(overgit.doctor_findings.upstream_deleted().at(path))
+        },
+        _ => {},
+    }
+    if audit_case_mismatch(mut audit, mut repo, path)? || repo.detached() {
+        return
+    }
+    audit_check_content(mut audit, mut cache, mut repo, path, entry.kind, base)?
+}
+
+priv fn audit_check_content(
+    mut audit: AuditState,
+    mut cache: overgit.inspection.ReadCache,
+    mut repo: overgit.repo.Repo,
+    path: str,
+    kind: overgit.model.Kind,
+    base: Option<overgit.model.Snapshot>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let indexed: Option<overgit.model.Snapshot> = cache.indexed(mut repo, path, true)?
+    if !(kind is .Delete) && indexed.is_none() {
+        audit.report(overgit.doctor_findings.overlay_content_missing().at(path))
+        if audit.fix {
+            let from_head: Option<overgit.model.Snapshot> =
+                cache.tree_snapshot(mut repo, path, true)?
+            indexed = if from_head.is_some() {
+                from_head
+            } else {
+                repo.work(path)?
+            }
+            if indexed is .Some(val) {
+                try {
+                    val.validate()?
+                } catch {
+                    e => fail overgit.repo.model_err(e),
+                }
+                audit.to_stage.push((path.clone(), val.clone()))
+            }
+        }
+        if indexed.is_none() {
+            return
+        }
+    }
+    if (kind is .Delete) && indexed is .Some(saved) {
+        let saved_copy: overgit.model.Snapshot = saved.clone()
+        indexed = .None
+        let base_matches: bool = match base {
+            .Some(b) => b == saved_copy,
+            .None => false,
+        }
+        let clean_staged: bool = cache.is_committed(mut repo, path, saved_copy)? || base_matches
+        let finding: overgit.doctor_findings.Problem =
+            overgit.doctor_findings.whiteout_tracked().at(path)
+        if !clean_staged {
+            finding = finding
+                .with_fixable(false)
+                .because("whiteout has uncommitted staged content in the overlay index")
+                .with_hint(
+                    "inspect with overgit git show :<path>, then remove it from the overlay index manually",
+                )
+        }
+        audit.report(move finding)
+        if audit.fix && clean_staged {
+            audit.to_unstage.push(path.clone())
+        }
+    }
+    let work: Option<overgit.model.Snapshot> = repo.work(path)?
+    let mode_only: bool = if !(kind is .Delete) {
+        if work is .Some(w) && indexed is .Some(s) {
+            w.data == s.data && w.mode != s.mode
+        } else {
+            false
+        }
+    } else {
+        false
+    }
+    let drift: bool = if kind is .Delete {
+        work.is_some()
+    } else {
+        work.is_none() || (work == base && work != indexed) || mode_only
+    }
+    if drift {
+        let clean_work: bool = match work {
+            .None => true,
+            .Some(current) => if mode_only {
+                true
+            } else {
+                cache.is_clean_work(mut repo, path, current, base, !(kind is .Delete))?
+            },
+        }
+        let finding: overgit.doctor_findings.Problem =
+            overgit.doctor_findings.worktree_drift().at(path)
+        if !clean_work {
+            finding = finding
+                .with_fixable(false)
+                .because("worktree has uncommitted local edits at a drifted path")
+                .with_hint(
+                    "commit or discard local edits, or run overgit attach --force to overwrite",
+                )
+        }
+        audit.report(move finding)
+        if audit.fix && clean_work {
+            cache.replace(mut repo, path, indexed, base, mode_only)?
+        }
+    }
+}
+
+priv fn audit_case_mismatch(
+    mut audit: AuditState,
+    mut repo: overgit.repo.Repo,
+    path: str,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if !repo.masked_leaf(path)? {
+        if different_case(repo, path)? is .Some(actual) {
+            audit.report(
+                overgit.doctor_findings.path_case_mismatch()
+                    .at(path)
+                    .because("disk path is spelled ${quote(actual)}"),
+            )
+            return true
+        }
+    }
+    false
+}
+
+priv fn audit_base_context(
+    mut audit: AuditState,
+    mut cache: overgit.inspection.ReadCache,
+    mut repo: overgit.repo.Repo,
+    manifest: overgit.model.Manifest,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let .Some(branch) = repo.branch(false, false)? else {
+        audit.report(overgit.doctor_findings.base_detached())
+        return
+    }
+    if branch.starts_with("refs/heads/") {
+        let short: view str = branch[11u64..branch.len()]
+        if (try repo.config_entry(false, "branch.${short}.remote")) is .Ok(.Missing) {
+            return
+        }
+    }
+    let upstream: str = overgit.git.text(
+        repo.base(["for-each-ref", "--format=%(upstream)", branch])?,
+    )?
+    if upstream.is_empty()
+        || !cache.head_exists(repo, false)?
+        || repo.probe(false, ["rev-parse", "--verify", "--quiet", upstream.clone()])?.is_none()
+    {
+        return
+    }
+    let changed: Vec<str> = repo.upstream_changes(manifest, upstream)?
+    for i in 0u64..changed.len() {
+        audit.report(overgit.doctor_findings.base_pull_owned().at(changed[i]))
+    }
+}
+
+priv fn audit_detach_context(
+    mut audit: AuditState,
+    mut cache: overgit.inspection.ReadCache,
+    mut repo: overgit.repo.Repo,
+    manifest: overgit.model.Manifest,
+    files: std.BTreeMap<str, overgit.model.Kind>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if !repo.detached() || files.is_empty() {
+        return
+    }
+    let flags_loaded: bool = false
+    let flags_map: std.BTreeMap<str, u8> = std.BTreeMap.new<str, u8>()
+    let entries: Vec<(str, overgit.model.Kind)> = files.entries_cloned()
+    for i in 0u64..entries.len() {
+        let path: str = entries[i].0.clone()
+        let kind: overgit.model.Kind = entries[i].1
+        let expected: Option<overgit.model.Snapshot> = cache.mounted_file(mut repo, path, kind)?
+        if repo.work(path)? != expected {
+            return
+        }
+        if !flags_loaded {
+            let bytes: Vec<u8> = repo.flag_bytes(.None)?
+            let recs: Vec<overgit.git.FlagRecord> = overgit.git.flag_records(bytes.view_of())
+            for j in 0u64..recs.len() {
+                if !flags_map.contains(recs[j].path) {
+                    flags_map.insert(recs[j].path.clone(), recs[j].tag)
+                }
+            }
+            flags_loaded = true
+        }
+        if flags_map.get_cloned(path) is .Some(tag) {
+            if !overgit.git.IndexFlags.from_tag(tag).skip {
+                return
+            }
+        }
+    }
+    let wanted: Vec<u8> = overgit.ops.exclude_bytes(mut repo, .Some(manifest.clone()), true)?
+    if repo.excludes_match(wanted.view_of()) {
+        audit.report(overgit.doctor_findings.detach_marker_stale())
+    }
+}
+
+priv fn find_valid_manifest_candidate(
+    mut cache: overgit.inspection.ReadCache,
+    mut repo: overgit.repo.Repo,
+) -> Option<overgit.model.Manifest> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let indexed_opt: Option<overgit.model.Snapshot> =
+        cache.indexed(mut repo, overgit.model.MANIFEST, true)?
+    let head_opt: Option<overgit.model.Snapshot> =
+        cache.tree_snapshot(mut repo, overgit.model.MANIFEST, true)?
+    if indexed_opt is .Some(v) {
+        if (try v.manifest("manifest")) is .Ok(m) {
+            return .Some(m)
+        }
+    }
+    if head_opt is .Some(v) {
+        if (try v.manifest("manifest")) is .Ok(m) {
+            return .Some(m)
+        }
+    }
+    .None
+}
+
+priv fn load_manifest(
+    mut cache: overgit.inspection.ReadCache,
+    mut repo: overgit.repo.Repo,
+    rebuild: bool,
+    mut problems: Vec<overgit.doctor_findings.Problem>,
+) -> Option<overgit.model.Manifest> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if (try repo.manifest()) is .Ok(manifest) {
+        return .Some(manifest)
+    }
+    if (try overgit.pull.pending_before_manifest(mut repo)) is .Ok(.Some(manifest)) {
+        return .Some(manifest)
+    }
+    problems.push(overgit.doctor_findings.manifest_invalid().at(overgit.model.MANIFEST))
+    if find_valid_manifest_candidate(mut cache, mut repo)? is .Some(manifest) {
+        return .Some(manifest)
+    }
+    if !rebuild {
+        return .None
+    }
+    let manifest: overgit.model.Manifest = overgit.model.Manifest.default()
+    let idx: std.BTreeMap<str, overgit.repo.IndexEntry> = cache.index(mut repo, true)?
+    let keys: Vec<str> = idx.keys_cloned()
+    for i in 0u64..keys.len() {
+        let path: str = keys[i].clone()
+        if path != overgit.model.MANIFEST {
+            let entry: overgit.model.Entry = inferred_entry(mut cache, mut repo, path)?
+            manifest.entries.insert(move path, move entry)
+        }
+    }
+    try {
+        manifest.validate()?
+    } catch {
+        e => fail overgit.repo.model_err(e),
+    }
+    .Some(manifest)
+}
+
+priv fn inferred_entry(
+    mut cache: overgit.inspection.ReadCache,
+    mut repo: overgit.repo.Repo,
+    path: str,
+) -> overgit.model.Entry needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let _ = repo.safe_path(path)?
+    let base: Option<overgit.model.Snapshot> = cache.indexed(mut repo, path, false)?
+    overgit.model.Entry.owned(move base)
+}
+
+priv fn different_case(
+    repo: overgit.repo.Repo,
+    path: str,
+) -> Option<str> needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let directory: str = repo.root.clone()
+    let spelling: Vec<str> = []
+    let components: Vec<str> = path.split("/")
+    for ci in 0u64..components.len() {
+        let component: str = components[ci].clone()
+        let entries: Vec<std.sys.DirEntry> = try {
+            std.sys.Fs.list(directory)?
+        } catch {
+            e => fail overgit.sys.io_err("cannot read directory $directory", e),
+        }
+        let found: Option<str> = .None
+        for ei in 0u64..entries.len() {
+            let name: str = entries[ei].name.clone()
+            if eq_ignore_ascii_case(name, component) {
+                found = .Some(name.clone())
+                if name == component {
+                    break
+                }
+            }
+        }
+        let .Some(matched) = found else {
+            return .None
+        }
+        directory = overgit.repo.path_join(directory, matched)
+        spelling.push(move matched)
+        let meta_opt: Option<std.sys.Stat> = try {
+            overgit.sys.lstat_opt(directory)?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let is_real_dir: bool = match meta_opt {
+            .Some(st) => st.kind is .Dir,
+            .None => false,
+        }
+        if !is_real_dir {
+            break
+        }
+    }
+    let actual: str = std.text.join(spelling, "/")
+    if actual != path {
+        .Some(actual)
+    } else {
+        .None
+    }
+}
+
+priv fn protect_and_save_manifest(
+    mut cache: overgit.inspection.ReadCache,
+    mut repo: overgit.repo.Repo,
+    manifest: overgit.model.Manifest,
+    reconstructed: bool,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    // Establish the complete shared exclusion union before accepting reconstructed
+    // ownership or writing any private bytes into the shared working tree.
+    let protection: Vec<u8> = overgit.ops.exclude_bytes(mut repo, .Some(manifest.clone()), !repo.detached())?
+    repo.protect(protection.view_of())?
+    let indexed: Option<overgit.model.Snapshot> =
+        cache.indexed(mut repo, overgit.model.MANIFEST, true)?
+    let invalid_index: bool = match indexed {
+        .Some(v) => (try v.manifest("manifest")).is_err(),
+        .None => false,
+    }
+    if (try repo.manifest()).is_err() || indexed.is_none() || invalid_index || reconstructed {
+        repo.save_manifest(manifest)?
+        cache.invalidate_overlay_index()
+    }
+}
+
+// --- Legacy `.overgit/.git` -> `.overgit/gitdir` migration ---
+
+priv enum LegacyBlocker {
+    LockedWorktree { id: str },
+    BrokenExternal { id: str, overgit_dir: str },
+    Other { reason: str },
+}
+
+priv struct LinkedWorktreeMigration {
+    id: str,
+    linked_gitfile: str,
+    sibling_gitdir: Option<str>,
+}
+
+priv enum MigrationPlan {
+    Linked {
+        legacy_gitfile: str,
+        preferred_gitfile: str,
+        worktree_git_dir: str,
+    },
+    Main {
+        legacy_dir: str,
+        preferred_dir: str,
+        worktrees: Vec<LinkedWorktreeMigration>,
+        stale_unlocked: Vec<overgit.worktree.StaleWorktree>,
+    },
+}
+
+priv fn legacy_migration_plan(
+    repo: overgit.repo.Repo,
+) -> Result<MigrationPlan, LegacyBlocker> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let legacy: str = overgit.repo.path_join(repo.root, overgit.repo.LEGACY_OVERLAY_GIT_DIR)
+    let preferred: str = overgit.repo.path_join(repo.root, overgit.repo.OVERLAY_GIT_DIR)
+    if (try overgit.repo.ensure_not_symlink(legacy)) is .Err(e) {
+        return .Err(.Other { reason: e.msg })
+    }
+    if (try overgit.repo.ensure_not_symlink(preferred)) is .Err(e) {
+        return .Err(.Other { reason: e.msg })
+    }
+    let pref_exists: bool = match (try overgit.sys.exists_follow(preferred)) {
+        .Ok(b) => b,
+        .Err(e) => return .Err(.Other { reason: overgit.sys.format_io_error(e) }),
+    }
+    if pref_exists {
+        return .Err(.Other { reason: "conflicting $preferred already exists" })
+    }
+    let meta_opt: Option<std.sys.Stat> = match (try overgit.sys.lstat_opt(legacy)) {
+        .Ok(m) => m,
+        .Err(e) => return .Err(.Other { reason: overgit.sys.format_io_error(e) }),
+    }
+    let .Some(meta) = meta_opt else {
+        return .Err(.Other { reason: "missing legacy overlay at $legacy" })
+    }
+    if meta.kind is .File {
+        return match (try plan_linked_legacy_migration(legacy, preferred)) {
+            .Ok(plan) => .Ok(plan),
+            .Err(e) => .Err(.Other { reason: e.msg }),
+        }
+    }
+    if meta.kind is .Dir {
+        return plan_main_legacy_migration(legacy, preferred)
+    }
+    .Err(.Other { reason: "unsupported overlay metadata type at $legacy" })
+}
+
+priv fn plan_linked_legacy_migration(
+    legacy: str,
+    preferred: str,
+) -> MigrationPlan needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let worktree_git_dir: str = overgit.repo.read_gitfile_target(legacy)?
+    let dir_meta_opt: Option<std.sys.Stat> = try {
+        overgit.sys.lstat_opt(worktree_git_dir)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot stat $worktree_git_dir", e),
+    }
+    let .Some(dir_meta) = dir_meta_opt else {
+        fail overgit.sys.err("worktree admin directory $worktree_git_dir is missing")
+    }
+    if (dir_meta.kind is .Symlink) || !(dir_meta.kind is .Dir) {
+        fail overgit.sys.err("invalid worktree admin directory $worktree_git_dir")
+    }
+    let canon_git_dir: str = overgit.sys.canonicalize_existing(worktree_git_dir)?
+    let back_target: str = overgit.repo.read_admin_gitdir(overgit.repo.path_join(canon_git_dir, "gitdir"))?
+    if !overgit.repo.same_existing_path(back_target, legacy)? {
+        fail overgit.sys.err("worktree admin gitdir does not point back to $legacy")
+    }
+    .Linked {
+        legacy_gitfile: legacy.clone(),
+        preferred_gitfile: preferred.clone(),
+        worktree_git_dir: canon_git_dir,
+    }
+}
+
+priv fn plan_main_legacy_migration(
+    legacy: str,
+    preferred: str,
+) -> Result<MigrationPlan, LegacyBlocker> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let statuses: Vec<overgit.worktree.OverlayWorktreeStatus> = match (try overgit.worktree.inspect_overlay_worktrees(legacy)) {
+        .Ok(s) => s,
+        .Err(e) => return .Err(.Other { reason: e.msg }),
+    }
+    let worktrees: Vec<LinkedWorktreeMigration> = []
+    let stale_unlocked: Vec<overgit.worktree.StaleWorktree> = []
+    for i in 0u64..statuses.len() {
+        match statuses[i] {
+            .ReachableValid { id, gitfile } => {
+                let sibling_gitdir: Option<str> = match (try plan_sibling_gitdir(gitfile)) {
+                    .Ok(s) => s,
+                    .Err(e) => return .Err(.Other { reason: e.msg }),
+                }
+                worktrees.push(LinkedWorktreeMigration {
+                    id: id.clone(),
+                    linked_gitfile: gitfile.clone(),
+                    sibling_gitdir,
+                })
+            },
+            .UnreachableUnlocked { id, admin_dir, target } => {
+                stale_unlocked.push(overgit.worktree.StaleWorktree {
+                    id: id.clone(),
+                    admin_dir: admin_dir.clone(),
+                    target: target.clone(),
+                })
+            },
+            .UnreachableLocked { id, .. } => {
+                return .Err(.LockedWorktree { id: id.clone() })
+            },
+            .ReachableBrokenExternal { id, overgit_dir } => {
+                return .Err(.BrokenExternal {
+                    id: id.clone(),
+                    overgit_dir: overgit_dir.clone(),
+                })
+            },
+            .ReachableInvalid { id, reason } => {
+                return .Err(.Other { reason: "linked worktree $id is invalid: $reason" })
+            },
+            .InvalidAdminEntry { id, reason } => {
+                return .Err(.Other { reason: "worktree admin entry $id is invalid: $reason" })
+            },
+        }
+    }
+    .Ok(.Main {
+        legacy_dir: legacy.clone(),
+        preferred_dir: preferred.clone(),
+        worktrees,
+        stale_unlocked,
+    })
+}
+
+priv fn plan_sibling_gitdir(
+    linked_gitfile: str,
+) -> Option<str> needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let is_dot_git: bool = match overgit.repo.path_file_name(linked_gitfile) {
+        .Some(name) => name == ".git",
+        .None => false,
+    }
+    if is_dot_git {
+        if overgit.repo.path_parent(linked_gitfile) is .Some(parent) {
+            let parent_is_overgit: bool = match overgit.repo.path_file_name(parent) {
+                .Some(pname) => pname == ".overgit",
+                .None => false,
+            }
+            if parent_is_overgit {
+                let candidate: str = overgit.repo.path_join(parent, "gitdir")
+                overgit.repo.ensure_not_symlink(candidate)?
+                let exists: bool = try {
+                    overgit.sys.exists_follow(candidate)?
+                } catch {
+                    e => fail overgit.sys.io_err("cannot inspect $candidate", e),
+                }
+                if exists {
+                    fail overgit.sys.err("linked worktree already has $candidate")
+                }
+                return .Some(candidate)
+            }
+        }
+    }
+    .None
+}
+
+priv fn migrate_legacy_overlay(
+    mut repo: overgit.repo.Repo,
+) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if !repo.uses_legacy_overlay_dir()
+        || repo.has_conflicting_overlay_dirs()
+        || repo.is_broken_external_worktree()?
+    {
+        return []
+    }
+    let .Ok(plan) = legacy_migration_plan(repo) else {
+        return []
+    }
+    match plan {
+        .Linked {
+            legacy_gitfile,
+            preferred_gitfile,
+            worktree_git_dir,
+        } => {
+            try {
+                std.sys.Fs.rename(legacy_gitfile, preferred_gitfile)?
+            } catch {
+                e => fail overgit.sys.io_err("cannot rename $legacy_gitfile to $preferred_gitfile", e),
+            }
+            let admin_bytes: Vec<u8> = str_to_bytes("${preferred_gitfile}\n")
+            overgit.repo.atomic_write(
+                overgit.repo.path_join(worktree_git_dir, "gitdir"),
+                admin_bytes.view_of(),
+            )?
+            repo.invalidate_overlay()
+            []
+        },
+        .Main {
+            legacy_dir,
+            preferred_dir,
+            worktrees,
+            stale_unlocked,
+        } => {
+            let pruned: Vec<str> =
+                overgit.worktree.prune_stale_unlocked(legacy_dir, stale_unlocked.view_of())?
+            try {
+                std.sys.Fs.rename(legacy_dir, preferred_dir)?
+            } catch {
+                e => fail overgit.sys.io_err("cannot rename $legacy_dir to $preferred_dir", e),
+            }
+            for i in 0u64..worktrees.len() {
+                let wt_id: str = worktrees[i].id.clone()
+                let linked_gitfile: str = worktrees[i].linked_gitfile.clone()
+                let new_id_dir: str =
+                    overgit.repo.path_join(overgit.repo.path_join(preferred_dir, "worktrees"), wt_id)
+                let gitfile_bytes: Vec<u8> = str_to_bytes("gitdir: ${new_id_dir}\n")
+                overgit.repo.atomic_write(linked_gitfile, gitfile_bytes.view_of())?
+                if worktrees[i].sibling_gitdir is .Some(sibling_gitdir) {
+                    try {
+                        std.sys.Fs.rename(linked_gitfile, sibling_gitdir)?
+                    } catch {
+                        e => fail overgit.sys.io_err("cannot rename $linked_gitfile to $sibling_gitdir", e),
+                    }
+                    let admin_bytes: Vec<u8> = str_to_bytes("${sibling_gitdir}\n")
+                    overgit.repo.atomic_write(
+                        overgit.repo.path_join(new_id_dir, "gitdir"),
+                        admin_bytes.view_of(),
+                    )?
+                }
+            }
+            repo.invalidate_overlay()
+            pruned
+        },
+    }
+}
+
+// --- Tests ---
+
+priv fn sample_problem(
+    severity: overgit.doctor_findings.Severity,
+    code: str,
+    path: Option<str>,
+    message: str,
+    hint: str,
+) -> overgit.doctor_findings.Problem {
+    overgit.doctor_findings.Problem {
+        severity,
+        code: code.clone(),
+        path: path.clone(),
+        fixable: false,
+        message: message.clone(),
+        hint: hint.clone(),
+    }
+}
+
+priv fn flatten_whitespace(text: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(text.len())
+    let in_ws: bool = true
+    let bytes: [u8] = text
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        let is_ws: bool = b == ' ' || b == '\t' || b == '\n' || b == '\r'
+        if is_ws {
+            if !in_ws {
+                in_ws = true
+            }
+        } else {
+            if in_ws && !out.is_empty() {
+                out.push_byte(' ')
+            }
+            in_ws = false
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+test "doctor: render_human separates warning blocks and expands in verbose mode" {
+    let problems: Vec<overgit.doctor_findings.Problem> = [
+        sample_problem(
+            .Warning,
+            "legacy-overlay-gitdir",
+            .Some(".overgit/.git"),
+            "legacy .overgit/.git migration blocked: linked worktree old is locked and unreachable",
+            "unlock the worktree with overgit git worktree unlock <path> or remove its lock file, run overgit worktree prune, then retry overgit doctor --fix",
+        ),
+        sample_problem(
+            .Warning,
+            "unowned-skip",
+            .Some("file.txt"),
+            "base has an unowned skip-worktree flag",
+            "clear it explicitly if unwanted; doctor does not adopt it",
+        ),
+    ]
+    for i in 1u64..=6u64 {
+        problems.push(sample_problem(
+            .Warning,
+            "base-pull-owned",
+            .Some("f$i"),
+            "fetched upstream changes an owned path",
+            "run overgit base pull",
+        ))
+    }
+    problems.push(sample_problem(
+        .Info,
+        "opaque-directory",
+        .Some("dir_a"),
+        "base files in this directory are hidden while attached",
+        "use overgit untrack <dir> to expose its base files",
+    ))
+    problems.push(sample_problem(
+        .Info,
+        "delete-pattern",
+        .Some("*.bak"),
+        "base files matching this pattern are hidden while attached",
+        "use overgit untrack --pattern <pattern> to expose matching base files",
+    ))
+
+    let cfg: overgit.format.RenderConfig = overgit.format.RenderConfig {
+        width: 72u64,
+        color: false,
+    }
+    let compact_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    render_human_with(mut compact_buf, problems.view_of(), .None, false, cfg)
+    let compact: str = compact_buf.to_str()?
+    let compact_flat: str = flatten_whitespace(compact)
+    assert compact.contains("\n\nwarning: unowned-skip")
+    assert compact.contains("(+1 more)")
+    assert compact_flat.contains(
+        "info: 1 opaque directory, 1 delete pattern active; run overgit list or overgit doctor --verbose to view",
+    )
+    let lines: Vec<str> = compact.lines()
+    for i in 0u64..lines.len() {
+        let line: str = lines[i].clone()
+        if !line.is_empty()
+            && !line.starts_with("warning:")
+            && !line.starts_with("info:")
+            && !line.starts_with("  hint:")
+            && !line.starts_with("  paths:")
+        {
+            assert line.starts_with("      ")
+        }
+    }
+
+    let verbose_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    render_human_with(mut verbose_buf, problems.view_of(), .None, true, cfg)
+    let verbose: str = verbose_buf.to_str()?
+    assert verbose.contains("\"f6\"")
+    assert !verbose.contains("(+1 more)")
+    assert verbose.contains("info: opaque-directory \"dir_a\"")
+    assert verbose.contains("info: delete-pattern \"*.bak\"")
+    assert verbose.contains("\n\ninfo: delete-pattern")
+}
+
+test "doctor: build_fix_report summarizes fixed, skipped, and blocked items" {
+    let initial: Vec<overgit.doctor_findings.Problem> = [
+        overgit.doctor_findings.legacy_overlay_gitdir().at(overgit.repo.LEGACY_OVERLAY_GIT_DIR),
+        overgit.doctor_findings.worktree_drift().at("a.txt"),
+        overgit.doctor_findings.worktree_drift().at("b.txt"),
+        overgit.doctor_findings.orphan_overlay_file().at("orphan.txt"),
+    ]
+    let final_probs: Vec<overgit.doctor_findings.Problem> = [
+        overgit.doctor_findings.orphan_overlay_file().at("orphan.txt"),
+    ]
+    let actions: FixActions = FixActions {
+        recovered_mutation: false,
+        migrated_legacy: true,
+        pruned_worktrees: ["stale-1"],
+        refreshed_hooks: false,
+    }
+    let report: FixReport = build_fix_report(
+        initial.view_of(),
+        final_probs.view_of(),
+        actions,
+        .Ran {
+            has_valid_manifest_candidate: false,
+            indexed_manifest_repair: .None,
+        },
+        false,
+    )
+    assert report.fixed.len() == 3u64
+    assert report.fixed[0u64] == "pruned 1 stale overlay worktree (\"stale-1\")"
+    assert report.fixed[1u64] == "migrated .overgit/.git to .overgit/gitdir"
+    assert report.fixed[2u64] == "repaired worktree-drift (2 paths)"
+    assert report.skipped.len() == 1u64
+    assert report.skipped[0u64] == "orphan-overlay-file \"orphan.txt\": requires --rebuild"
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let cfg: overgit.format.RenderConfig = overgit.format.RenderConfig {
+        width: 92u64,
+        color: false,
+    }
+    render_human_with(mut out, final_probs.view_of(), .Some(report), false, cfg)
+    let text: str = out.to_str()?
+    assert text.contains("fixed: migrated .overgit/.git to .overgit/gitdir")
+    assert text.contains("skipped: orphan-overlay-file \"orphan.txt\": requires --rebuild")
+    assert text.contains("warning: orphan-overlay-file \"orphan.txt\"")
+}
+
+priv fn setup_smoke_repo(
+    root: str,
+) -> overgit.repo.Repo needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let _ = overgit.git.run(root, ["init", "-q", "-b", "main"])?
+    let _ = overgit.git.run(root, ["config", "user.name", "Test"])?
+    let _ = overgit.git.run(root, ["config", "user.email", "test@example.com"])?
+    let _ = overgit.git.run(root, ["config", "commit.gpgsign", "false"])?
+    let base_file: str = overgit.repo.path_join(root, "base.txt")
+    let base_bytes: Vec<u8> = std.bytes.of_str("base\n")
+    overgit.repo.atomic_write(base_file, base_bytes.view_of())?
+    let _ = overgit.git.run(root, ["add", "base.txt"])?
+    let _ = overgit.git.run(root, ["commit", "-q", "-m", "init"])?
+
+    let repo: overgit.repo.Repo = overgit.repo.Repo.discover(root)?
+    let ov_root: str = overgit.repo.path_join(root, ".overgit")
+    try {
+        std.sys.Fs.make_dir_all(ov_root)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot create .overgit", e),
+    }
+    let protection: Vec<u8> =
+        overgit.ops.exclude_bytes(mut repo, .Some(overgit.model.Manifest.default()), true)?
+    repo.protect(protection.view_of())?
+    let init_cmd: overgit.git.GitCmd = repo.overlay_cmd()
+    init_cmd.args(["init", "-q", "--initial-branch", "main"])
+    let _ = init_cmd.run_checked()?
+    overgit.bootstrap.configure(mut repo)?
+    let _ = repo.overlay(["config", "user.name", "Test"])?
+    let _ = repo.overlay(["config", "user.email", "test@example.com"])?
+    let _ = repo.overlay(["config", "commit.gpgsign", "false"])?
+    repo.save_manifest(overgit.model.Manifest.default())?
+    overgit.repo.Repo.discover(root)?
+}
+
+priv fn smoke_test_body(
+    root: str,
+) needs { overgit.format.ColorConfig, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty } fails { overgit.sys.OvergitError } {
+    let repo: overgit.repo.Repo = setup_smoke_repo(root)?
+
+    // Unborn overlay produces warning `overlay-unborn` and exit code 4
+    let initial_probs: Vec<overgit.doctor_findings.Problem> = diagnose(mut repo)?
+    assert initial_probs.len() == 1u64
+    assert initial_probs[0u64].code == "overlay-unborn"
+    assert run(mut repo, false, false, true, false, false)? == 4u8
+
+    // Commit overlay so it becomes healthy (exit code 0)
+    let _ = repo.overlay(["commit", "-q", "-m", "overlay init"])?
+    assert run(mut repo, false, false, false, false, false)? == 0u8
+    assert run(mut repo, false, false, true, false, false)? == 0u8
+
+    // Add a local file, commit it, then delete it from worktree to trigger worktree-drift
+    let note_path: str = overgit.repo.path_join(root, "note.txt")
+    let note_bytes: Vec<u8> = std.bytes.of_str("private note\n")
+    overgit.repo.atomic_write(note_path, note_bytes.view_of())?
+    assert overgit.ops.add(mut repo, ["note.txt"], false, .Auto, true)? == 0u8
+    let _ = repo.overlay(["commit", "-q", "-m", "add note"])?
+
+    try {
+        std.sys.Fs.remove(note_path)?
+    } catch {
+        e => fail overgit.sys.io_err("remove note", e),
+    }
+    assert run(mut repo, false, false, false, false, true)? == 4u8
+    let drift_probs: Vec<overgit.doctor_findings.Problem> = diagnose(mut repo)?
+    assert has_code(drift_probs.view_of(), "worktree-drift")
+
+    // Fix restores worktree-drift and returns exit code 0
+    assert run(mut repo, true, false, false, false, false)? == 0u8
+    let restored: str = try {
+        std.sys.Fs.read_text(note_path)?
+    } catch {
+        std.sys.IoError { .. } => fail overgit.sys.err("read note io"),
+        std.Malformed { .. } => fail overgit.sys.err("read note utf8"),
+    }
+    assert restored == "private note\n"
+
+    // Stage an undeclared file in overlay index to trigger orphan-overlay-file
+    let orphan_path: str = overgit.repo.path_join(root, "orphan.txt")
+    overgit.repo.atomic_write(orphan_path, std.bytes.of_str("orphan\n").view_of())?
+    repo.stage("orphan.txt", overgit.model.Snapshot.regular(std.bytes.of_str("orphan\n")))?
+    let orphan_probs: Vec<overgit.doctor_findings.Problem> = diagnose(mut repo)?
+    assert has_code(orphan_probs.view_of(), "orphan-overlay-file")
+    // Plain --fix does not adopt orphans without --rebuild
+    assert run(mut repo, true, false, false, false, true)? == 4u8
+    // --fix --rebuild adopts the orphan and clears warnings
+    assert run(mut repo, true, true, false, false, true)? == 0u8
+    let rebuilt_manifest: overgit.model.Manifest = repo.manifest()?
+    assert rebuilt_manifest.entries.contains("orphan.txt")
+
+    // Simulate legacy .overgit/.git layout and verify doctor --fix migrates to .overgit/gitdir
+    let preferred: str = overgit.repo.path_join(root, overgit.repo.OVERLAY_GIT_DIR)
+    let legacy: str = overgit.repo.path_join(root, overgit.repo.LEGACY_OVERLAY_GIT_DIR)
+    try {
+        std.sys.Fs.rename(preferred, legacy)?
+    } catch {
+        e => fail overgit.sys.io_err("rename legacy", e),
+    }
+    repo.invalidate_overlay()
+    let legacy_probs: Vec<overgit.doctor_findings.Problem> = diagnose(mut repo)?
+    assert has_code(legacy_probs.view_of(), "legacy-overlay-gitdir")
+
+    assert run(mut repo, true, false, false, false, true)? == 0u8
+    assert exists_follow_bool(preferred)
+    assert !exists_follow_bool(legacy)
+}
+
+test "doctor: real-Git smoke test for diagnose, fix, rebuild, legacy migration, and exit codes" {
+    provide { overgit.format.ColorConfig.Fixed(.Never), std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.Stdio.Capture, std.sys.Tty.Live } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("overgit-doctor-smoke-")?
+        defer dir.close_quiet()
+        let root: str = std.sys.Fs.resolve(dir.path())?
+        smoke_test_body(root)?
+    }
+}

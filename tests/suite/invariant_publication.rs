@@ -437,7 +437,7 @@ impl ReferenceHookBridge {
         assert!(fs::create_dir_all(&bridge_dir).is_ok());
         assert!(fs::create_dir_all(&original_hooks).is_ok());
         let bridge_hook = bridge_dir.join("reference-transaction");
-        assert!(symlink(OVERGIT, &bridge_hook).is_ok());
+        assert!(symlink(support::overgit_bin(), &bridge_hook).is_ok());
         let overlay_git_dir = overlay_dir.canonicalize().unwrap_or(overlay_dir);
 
         Self {

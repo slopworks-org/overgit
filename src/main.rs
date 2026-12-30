@@ -248,7 +248,7 @@ commands! {
     };
     Push("Push the overlay using Git options\n\nArguments are forwarded to git push. Use -- before Git arguments to forward\nhelp, for example overgit push -- --help. Git exit status is preserved.\n\nOverrides and whiteouts include original base snapshots in overlay history;\npush only to recipients permitted to read those files.") {
         args: Vec<String> [trailing_var_arg = true, allow_hyphen_values = true],
-    } Lock(repo) => repo.forward("push", &args);
+    } Lock(repo) => repo.forward_locked("push", &args);
     Pull("Fetch and integrate overlay changes directly into the working tree\n\nCommit overlay changes first. Fetches into .overgit/gitdir and applies\nfast-forward, merge, or --rebase directly to the working tree while keeping\nbase git status clean.\n\nOn conflicts, exits 3 with conflict markers written directly in the working\ntree:\n  # Edit conflicted files\n  overgit pull --continue\n  overgit pull --abort") {
         cont: bool [long = "continue", conflicts_with = "abort"] "Finish a conflicted pull after resolving conflict markers",
         abort: bool [long] "Abort a conflicted pull and restore pre-pull state",
@@ -310,7 +310,7 @@ commands! {
     #[command(hide = true)]
     Fetch("Fetch the overlay using Git options\n\nArguments are forwarded to git fetch against the overlay. Use -- before Git\narguments to forward help, for example overgit fetch -- --help. Git exit status\nis preserved.") {
         args: Vec<String> [trailing_var_arg = true, allow_hyphen_values = true],
-    } Lock(repo) => repo.forward("fetch", &args);
+    } Lock(repo) => repo.forward_locked("fetch", &args);
     #[command(hide = true)]
     Attach("Restore saved overlay files and local Git state onto disk\n\nRestores saved overlay files and local Git state onto disk (and hides masked\nbase files) without merging upstream base changes. Use overgit sync to merge\nupstream changes into your owned files. Refuses to overwrite uncommitted edits\nunless --force is given; clean base files are overwritten automatically.\n\nEveryday base update:\n  overgit base pull\n\nManual base update workflow:\n  overgit detach && git pull && overgit attach && overgit sync\n\nRaw git clean -xfd/-Xfd and raw git stash -a/--all can delete .overgit.\nUse overgit base clean or overgit base stash -u instead.") {
         dry_run: bool [short = 'n', long] "Preview without writing; exit 4 if changes are needed",
@@ -366,7 +366,7 @@ commands! {
     #[command(hide = true)]
     Git("Run arbitrary Git against the overlay, bypassing overgit safeguards\n\nRuns Git directly against the overlay and can modify its manifest, index, and\nworking files outside overgit safeguards. Exit status is preserved.") {
         args: Vec<String> [required = true, trailing_var_arg = true, allow_hyphen_values = true],
-    } Lock(repo) => repo.passthrough(args);
+    } Lock(repo) => repo.passthrough_locked(args);
     #[command(hide = true)]
     Update("Update overgit to the latest build on the configured update channel\n\nDownloads the latest verified release archive from GitHub, checks its SHA-256\nchecksum and reported version, and atomically replaces the running executable.\n\nChannels:\n  main    Latest builds from the main branch (default)\n\nExamples:\n  overgit update                  Install the latest build on the saved channel\n  overgit update --check          Check for updates without installing\n  overgit update --channel main   Select the main channel and update\n  overgit update --force          Reinstall even if already up to date\n\nRequires curl and tar.") {
         check: bool [long] "Check for updates without installing or changing settings",

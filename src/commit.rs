@@ -75,6 +75,7 @@ fn with_hooks<T>(
     git.env(ORIGINAL, &original)
         .env(ROOT, &repo.root)
         .env(BRIDGE, hooks.path())
+        .env(crate::repo::LOCK_OWNER_ENV, &repo.common)
         .arg("-c")
         .arg(format!("core.hooksPath={}", hooks.path().display()))
         .arg("commit");

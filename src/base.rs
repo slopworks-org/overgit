@@ -438,19 +438,23 @@ pub fn run(cwd: &Path, args: &[OsString]) -> Result<i32> {
     ensure!(same, "Git directory does not match the base worktree");
     child.env("OVERGIT_SKIP_HOOKS", "1");
     // Reads can run inside a hook. Older hooks must see the repository lock during writes.
-    let mut git_status = || -> Result<i32> {
+    let git_status = |child: &mut Command| -> Result<i32> {
         let status = child.status().context("cannot start Git")?;
         Ok(status.code().unwrap_or(128 + status.signal().unwrap_or(0)))
     };
-    let read = (hooks == ReadOnly).then(&mut git_status);
-    let lock = repo.lock();
+    let lock = if hooks == ReadOnly {
+        repo.try_lock()
+    } else {
+        repo.lock()
+    };
     if let Err(error) = &lock
         && matches!(error.downcast_ref(), Some(TryLockError::WouldBlock))
-        && let Some(status) = read
+        && hooks == ReadOnly
     {
-        return status;
+        return git_status(&mut child);
     }
     let _lock = lock?;
+    child.env(crate::repo::LOCK_OWNER_ENV, &repo.common);
     mutation::assert_clear(&repo)?;
     if writes && !repo.detached() {
         repo.assert_idle()?;
@@ -471,7 +475,7 @@ pub fn run(cwd: &Path, args: &[OsString]) -> Result<i32> {
     } else {
         (None, false)
     };
-    let result = read.unwrap_or_else(git_status);
+    let result = git_status(&mut child);
     if owned {
         let reattached = match finish(&repo.root, notify) {
             Ok(reattached) => reattached,

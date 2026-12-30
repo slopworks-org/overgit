@@ -738,6 +738,8 @@ pub fn worktree_add(
     repo.overlay(["rev-parse", "--verify", "HEAD"])?;
     let target = repo.cwd.join(path);
     let mut base = repo.base_cmd();
+    base.env("OVERGIT_SKIP_HOOKS", "1")
+        .env(crate::repo::LOCK_OWNER_ENV, &repo.common);
     base.args(["worktree", "add"]);
     if let Some(branch) = branch {
         base.args(["-b", branch]);

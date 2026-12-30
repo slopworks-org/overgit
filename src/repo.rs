@@ -9,7 +9,7 @@ use once_cell::unsync::OnceCell;
 use std::{
     collections::{BTreeMap, BTreeSet},
     ffi::OsStr,
-    fs::{self, File},
+    fs::{self, File, TryLockError},
     io::Write as _,
     os::unix::{
         ffi::{OsStrExt as _, OsStringExt as _},
@@ -17,10 +17,15 @@ use std::{
     },
     path::{Component, Path, PathBuf},
     process::Command,
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 pub const OVERLAY_GIT_DIR: &str = ".overgit/gitdir";
+pub const LOCK_OWNER_ENV: &str = "OVERGIT_LOCK_COMMON";
+
+const DEFAULT_LOCK_TIMEOUT_MS: u64 = 30_000;
+const INITIAL_LOCK_POLL_MS: u64 = 10;
+const MAX_LOCK_POLL_MS: u64 = 100;
 
 #[derive(Clone, Debug)]
 pub struct Repo {
@@ -373,26 +378,107 @@ impl Repo {
     pub fn forward(&self, command: &str, args: &[String]) -> Result<i32> {
         self.passthrough(std::iter::once(command).chain(args.iter().map(String::as_str)))
     }
-    pub fn passthrough(&self, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<i32> {
-        Ok(self
-            .interactive_cmd()
-            .args(args)
-            .status()?
-            .code()
-            .unwrap_or(1))
+    pub fn forward_locked(&self, command: &str, args: &[String]) -> Result<i32> {
+        self.passthrough_locked(std::iter::once(command).chain(args.iter().map(String::as_str)))
     }
-    pub fn lock(&self) -> Result<File> {
-        self.metadata_safe()?;
-        ensure_not_symlink(&self.common.join("overgit.lock"))?;
+    pub fn passthrough(&self, args: impl IntoIterator<Item = impl AsRef<OsStr>>) -> Result<i32> {
+        self.run_interactive(args, false)
+    }
+    pub fn passthrough_locked(
+        &self,
+        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+    ) -> Result<i32> {
+        self.run_interactive(args, true)
+    }
+    fn run_interactive(
+        &self,
+        args: impl IntoIterator<Item = impl AsRef<OsStr>>,
+        locked: bool,
+    ) -> Result<i32> {
+        let mut command = self.interactive_cmd();
+        if locked {
+            command.env(LOCK_OWNER_ENV, &self.common);
+        }
+        Ok(command.args(args).status()?.code().unwrap_or(1))
+    }
+    fn open_lock_file(&self) -> Result<(PathBuf, File)> {
+        ensure_not_symlink(&self.common)?;
+        let lock_path = self.common.join("overgit.lock");
+        ensure_not_symlink(&lock_path)?;
         let file = File::options()
             .read(true)
             .write(true)
             .create(true)
             .truncate(false)
-            .open(self.common.join("overgit.lock"))?;
+            .open(&lock_path)?;
+        Ok((lock_path, file))
+    }
+    fn holds_lock_for_common(&self) -> bool {
+        let Some(owner) = std::env::var_os(LOCK_OWNER_ENV) else {
+            return false;
+        };
+        let owner_path = Path::new(&owner);
+        if owner_path == self.common {
+            return true;
+        }
+        matches!(
+            (owner_path.canonicalize(), self.common.canonicalize()),
+            (Ok(a), Ok(b)) if a == b
+        )
+    }
+    pub fn try_lock(&self) -> Result<File> {
+        let (lock_path, file) = self.open_lock_file()?;
         file.try_lock()
             .context("another overgit command holds the repository lock")?;
+        ensure_not_symlink(&lock_path)?;
+        self.metadata_safe()?;
         Ok(file)
+    }
+    pub fn lock(&self) -> Result<File> {
+        let (lock_path, file) = self.open_lock_file()?;
+        match file.try_lock() {
+            Ok(()) => {
+                ensure_not_symlink(&lock_path)?;
+                self.metadata_safe()?;
+                return Ok(file);
+            }
+            Err(TryLockError::WouldBlock) => {}
+            Err(error) => {
+                return Err(error).context("another overgit command holds the repository lock");
+            }
+        }
+        // Fail fast when a hook spawned while holding this repository's lock re-enters Overgit.
+        if self.holds_lock_for_common() {
+            return Err(TryLockError::WouldBlock)
+                .context("another overgit command holds the repository lock");
+        }
+        let timeout_override = std::env::var("OVERGIT_TEST_LOCK_TIMEOUT_MS").ok();
+        let timeout = Duration::from_millis(lock_timeout_ms(timeout_override.as_deref()));
+        let start = Instant::now();
+        let mut delay_ms = INITIAL_LOCK_POLL_MS;
+        loop {
+            let elapsed = start.elapsed();
+            if elapsed >= timeout {
+                return Err(TryLockError::WouldBlock)
+                    .context("another overgit command holds the repository lock");
+            }
+            let remaining = timeout.saturating_sub(elapsed);
+            let sleep_for = Duration::from_millis(delay_ms).min(remaining);
+            std::thread::sleep(sleep_for);
+            match file.try_lock() {
+                Ok(()) => {
+                    ensure_not_symlink(&lock_path)?;
+                    self.metadata_safe()?;
+                    return Ok(file);
+                }
+                Err(TryLockError::WouldBlock) => {
+                    delay_ms = delay_ms.saturating_mul(2).min(MAX_LOCK_POLL_MS);
+                }
+                Err(error) => {
+                    return Err(error).context("another overgit command holds the repository lock");
+                }
+            }
+        }
     }
     pub fn base_operation(&self) -> Result<Option<&'static str>> {
         for marker in [
@@ -1497,9 +1583,16 @@ fn ensure_git_metadata(directory: &Path) -> Result<()> {
         ensure_metadata_tree(&directory.join(relative))?;
     }
     let objects = directory.join("objects");
-    if objects.is_dir() {
-        for entry in fs::read_dir(objects)? {
-            ensure_not_symlink(&entry?.path())?;
+    if objects.is_dir()
+        && let Some(entries) = optional(fs::read_dir(objects))?
+    {
+        for entry in entries {
+            let entry = match entry {
+                Ok(entry) => entry,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error.into()),
+            };
+            ensure_not_symlink(&entry.path())?;
         }
     }
     Ok(())
@@ -1508,14 +1601,32 @@ fn ensure_metadata_tree(directory: &Path) -> Result<()> {
     if !directory.is_dir() {
         return Ok(());
     }
-    for entry in fs::read_dir(directory)? {
-        let entry = entry?;
-        ensure_not_symlink(&entry.path())?;
-        if entry.file_type()?.is_dir() {
-            ensure_metadata_tree(&entry.path())?;
+    let Some(entries) = optional(fs::read_dir(directory))? else {
+        return Ok(());
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        let path = entry.path();
+        ensure_not_symlink(&path)?;
+        let file_type = match entry.file_type() {
+            Ok(file_type) => file_type,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error.into()),
+        };
+        if file_type.is_dir() {
+            ensure_metadata_tree(&path)?;
         }
     }
     Ok(())
+}
+fn lock_timeout_ms(override_val: Option<&str>) -> u64 {
+    override_val
+        .and_then(|value| value.parse::<u64>().ok())
+        .unwrap_or(DEFAULT_LOCK_TIMEOUT_MS)
 }
 pub(crate) fn read_gitfile_target(gitfile: &Path) -> Result<PathBuf> {
     ensure_not_symlink(gitfile)?;
@@ -1667,4 +1778,20 @@ fn index_header(header: &[u8]) -> Result<(&str, &str, Option<&str>)> {
         fields.next().context("index oid missing")?,
         fields.next(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEFAULT_LOCK_TIMEOUT_MS, lock_timeout_ms};
+
+    #[test]
+    fn lock_timeout_uses_default_or_valid_override() {
+        assert_eq!(lock_timeout_ms(None), DEFAULT_LOCK_TIMEOUT_MS);
+        assert_eq!(lock_timeout_ms(Some("150")), 150);
+        assert_eq!(lock_timeout_ms(Some("0")), 0);
+        assert_eq!(lock_timeout_ms(Some("")), DEFAULT_LOCK_TIMEOUT_MS);
+        assert_eq!(lock_timeout_ms(Some("invalid")), DEFAULT_LOCK_TIMEOUT_MS);
+        assert_eq!(lock_timeout_ms(Some("-1")), DEFAULT_LOCK_TIMEOUT_MS);
+        assert_eq!(lock_timeout_ms(Some(&u64::MAX.to_string())), u64::MAX);
+    }
 }

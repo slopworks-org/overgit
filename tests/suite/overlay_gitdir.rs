@@ -1,7 +1,8 @@
 #[cfg(test)]
 mod tests {
     use crate::support::{
-        OutputExt as _, Sandbox, assert_file, checked, cli, cli_code, command, git_ok, row, write,
+        OVERGIT, OutputExt as _, Sandbox, assert_file, checked, cli, cli_code, command, git_ok,
+        row, write,
     };
     use std::{
         fs,
@@ -779,14 +780,7 @@ mod tests {
         fs::remove_dir_all(&stale_one).unwrap();
 
         // Real prune acquires the repo write lock (.git/overgit.lock), while --dry-run does not.
-        let lock_file = fs::File::options()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(sandbox.root.join(".git/overgit.lock"))
-            .unwrap();
-        lock_file.try_lock().unwrap();
+        let lock_file = lock_repo(&sandbox.root);
 
         let dry_while_locked = sandbox
             .cli("worktree prune --dry-run", 4)
@@ -798,7 +792,13 @@ mod tests {
             "{dry_while_locked:?}"
         );
 
-        let prune_while_locked = sandbox.cli("worktree prune", 1);
+        let prune_while_locked = checked(
+            sandbox
+                .command(OVERGIT)
+                .env("OVERGIT_TEST_LOCK_TIMEOUT_MS", "50")
+                .args(["worktree", "prune"]),
+            1,
+        );
         assert!(
             prune_while_locked
                 .stderr_text()
@@ -874,6 +874,18 @@ mod tests {
             .into_owned();
         assert!(quiet_prune.is_empty(), "{quiet_prune:?}");
         assert!(!stale_two_admin.exists());
+    }
+
+    fn lock_repo(root: &Path) -> fs::File {
+        let file = fs::File::options()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(root.join(".git/overgit.lock"))
+            .unwrap();
+        file.try_lock().unwrap();
+        file
     }
 
     fn read_linked_admin_dir(linked: &Path) -> PathBuf {

@@ -721,7 +721,7 @@ echo 'hook ran'
 "#,
     );
     sandbox.run("hooks install");
-    let binary = env!("CARGO_BIN_EXE_overgit");
+    let binary = crate::support::overgit_bin();
     let output = isolated(Command::new(binary).current_dir(&sandbox.root))
         .env("TEST_OVERGIT", binary)
         .args(["base", "checkout", "-b", "next"])
@@ -922,7 +922,7 @@ fn shell_aliases_external_commands_and_alias_cycles_keep_git_behavior() {
     let old_path = std::env::var_os("PATH").unwrap();
     let path =
         std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&old_path))).unwrap();
-    let out = isolated(Command::new(env!("CARGO_BIN_EXE_overgit")).current_dir(root))
+    let out = isolated(Command::new(crate::support::overgit_bin()).current_dir(root))
         .env("PATH", path)
         .args(["base", "extra-test"])
         .output()
@@ -967,7 +967,7 @@ test "$(cat owned)" = base
         fs::Permissions::from_mode(0o755),
     )
     .unwrap();
-    let binary = env!("CARGO_BIN_EXE_overgit");
+    let binary = crate::support::overgit_bin();
     let run = |branch| {
         isolated(Command::new(binary).current_dir(root))
             .env("TEST_OVERGIT", binary)

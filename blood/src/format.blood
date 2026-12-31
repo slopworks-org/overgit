@@ -1,0 +1,1129 @@
+namespace overgit.format
+
+pub const DEFAULT_WIDTH: u64 = 92
+pub const MIN_WIDTH: u64 = 40
+
+priv const ANSI_BOLD: str = "\x1b[1m"
+priv const ANSI_RESET: str = "\x1b[0m"
+
+@derive(Copy, Eq, Show)
+pub enum ColorChoice {
+    Auto,
+    Always,
+    Never,
+}
+
+pub fn ColorChoice.parse(value: str) -> ColorChoice {
+    if value == "always" {
+        .Always
+    } else if value == "never" {
+        .Never
+    } else {
+        .Auto
+    }
+}
+
+pub service ColorConfig default ColorConfig.Auto {
+    fn choice() -> ColorChoice;
+}
+
+pub layer ColorConfig.Auto: ColorConfig {
+    fn choice() -> ColorChoice { .Auto }
+}
+
+pub layer ColorConfig.Fixed(choice: ColorChoice): ColorConfig {
+    fn choice() -> ColorChoice { choice }
+}
+
+pub fn use_color(is_tty: bool) -> bool needs { ColorConfig, std.sys.Env } {
+    use_color_for(ColorConfig.choice(), is_tty)
+}
+
+pub fn use_color_for(choice: ColorChoice, is_tty: bool) -> bool needs { std.sys.Env } {
+    use_color_with_env(
+        choice,
+        is_tty,
+        std.sys.Env.var("NO_COLOR"),
+        std.sys.Env.var("TERM"),
+    )
+}
+
+priv fn use_color_with_env(
+    choice: ColorChoice,
+    is_tty: bool,
+    no_color: Option<str>,
+    term: Option<str>,
+) -> bool {
+    match choice {
+        .Always => true,
+        .Never => false,
+        .Auto => {
+            let no_color_empty: bool = match no_color {
+                .None => true,
+                .Some(v) => v.is_empty(),
+            }
+            let term_not_dumb: bool = match term {
+                .None => true,
+                .Some(v) => v != "dumb",
+            }
+            is_tty && no_color_empty && term_not_dumb
+        },
+    }
+}
+
+pub fn stdout_is_tty() -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.is_tty(1i32)
+}
+
+pub fn stderr_is_tty() -> bool needs { std.sys.Stdio } {
+    std.sys.Stdio.is_tty(2i32)
+}
+
+pub fn terminal_width(is_tty: bool) -> u64 needs { std.sys.Env, std.sys.Fs, std.sys.Tty } {
+    if std.sys.Env.var("COLUMNS") is .Some(raw) {
+        let trimmed: str = raw.trim()
+        let parsed: Option<u64> = try {
+            .Some(std.num.parse_u64(trimmed)?)
+        } catch {
+            std.Malformed { .. } => .None,
+            std.Overflow {} => .None,
+        }
+        if parsed is .Some(cols) && cols > 0 {
+            return if cols < MIN_WIDTH { MIN_WIDTH } else { cols }
+        }
+    }
+    if is_tty {
+        if tty_columns() is .Some(cols) {
+            return if cols < MIN_WIDTH { MIN_WIDTH } else { cols }
+        }
+    }
+    DEFAULT_WIDTH
+}
+
+priv fn tty_columns() -> Option<u64> needs { std.sys.Fs, std.sys.Tty } {
+    try {
+        let fd: std.os.Fd = std.sys.Fs.open("/dev/tty", std.sys.OpenHow.Read)?
+        let ws_res: Result<std.sys.Winsize, std.sys.IoError> = try std.sys.Tty.winsize(fd)
+        let _ = try std.sys.Fs.close(move fd)
+        match ws_res {
+            .Ok(ws) if ws.cols > 0u16 => .Some(ws.cols.to_u64()),
+            _ => .None,
+        }
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub struct RenderConfig {
+    pub width: u64,
+    pub color: bool,
+}
+
+pub fn RenderConfig.stdout() -> RenderConfig needs { ColorConfig, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Tty } {
+    RenderConfig.for_stdout(ColorConfig.choice())
+}
+
+pub fn RenderConfig.stderr() -> RenderConfig needs { ColorConfig, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Tty } {
+    RenderConfig.for_stderr(ColorConfig.choice())
+}
+
+pub fn RenderConfig.for_stdout(choice: ColorChoice) -> RenderConfig needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Tty } {
+    let is_tty: bool = stdout_is_tty()
+    RenderConfig {
+        width: terminal_width(is_tty),
+        color: use_color_for(choice, is_tty),
+    }
+}
+
+pub fn RenderConfig.for_stderr(choice: ColorChoice) -> RenderConfig needs { std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Tty } {
+    let is_tty: bool = stderr_is_tty()
+    RenderConfig {
+        width: terminal_width(is_tty),
+        color: use_color_for(choice, is_tty),
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Style {
+    Warning,
+    Info,
+    Success,
+    Hint,
+    Dim,
+    Error,
+}
+
+pub fn Style.ansi_code(s: Style) -> str {
+    match s {
+        .Warning => "\x1b[1;33m",
+        .Info => "\x1b[1;36m",
+        .Success => "\x1b[1;32m",
+        .Hint => "\x1b[36m",
+        .Dim => "\x1b[2m",
+        .Error => "\x1b[1;31m",
+    }
+}
+
+priv fn is_unicode_control(c: u32) -> bool {
+    c <= 0x1Fu32 || (c >= 0x7Fu32 && c <= 0x9Fu32)
+}
+
+priv fn is_unicode_whitespace(c: u32) -> bool {
+    (c >= 0x09u32 && c <= 0x0Du32)
+        || c == 0x20u32
+        || c == 0x85u32
+        || c == 0xA0u32
+        || c == 0x1680u32
+        || (c >= 0x2000u32 && c <= 0x200Au32)
+        || c == 0x2028u32
+        || c == 0x2029u32
+        || c == 0x202Fu32
+        || c == 0x205Fu32
+        || c == 0x3000u32
+}
+
+priv fn is_bidi_format(c: u32) -> bool {
+    c == 0x200Eu32
+        || c == 0x200Fu32
+        || (c >= 0x202Au32 && c <= 0x202Eu32)
+        || (c >= 0x2066u32 && c <= 0x2069u32)
+}
+
+priv fn push_hex_u32(mut out: str, v: u32) {
+    if v == 0u32 {
+        out.push("0")
+        return
+    }
+    let digits: [u8; 8] = [0u8; 8]
+    let len: u64 = 0
+    let cur: u32 = v
+    while cur > 0u32 {
+        digits[len] = std.enc.hex_digit_lower((cur & 0xFu32).to_u64())
+        cur = cur >> 4u32
+        len += 1
+    }
+    let i: u64 = len
+    while i > 0 {
+        i -= 1
+        let d: u8 = digits[i]
+        if d < 128u8 {
+            std.text.push_byte(mut out, d)
+        }
+    }
+}
+
+/// Formats `s` like Rust's `format!("{s:?}")`: double-quoted with standard escapes.
+pub fn debug_quote(s: str) -> str {
+    let out: str = std.text.with_capacity(s.len() + 2)
+    out.push("\"")
+    for c: u32 in s.chars() {
+        if c == '\t' {
+            out.push("\\t")
+        } else if c == '\r' {
+            out.push("\\r")
+        } else if c == '\n' {
+            out.push("\\n")
+        } else if c == '\\' {
+            out.push("\\\\")
+        } else if c == '"' {
+            out.push("\\\"")
+        } else if is_unicode_control(c) || is_bidi_format(c) {
+            out.push("\\u{")
+            push_hex_u32(mut out, c)
+            out.push("}")
+        } else {
+            std.text.push_scalar(mut out, c)
+        }
+    }
+    out.push("\"")
+    out
+}
+
+pub fn display_path(path: str) -> str {
+    let needs_quoting: bool = path.is_empty()
+    if !needs_quoting {
+        for c: u32 in path.chars() {
+            if is_unicode_control(c)
+                || is_unicode_whitespace(c)
+                || c == '"'
+                || c == '\''
+                || c == '\\'
+                || is_bidi_format(c)
+            {
+                needs_quoting = true
+                break
+            }
+        }
+    }
+    if needs_quoting {
+        debug_quote(path)
+    } else {
+        path.clone()
+    }
+}
+
+pub fn write_styled(mut out: std.bytes.Bytes, color: bool, style: Style, text: str) {
+    if color && !text.is_empty() {
+        out.push_str(style.ansi_code())
+        out.push_str(text)
+        out.push_str(ANSI_RESET)
+    } else {
+        out.push_str(text)
+    }
+}
+
+pub fn write_error(mut out: std.bytes.Bytes, cfg: RenderConfig, message: str) {
+    write_labeled(mut out, cfg, "", "overgit:", .Error, message)
+}
+
+pub fn eprintln_error(message: str) needs { ColorConfig, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Tty } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_error(mut buf, RenderConfig.stderr(), message)
+    let _ = try std.sys.Stdio.write_err_bytes(buf.view_of())
+}
+
+pub fn eprintln_labeled(
+    leading_indent: str,
+    label: str,
+    label_style: Style,
+    body: str,
+) needs { ColorConfig, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Tty } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_labeled(mut buf, RenderConfig.stderr(), leading_indent, label, label_style, body)
+    let _ = try std.sys.Stdio.write_err_bytes(buf.view_of())
+}
+
+pub fn println_labeled(
+    leading_indent: str,
+    label: str,
+    label_style: Style,
+    body: str,
+) needs { ColorConfig, std.sys.Env, std.sys.Stdio, std.sys.Fs, std.sys.Tty } {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_labeled(mut buf, RenderConfig.stdout(), leading_indent, label, label_style, body)
+    let _ = try std.sys.Stdio.write_out(buf.view_of())
+}
+
+priv fn push_spaces(mut out: std.bytes.Bytes, count: u64) {
+    for _i in 0..count {
+        out.push_byte(' ')
+    }
+}
+
+pub fn write_labeled(
+    mut out: std.bytes.Bytes,
+    cfg: RenderConfig,
+    leading_indent: str,
+    label: str,
+    label_style: Style,
+    body: str,
+) {
+    out.push_str(leading_indent)
+    write_styled(mut out, cfg.color, label_style, label)
+    let trimmed: str = body.trim()
+    if trimmed.is_empty() {
+        out.push_byte('\n')
+        return
+    }
+    let cont_width: u64 = visible_len(leading_indent) + visible_len(label) + 1
+    let width: u64 = if cfg.width < MIN_WIDTH { MIN_WIDTH } else { cfg.width }
+    let tokens: Vec<StyledToken> = tokenize_body(trimmed)
+    let col: u64 = cont_width
+    out.push_byte(' ')
+    let line_has_token: bool = false
+    let bold_open: bool = false
+    for i in 0..tokens.len() {
+        let gap: u64 = if line_has_token { tokens[i].gap_before } else { 0 }
+        let token_width: u64 = visible_len(tokens[i].text)
+        if line_has_token && col + gap + token_width > width {
+            if bold_open {
+                out.push_str(ANSI_RESET)
+                bold_open = false
+            }
+            out.push_byte('\n')
+            push_spaces(mut out, cont_width)
+            col = cont_width
+            bold_open = write_token(mut out, cfg.color, tokens[i], bold_open)
+            col += token_width
+        } else {
+            if gap > 0 {
+                if cfg.color && tokens[i].join_bold {
+                    if !bold_open {
+                        out.push_str(ANSI_BOLD)
+                        bold_open = true
+                    }
+                } else if bold_open {
+                    out.push_str(ANSI_RESET)
+                    bold_open = false
+                }
+                push_spaces(mut out, gap)
+                col += gap
+            }
+            bold_open = write_token(mut out, cfg.color, tokens[i], bold_open)
+            col += token_width
+            line_has_token = true
+        }
+    }
+    if bold_open {
+        out.push_str(ANSI_RESET)
+    }
+    out.push_byte('\n')
+}
+
+pub fn write_path_list(
+    mut out: std.bytes.Bytes,
+    cfg: RenderConfig,
+    leading_indent: str,
+    label: str,
+    paths: [str],
+    remaining_more: u64,
+) {
+    if paths.len() == 0 {
+        return
+    }
+    let extra: u64 = if remaining_more > 0 { 1 } else { 0 }
+    let items: Vec<str> = Vec.with_capacity(paths.len() + extra)
+    for idx in 0..paths.len() {
+        let quoted: str = debug_quote(paths[idx])
+        if idx + 1 < paths.len() {
+            quoted.push(",")
+        }
+        items.push(move quoted)
+    }
+    if remaining_more > 0 {
+        items.push("(+${remaining_more} more)")
+    }
+    out.push_str(leading_indent)
+    write_styled(mut out, cfg.color, .Dim, label)
+    let cont_width: u64 = visible_len(leading_indent) + visible_len(label) + 1
+    let width: u64 = if cfg.width < MIN_WIDTH { MIN_WIDTH } else { cfg.width }
+    out.push_byte(' ')
+    let col: u64 = cont_width
+    let line_has_item: bool = false
+    for idx in 0..items.len() {
+        let item_width: u64 = visible_len(items[idx])
+        let gap: u64 = if line_has_item { 1 } else { 0 }
+        if line_has_item && col + gap + item_width > width {
+            out.push_byte('\n')
+            push_spaces(mut out, cont_width)
+            col = cont_width
+            out.push_str(items[idx])
+            col += item_width
+        } else {
+            if gap > 0 {
+                out.push_byte(' ')
+                col += 1
+            }
+            out.push_str(items[idx])
+            col += item_width
+            line_has_item = true
+        }
+    }
+    out.push_byte('\n')
+}
+
+pub fn visible_len(text: str) -> u64 {
+    let count: u64 = 0
+    let n: u64 = text.len()
+    let i: u64 = 0
+    while i < n {
+        let d: std.text.Decoded = std.text.decode_char(text, i)
+        i += d.len
+        if d.c == 0x1Bu32 && i < n && text.byte(i) == '[' {
+            i += 1
+            while i < n {
+                let esc: std.text.Decoded = std.text.decode_char(text, i)
+                i += esc.len
+                if esc.c >= '@' && esc.c <= '~' {
+                    break
+                }
+            }
+        } else {
+            count += 1
+        }
+    }
+    count
+}
+
+priv fn strip_ansi(input: str) -> str {
+    let out: str = std.text.with_capacity(input.len())
+    let n: u64 = input.len()
+    let i: u64 = 0
+    while i < n {
+        let d: std.text.Decoded = std.text.decode_char(input, i)
+        i += d.len
+        if d.c == 0x1Bu32 && i < n && input.byte(i) == '[' {
+            i += 1
+            while i < n {
+                let esc: std.text.Decoded = std.text.decode_char(input, i)
+                i += esc.len
+                if esc.c >= '@' && esc.c <= '~' {
+                    break
+                }
+            }
+        } else {
+            std.text.push_char(mut out, d.c)
+        }
+    }
+    out
+}
+
+priv struct StyledToken {
+    text: str,
+    gap_before: u64,
+    bold_ranges: Vec<(u64, u64)>,
+    join_bold: bool,
+}
+
+priv fn write_token(
+    mut out: std.bytes.Bytes,
+    color: bool,
+    token: StyledToken,
+    bold_open_in: bool,
+) -> bool {
+    let bold_open: bool = bold_open_in
+    if !color || token.bold_ranges.is_empty() {
+        if bold_open {
+            out.push_str(ANSI_RESET)
+            bold_open = false
+        }
+        out.push_str(token.text)
+        return bold_open
+    }
+    let bytes: [u8] = token.text
+    let cursor: u64 = 0
+    for i in 0..token.bold_ranges.len() {
+        let (start, end): (u64, u64) = token.bold_ranges[i]
+        if start > cursor {
+            if bold_open {
+                out.push_str(ANSI_RESET)
+                bold_open = false
+            }
+            out.push_bytes(bytes[cursor..start])
+        }
+        if !bold_open {
+            out.push_str(ANSI_BOLD)
+            bold_open = true
+        }
+        out.push_bytes(bytes[start..end])
+        cursor = end
+    }
+    if cursor < bytes.len() {
+        if bold_open {
+            out.push_str(ANSI_RESET)
+            bold_open = false
+        }
+        out.push_bytes(bytes[cursor..bytes.len()])
+    }
+    bold_open
+}
+
+priv fn tokenize_body(text: str) -> Vec<StyledToken> {
+    let spans: Vec<(u64, u64)> = find_command_spans(text)
+    let raw: Vec<(u64, u64, u64)> = split_preserving_quotes(text)
+    let tokens: Vec<StyledToken> = Vec.with_capacity(raw.len())
+    let prev_end_in_span: Option<u64> = .None
+    for r in 0..raw.len() {
+        let (start, end, gap_before): (u64, u64, u64) = raw[r]
+        let bold_ranges: Vec<(u64, u64)> = []
+        let start_span_idx: Option<u64> = .None
+        let end_span_idx: Option<u64> = .None
+        for idx in 0..spans.len() {
+            let (s, e): (u64, u64) = spans[idx]
+            if s < end && e > start {
+                let rs: u64 = (if s > start { s } else { start }) - start
+                let re: u64 = (if e < end { e } else { end }) - start
+                bold_ranges.push((rs, re))
+                if rs == 0 {
+                    start_span_idx = .Some(idx)
+                }
+                if re == end - start {
+                    end_span_idx = .Some(idx)
+                }
+            }
+        }
+        let join_bold: bool = prev_end_in_span.is_some()
+            && prev_end_in_span == start_span_idx
+            && gap_before == 1
+        prev_end_in_span = end_span_idx
+        let tok_view: view str = text[start..end]
+        tokens.push(StyledToken {
+            text: tok_view.to_owned(),
+            gap_before,
+            bold_ranges,
+            join_bold,
+        })
+    }
+    tokens
+}
+
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 0x0Cu8
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn has_closing_quote(bytes: [u8], start: u64, quote: u8) -> bool {
+    let j: u64 = start
+    while j < bytes.len() {
+        let b: u8 = bytes[j]
+        if b == '\\' && quote == '"' && j + 1 < bytes.len() {
+            j += 2
+            continue
+        }
+        if b == quote {
+            let followed_by_word: bool = j + 1 < bytes.len()
+                && (is_ascii_alnum(bytes[j + 1]) || bytes[j + 1] == '_')
+            if !followed_by_word {
+                return true
+            }
+        }
+        j += 1
+    }
+    false
+}
+
+priv fn split_preserving_quotes(text: str) -> Vec<(u64, u64, u64)> {
+    let bytes: [u8] = text
+    let result: Vec<(u64, u64, u64)> = []
+    let i: u64 = 0
+    let len: u64 = bytes.len()
+    while i < len {
+        let ws_start: u64 = i
+        while i < len && is_ascii_ws(bytes[i]) {
+            i += 1
+        }
+        if i >= len {
+            break
+        }
+        let ws_len: u64 = i - ws_start
+        let gap_before: u64 = if result.is_empty() {
+            0
+        } else if ws_len >= 2 {
+            2
+        } else {
+            1
+        }
+        let tok_start: u64 = i
+        let quote: Option<u8> = .None
+        while i < len {
+            let b: u8 = bytes[i]
+            if quote is .Some(q) {
+                if b == '\\' && q == '"' && i + 1 < len {
+                    i += 2
+                    continue
+                }
+                if b == q {
+                    quote = .None
+                }
+                i += 1
+                continue
+            }
+            if is_ascii_ws(b) {
+                break
+            }
+            let preceded_by_word: bool = i > tok_start
+                && (is_ascii_alnum(bytes[i - 1]) || bytes[i - 1] == '_')
+            if (b == '"' || b == '\'') && !preceded_by_word && has_closing_quote(bytes, i + 1, b) {
+                quote = .Some(b)
+            }
+            i += 1
+        }
+        result.push((tok_start, i, gap_before))
+    }
+    result
+}
+
+pub fn find_command_spans(text: str) -> Vec<(u64, u64)> {
+    let words: Vec<(u64, u64, u64)> = split_preserving_quotes(text)
+    let spans: Vec<(u64, u64)> = []
+    let bytes: [u8] = text
+    let idx: u64 = 0
+    while idx < words.len() {
+        let (start, end, _): (u64, u64, u64) = words[idx]
+        let word_start: u64 = start
+        while word_start < end {
+            let b: u8 = bytes[word_start]
+            if b == '(' || b == '[' || b == '"' || b == '\'' {
+                word_start += 1
+            } else {
+                break
+            }
+        }
+        let trimmed_end: u64 = strip_trailing_punct_end(bytes, word_start, end)
+        let word: view str = text[word_start..trimmed_end]
+        if word == "overgit" || word == "git" {
+            let is_overgit: bool = word == "overgit"
+            if consume_command_span(text, words.view_of(), idx, is_overgit) is .Some((span_end, next_idx)) {
+                spans.push((word_start, span_end))
+                idx = next_idx
+                continue
+            }
+        }
+        idx += 1
+    }
+    spans
+}
+
+priv fn split_token_stop(text: str, word: (u64, u64, u64)) -> (u64, u64, bool) {
+    let bytes: [u8] = text
+    let trimmed_end: u64 = strip_trailing_punct_end(bytes, word.0, word.1)
+    let stopped: bool = if trimmed_end < word.1 {
+        let c: u8 = bytes[trimmed_end]
+        c == ',' || c == ';' || c == '.' || c == ':' || c == ')'
+    } else {
+        false
+    };
+    (word.0, trimmed_end, stopped)
+}
+
+@derive(Copy, Eq)
+priv enum NestedParent {
+    Base,
+    Worktree,
+    Hooks,
+    Git,
+    GitWorktree,
+}
+
+priv fn nested_parent_for(is_overgit: bool, subcommand: str) -> Option<NestedParent> {
+    if is_overgit {
+        if subcommand == "base" {
+            .Some(.Base)
+        } else if subcommand == "worktree" {
+            .Some(.Worktree)
+        } else if subcommand == "hooks" {
+            .Some(.Hooks)
+        } else if subcommand == "git" {
+            .Some(.Git)
+        } else {
+            .None
+        }
+    } else if subcommand == "worktree" {
+        .Some(.GitWorktree)
+    } else {
+        .None
+    }
+}
+
+priv fn is_valid_nested_subcommand(parent: NestedParent, token: str) -> bool {
+    match parent {
+        .Base | .Git => is_git_subcommand(token),
+        .Worktree | .GitWorktree => is_worktree_subcommand(token),
+        .Hooks => token == "install" || token == "uninstall",
+    }
+}
+
+priv fn consume_dash_dash_end(
+    text: str,
+    words: [(u64, u64, u64)],
+    mut i: u64,
+) -> u64 {
+    let (_, last_end, _): (u64, u64, bool) = split_token_stop(text, words[i])
+    i += 1
+    if i < words.len() && words[i].2 < 2 {
+        let (ns, ne, _): (u64, u64, bool) = split_token_stop(text, words[i])
+        let next: view str = text[ns..ne]
+        if next.starts_with("-") {
+            last_end = ne
+            i += 1
+        }
+    }
+    last_end
+}
+
+priv fn consume_command_span(
+    text: str,
+    words: [(u64, u64, u64)],
+    start_idx: u64,
+    is_overgit: bool,
+) -> Option<(u64, u64)> {
+    let i: u64 = start_idx + 1
+    let last_end: u64 = words[start_idx].1
+    let saw_subcommand: bool = false
+    let prev_took_value: bool = false
+    let nested_parent: Option<NestedParent> = .None
+    while i < words.len() && words[i].2 < 2 {
+        let (ts, token_end, stopped): (u64, u64, bool) = split_token_stop(text, words[i])
+        let trimmed: view str = text[ts..token_end]
+        if prev_took_value {
+            if trimmed.is_empty() {
+                break
+            }
+            last_end = token_end
+            prev_took_value = false
+            i += 1
+            if stopped {
+                break
+            }
+            continue
+        }
+        if !saw_subcommand {
+            if trimmed == "--" {
+                let end_pos: u64 = consume_dash_dash_end(text, words, mut i)
+                return .Some((end_pos, i))
+            }
+            if is_flag(trimmed) {
+                last_end = token_end
+                prev_took_value = option_takes_value(trimmed)
+            } else {
+                let valid: bool = if is_overgit {
+                    is_overgit_subcommand(trimmed)
+                } else {
+                    is_git_subcommand(trimmed)
+                }
+                if !valid {
+                    return .None
+                }
+                saw_subcommand = true
+                nested_parent = nested_parent_for(is_overgit, trimmed)
+                last_end = token_end
+            }
+        } else if is_connector(trimmed) {
+            break
+        } else if nested_parent is .Some(parent) && !is_flag(trimmed) {
+            if is_valid_nested_subcommand(parent, trimmed) {
+                nested_parent = if parent is .Git && trimmed == "worktree" {
+                    .Some(.GitWorktree)
+                } else {
+                    .None
+                }
+                last_end = token_end
+            } else if is_command_arg(trimmed) {
+                nested_parent = .None
+                last_end = token_end
+            } else {
+                break
+            }
+        } else if is_flag(trimmed) {
+            last_end = token_end
+            prev_took_value = option_takes_value(trimmed)
+        } else if is_command_arg(trimmed) {
+            last_end = token_end
+        } else {
+            break
+        }
+        i += 1
+        if stopped {
+            break
+        }
+    }
+    if saw_subcommand { .Some((last_end, i)) } else { .None }
+}
+
+priv fn strip_trailing_punct_end(bytes: [u8], start: u64, end_in: u64) -> u64 {
+    // Keep trailing '.' when it is part of a path/flag like `...` or `.`,
+    // and strip sentence punctuation that closes a command span.
+    let end: u64 = end_in
+    while end > start {
+        let b: u8 = bytes[end - 1]
+        if b == ',' || b == ';' || b == ':' || b == ')' {
+            end -= 1
+        } else if b == '.' && end > start + 1 && bytes[end - 2] != '.' && bytes[end - 2] != '/' {
+            end -= 1
+        } else {
+            break
+        }
+    }
+    end
+}
+
+priv fn is_flag(token: str) -> bool {
+    token.starts_with("-") && token.len() > 1
+}
+
+priv fn option_takes_value(token: str) -> bool {
+    if token.contains("=") {
+        return false
+    }
+    token == "-C"
+        || token == "-c"
+        || token == "-m"
+        || token == "-b"
+        || token == "-p"
+        || token == "--pattern"
+        || token == "--channel"
+        || token == "--style"
+        || token == "--only"
+        || token == "--inspect"
+        || token == "--base"
+        || token == "--branch"
+        || token == "--remote"
+        || token == "--kind"
+        || token == "--color"
+}
+
+priv fn is_overgit_subcommand(word: str) -> bool {
+    word == "init"
+        || word == "clone"
+        || word == "add"
+        || word == "rm"
+        || word == "untrack"
+        || word == "list"
+        || word == "which"
+        || word == "inspect"
+        || word == "status"
+        || word == "commit"
+        || word == "diff"
+        || word == "log"
+        || word == "push"
+        || word == "fetch"
+        || word == "pull"
+        || word == "base"
+        || word == "git"
+        || word == "attach"
+        || word == "detach"
+        || word == "sync"
+        || word == "resolve"
+        || word == "doctor"
+        || word == "hooks"
+        || word == "worktree"
+        || word == "update"
+}
+
+priv fn is_git_subcommand(word: str) -> bool {
+    word == "add"
+        || word == "am"
+        || word == "apply"
+        || word == "bisect"
+        || word == "branch"
+        || word == "checkout"
+        || word == "cherry-pick"
+        || word == "clean"
+        || word == "clone"
+        || word == "commit"
+        || word == "config"
+        || word == "diff"
+        || word == "fetch"
+        || word == "init"
+        || word == "log"
+        || word == "ls-files"
+        || word == "merge"
+        || word == "mv"
+        || word == "pull"
+        || word == "push"
+        || word == "rebase"
+        || word == "reset"
+        || word == "restore"
+        || word == "revert"
+        || word == "rm"
+        || word == "stash"
+        || word == "status"
+        || word == "switch"
+        || word == "update-index"
+        || word == "worktree"
+}
+
+priv fn is_worktree_subcommand(word: str) -> bool {
+    word == "add"
+        || word == "list"
+        || word == "remove"
+        || word == "prune"
+        || word == "lock"
+        || word == "unlock"
+        || word == "repair"
+        || word == "move"
+}
+
+priv fn is_connector(word: str) -> bool {
+    word == "to"
+        || word == "then"
+        || word == "and"
+        || word == "or"
+        || word == "before"
+        || word == "after"
+        || word == "when"
+        || word == "if"
+        || word == "with"
+        || word == "from"
+        || word == "for"
+        || word == "in"
+        || word == "on"
+        || word == "once"
+        || word == "first"
+        || word == "instead"
+        || word == "manually"
+        || word == "explicitly"
+        || word == "is"
+        || word == "are"
+        || word == "will"
+        || word == "may"
+        || word == "can"
+        || word == "does"
+        || word == "should"
+        || word == "while"
+        || word == "without"
+        || word == "because"
+        || word == "although"
+        || word == "unless"
+        || word == "until"
+        || word == "else"
+        || word == "but"
+}
+
+priv fn is_command_arg(token: str) -> bool {
+    if token.is_empty() {
+        return false
+    }
+    if token.starts_with("<") && token.ends_with(">") {
+        return true
+    }
+    if (token.starts_with("\"") && token.ends_with("\""))
+        || (token.starts_with("'") && token.ends_with("'"))
+    {
+        return true
+    }
+    if token.len() >= 2 {
+        let bytes: [u8] = token
+        let all_valid: bool = true
+        let has_upper: bool = false
+        for i in 0..bytes.len() {
+            let b: u8 = bytes[i]
+            if b >= 'A' && b <= 'Z' {
+                has_upper = true
+            } else if (b >= '0' && b <= '9') || b == '_' || b == '-' {
+                ()
+            } else {
+                all_valid = false
+                break
+            }
+        }
+        if all_valid && has_upper {
+            return true
+        }
+    }
+    if token.contains("/") || token.contains("*") {
+        return true
+    }
+    // Filenames with extensions like `.overgit/gitdir`, `SPEC.md`, `foo.txt`.
+    token.starts_with(".") || token.contains(".")
+}
+
+priv fn collect_span_slices(text: str, spans: Vec<(u64, u64)>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(spans.len())
+    for i in 0..spans.len() {
+        let (s, e): (u64, u64) = spans[i]
+        let slice: view str = text[s..e]
+        out.push(slice.to_owned())
+    }
+    out
+}
+
+test "format: color choice respects tty, NO_COLOR, and dumb TERM" {
+    assert use_color_with_env(.Always, false, .Some("1"), .Some("dumb"))
+    assert !use_color_with_env(.Never, true, .None, .Some("xterm-256color"))
+    assert use_color_with_env(.Auto, true, .None, .Some("xterm-256color"))
+    assert use_color_with_env(.Auto, true, .Some(""), .Some("xterm-256color"))
+    assert !use_color_with_env(.Auto, false, .None, .Some("xterm-256color"))
+    assert !use_color_with_env(.Auto, true, .Some("1"), .Some("xterm-256color"))
+    assert !use_color_with_env(.Auto, true, .None, .Some("dumb"))
+}
+
+test "format: wrapping uses hanging indents and keeps unbreakable paths intact" {
+    let cfg: RenderConfig = RenderConfig { width: 52, color: false }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let long_path: str = "/very/long/filesystem/path/with/many/segments/file.txt"
+    write_labeled(
+        mut out,
+        cfg,
+        "  ",
+        "hint:",
+        .Hint,
+        "inspect $long_path before retrying overgit doctor --fix",
+    )
+    let rendered: str = out.to_str()?
+    let lines: Vec<str> = rendered.lines()
+    assert lines.len() >= 3
+    assert lines[0].starts_with("  hint: inspect")
+    for i in 1..lines.len() {
+        assert lines[i].starts_with("        ")
+    }
+    assert rendered.contains(long_path)
+}
+
+test "format: path list keeps quoted paths with spaces indivisible" {
+    let cfg: RenderConfig = RenderConfig { width: 48, color: false }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let paths: Vec<str> = [
+        "dir with spaces/alpha.txt",
+        "dir with spaces/beta.txt",
+        "gamma.txt",
+    ]
+    write_path_list(mut out, cfg, "  ", "paths:", paths.view_of(), 2)
+    let rendered: str = out.to_str()?
+    assert rendered.contains("\"dir with spaces/alpha.txt\",")
+    assert rendered.contains("\"dir with spaces/beta.txt\",")
+    assert rendered.contains("\"gamma.txt\"")
+    assert rendered.contains("(+2 more)")
+    let lines: Vec<str> = rendered.lines()
+    for i in 1..lines.len() {
+        assert lines[i].starts_with("         ")
+    }
+}
+
+test "format: ansi escapes do not affect visible line wrapping" {
+    let plain_cfg: RenderConfig = RenderConfig { width: 60, color: false }
+    let color_cfg: RenderConfig = RenderConfig { width: 60, color: true }
+    let body: str = "run overgit doctor --fix to prune stale unlocked worktrees and migrate, or run overgit worktree prune first"
+    let plain: std.bytes.Bytes = std.bytes.Bytes.new()
+    let colored: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_labeled(mut plain, plain_cfg, "  ", "hint:", .Hint, body)
+    write_labeled(mut colored, color_cfg, "  ", "hint:", .Hint, body)
+    let plain_text: str = plain.to_str()?
+    let color_text: str = colored.to_str()?
+    assert color_text.contains("\x1b[36mhint:\x1b[0m")
+    assert color_text.contains("\x1b[1movergit doctor --fix\x1b[0m")
+    assert color_text.contains("\x1b[1movergit worktree prune\x1b[0m")
+    assert !plain_text.contains("\x1b")
+    assert strip_ansi(color_text) == plain_text
+}
+
+test "format: command span highlighting stops at punctuation and connectors" {
+    let text: str = "unlock with overgit git worktree unlock <path> or remove its lock file, then retry overgit worktree prune"
+    let highlighted: Vec<str> = collect_span_slices(text, find_command_spans(text))
+    let expected: Vec<str> = [
+        "overgit git worktree unlock <path>",
+        "overgit worktree prune",
+    ]
+    assert highlighted == expected
+
+    let text2: str = "run overgit base pull, then overgit sync; also check git status and overgit resolve --keep \"my file.txt\""
+    let highlighted2: Vec<str> = collect_span_slices(text2, find_command_spans(text2))
+    let expected2: Vec<str> = [
+        "overgit base pull",
+        "overgit sync",
+        "git status",
+        "overgit resolve --keep \"my file.txt\"",
+    ]
+    assert highlighted2 == expected2
+}
+
+test "format: base flags before nested subcommand keep full command span" {
+    let text: str = "use a single -f with overgit base -c clean.requireForce=true clean -f and your paths"
+    let highlighted: Vec<str> = collect_span_slices(text, find_command_spans(text))
+    let expected: Vec<str> = ["overgit base -c clean.requireForce=true clean -f"]
+    assert highlighted == expected
+}
+
+test "format: contractions and unmatched quotes do not break wrapping or highlighting" {
+    let text: str = "can't read 'unmatched value; run overgit doctor --fix after it doesn't fail"
+    let highlighted: Vec<str> = collect_span_slices(text, find_command_spans(text))
+    let expected: Vec<str> = ["overgit doctor --fix"]
+    assert highlighted == expected
+
+    let cfg: RenderConfig = RenderConfig { width: 44, color: false }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    write_labeled(mut out, cfg, "", "warning:", .Warning, text)
+    let rendered: str = out.to_str()?
+    assert rendered.lines().len() >= 2
+    let words: Vec<str> = std.text.split_whitespace(rendered)
+    assert std.text.join(words, " ") == "warning: $text"
+
+    let unmatched_dbl: str = "saw \"unclosed path; run overgit worktree prune"
+    let dbl_highlighted: Vec<str> = collect_span_slices(unmatched_dbl, find_command_spans(unmatched_dbl))
+    let dbl_expected: Vec<str> = ["overgit worktree prune"]
+    assert dbl_highlighted == dbl_expected
+}

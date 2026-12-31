@@ -1,0 +1,780 @@
+namespace overgit.sys
+
+// Low-level OS, filesystem safety, atomic writes, linear advisory locks,
+// hardlink-witness GitIndexLock, and passthrough process runner (zero FFI).
+
+@derive(std.Eq, std.Show)
+pub struct OvergitError {
+    pub msg: str,
+    pub code: u8 = 1u8,
+}
+
+pub fn err(msg: str) -> OvergitError {
+    OvergitError { msg: msg.clone(), code: 1u8 }
+}
+
+pub fn err_code(msg: str, code: u8) -> OvergitError {
+    OvergitError { msg: msg.clone(), code }
+}
+
+pub fn format_io_error(e: std.sys.IoError) -> str {
+    let kind_msg: str = std.sys.IoKind.message(e.kind)
+    if e.path.is_empty() {
+        kind_msg
+    } else {
+        "$kind_msg: ${e.path}"
+    }
+}
+
+pub fn io_err(context: str, e: std.sys.IoError) -> OvergitError {
+    let detail: str = format_io_error(e)
+    if context.is_empty() {
+        OvergitError { msg: detail, code: 1u8 }
+    } else {
+        OvergitError { msg: "$context ($detail)", code: 1u8 }
+    }
+}
+
+pub fn is_platform_symlink_alias(path: str) -> bool {
+    if std.os.target() is .MacOs {
+        path == "/tmp" || path == "/var" || path == "/etc"
+    } else {
+        false
+    }
+}
+
+pub fn same_file_id(a: std.sys.Stat, b: std.sys.Stat) -> bool {
+    a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi
+}
+
+/// Non-following stat (`lstat`), returning `.None` only on `NotFound`.
+pub fn lstat_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        .Some(std.sys.Fs.stat(path)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        e => fail e,
+    }
+}
+
+/// Following stat (`stat`), returning `.None` only on `NotFound`.
+pub fn stat_follow_opt(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        .Some(std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path))?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        e => fail e,
+    }
+}
+
+/// Whether an entry stands at `path` (`lstat`, so a dangling symlink returns `true`).
+priv fn exists_lstat(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    lstat_opt(path)?.is_some()
+}
+
+/// Whether `path` exists after following symlinks (matches Rust `Path::try_exists`).
+pub fn exists_follow(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    stat_follow_opt(path)?.is_some()
+}
+
+pub fn current_dir() -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.resolve(".")?
+}
+
+/// Resolves an existing path to its canonical absolute path, failing if the target does not exist.
+pub fn canonicalize_existing(path: str) -> str needs { std.sys.Fs } fails { OvergitError } {
+    let st: Option<std.sys.Stat> = try {
+        stat_follow_opt(path)?
+    } catch {
+        e => fail io_err("cannot inspect $path", e),
+    }
+    if st.is_none() {
+        fail err("path does not exist: $path")
+    }
+    try {
+        std.sys.Fs.resolve(path)?
+    } catch {
+        e => fail io_err("cannot canonicalize $path", e),
+    }
+}
+
+/// Rejects any symlink along `path` (including parent components and the leaf),
+/// allowing macOS `/tmp`, `/var`, and `/etc` platform aliases.
+pub fn ensure_not_symlink(path: str) needs { std.sys.Fs } fails { OvergitError } {
+    if path.is_empty() {
+        fail err("empty path")
+    }
+    let absolute: str = if path.starts_with("/") {
+        path.clone()
+    } else {
+        let cwd: str = try {
+            current_dir()?
+        } catch {
+            e => fail io_err("cannot read working directory", e),
+        }
+        std.path.join_in(.Posix, cwd, path)
+    }
+    let checked: str = "/"
+    let parts: Vec<str> = absolute.split("/")
+    for part in parts {
+        if part.is_empty() || part == "." {
+            continue
+        }
+        if checked == "/" {
+            checked = "/$part"
+        } else {
+            checked.push("/")
+            checked.push(part)
+        }
+        let meta: Option<std.sys.Stat> = try {
+            lstat_opt(checked)?
+        } catch {
+            e => fail io_err("cannot stat $checked", e),
+        }
+        if meta is .Some(st) {
+            if st.kind is .Symlink && !is_platform_symlink_alias(checked) {
+                fail err("refusing symlink at $checked")
+            }
+        }
+    }
+}
+
+pub fn mode_is_executable(st: std.sys.Stat) -> bool {
+    (st.mode & 0o111u16) != 0u16
+}
+
+/// Returns `true` when `path` resolves to an existing regular file with any execute bit set.
+pub fn is_executable(path: str) -> bool needs { std.sys.Fs } {
+    let meta: Option<std.sys.Stat> = try {
+        stat_follow_opt(path)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match meta {
+        .Some(st) => st.kind is .File && mode_is_executable(st),
+        .None => false,
+    }
+}
+
+pub fn chmod_mode(path: str, mode: u32) needs { std.sys.Fs } fails { OvergitError } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, .ReadNonBlockNoFollow)?
+    } catch {
+        e => fail io_err("cannot open $path for chmod", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    try {
+        std.sys.set_file_mode(fd, mode)?
+    } catch {
+        e => fail io_err("cannot set permissions on $path", e),
+    }
+}
+
+priv fn set_executable(path: str, executable: bool) needs { std.sys.Fs } fails { OvergitError } {
+    let mode: u32 = if executable { 0o755u32 } else { 0o644u32 }
+    chmod_mode(path, mode)?
+}
+
+pub fn sync_dir(dir: str) needs { std.sys.Fs } fails { OvergitError } {
+    try {
+        std.sys.Fs.sync_dir_os(std.path.OsPath.from_str(dir))?
+    } catch {
+        e => fail io_err("cannot sync directory $dir", e),
+    }
+}
+
+/// Replaces the final filename component of `path` with `file_name` (like Rust `with_file_name`).
+pub fn sibling_path(path: str, file_name: str) -> str {
+    let parent: Option<view str> = std.path.parent_view_in(.Posix, path)
+    match parent {
+        .Some(p) => if p.is_empty() {
+            file_name.clone()
+        } else if p == "/" {
+            "/$file_name"
+        } else {
+            "$p/$file_name"
+        },
+        .None => file_name.clone(),
+    }
+}
+
+priv fn parent_required(path: str) -> str fails { OvergitError } {
+    let p: str = try {
+        std.path.parent_in(.Posix, path)?
+    } catch {
+        NotFound => fail err("file has no parent: $path"),
+    }
+    if p.is_empty() {
+        "."
+    } else {
+        p
+    }
+}
+
+priv fn leaf_name_of(path: str) -> str {
+    try {
+        std.path.file_name_in(.Posix, path)?
+    } catch {
+        NotFound => "tmp",
+    }
+}
+
+priv fn make_temp_path(parent: str, leaf: str, pid: i32, nonce: u64) -> str {
+    let name: str = ".overgit.tmp.${leaf}.${pid}.${nonce}"
+    if parent == "/" {
+        "/$name"
+    } else if parent == "." {
+        name
+    } else {
+        "$parent/$name"
+    }
+}
+
+/// Symlink-safe durable atomic write (matches Rust `repo::atomic_write`):
+/// verifies neither `path` nor its parent traverses a symlink, writes via exclusive sibling temp
+/// with mode `0o600` (matching `tempfile::NamedTempFile`), fsyncs file, atomically renames over
+/// `path`, and fsyncs parent directory.
+pub fn write_atomic_durable(path: str, bytes: [u8]) needs { std.sys.Fs } fails { OvergitError } {
+    ensure_not_symlink(path)?
+    let parent: str = parent_required(path)?
+    write_atomic_bytes(path, bytes, 0o600u32)?
+    sync_dir(parent)?
+}
+
+/// Atomically writes `bytes` to `path` with exact POSIX `mode` (e.g. `0o644` or `0o755`),
+/// fsyncing the temp file before rename. Checks parent is not a symlink, and allows atomic rename
+/// to replace a final-component symlink at `path` without following it (matches Rust `write_snapshot`).
+pub fn write_atomic_bytes(path: str, bytes: [u8], mode: u32) needs { std.sys.Fs } fails { OvergitError } {
+    let parent: str = parent_required(path)?
+    ensure_not_symlink(parent)?
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+    } catch {
+        e => fail io_err("cannot create parent directory $parent", e),
+    }
+    ensure_not_symlink(parent)?
+    let leaf: str = leaf_name_of(path)
+    let seed: (i32, u64) = std.sys.Fs.temp_seed(leaf)
+    let pid: i32 = seed.0
+    let nonce: u64 = seed.1
+    let (fd, tmp_path): (std.os.Fd, str) = loop (attempt: u64 = 0u64) {
+        if attempt >= 64u64 {
+            fail err("exhausted temporary filenames beside $path")
+        }
+        let candidate: str = make_temp_path(parent, leaf, pid, nonce + attempt)
+        let res: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(candidate), .CreateNew, mode)?)
+        } catch {
+            e => .Err(e),
+        }
+        match move res {
+            .Ok(f) => break (f, candidate),
+            .Err(e) => if e.kind is .Exists {
+                continue(attempt + 1u64)
+            } else {
+                fail io_err("cannot create temporary file beside $path", e)
+            },
+        }
+    }
+    errdefer {
+        let _ = try std.sys.Fs.remove(tmp_path)
+    }
+    let write_ok: Result<(), OvergitError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.set_file_mode(fd, mode)?
+        std.sys.Fs.sync(fd, .Stable)?
+        .Ok(())
+    } catch {
+        e => .Err(io_err("cannot write temporary file for $path", e)),
+    }
+    let close_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match write_ok {
+        .Ok(()) => {},
+        .Err(e) => fail e,
+    }
+    match close_res {
+        .Ok(()) => {},
+        .Err(e) => fail io_err("cannot close temporary file for $path", e),
+    }
+    try {
+        std.sys.Fs.rename(tmp_path, path)?
+    } catch {
+        e => fail io_err("cannot rename temporary file onto $path", e),
+    }
+}
+
+/// Atomically creates/replaces a symlink at `path` pointing to `target` without following `path`.
+pub fn write_atomic_symlink(path: str, target: str) needs { std.sys.Fs } fails { OvergitError } {
+    if target.is_empty() || target.contains("\0") {
+        fail err("invalid symlink target")
+    }
+    let parent: str = parent_required(path)?
+    ensure_not_symlink(parent)?
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+    } catch {
+        e => fail io_err("cannot create parent directory $parent", e),
+    }
+    ensure_not_symlink(parent)?
+    let leaf: str = leaf_name_of(path)
+    let seed: (i32, u64) = std.sys.Fs.temp_seed(leaf)
+    let pid: i32 = seed.0
+    let nonce: u64 = seed.1
+    let attempt: u64 = 0u64
+    let tmp_path: str = ""
+    let created: bool = false
+    while attempt < 64u64 {
+        let candidate: str = make_temp_path(parent, leaf, pid, nonce + attempt)
+        let res: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.symlink(target, candidate)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match res {
+            .Ok(()) => {
+                tmp_path = candidate
+                created = true
+                break
+            },
+            .Err(e) => if e.kind is .Exists {
+                attempt += 1u64
+                continue
+            } else {
+                fail io_err("cannot create temporary symlink beside $path", e)
+            },
+        }
+    }
+    if !created {
+        fail err("exhausted temporary symlink names beside $path")
+    }
+    errdefer {
+        let _ = try std.sys.Fs.remove(tmp_path)
+    }
+    try {
+        std.sys.Fs.rename(tmp_path, path)?
+    } catch {
+        e => fail io_err("cannot rename temporary symlink onto $path", e),
+    }
+}
+
+pub fn read_optional_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .None,
+        e => fail e,
+    }
+}
+
+pub fn remove_if_exists(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _removed: bool = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => false,
+        e => fail e,
+    }
+}
+
+pub fn unix_seconds() -> u64 needs { std.sys.Clock } fails { OvergitError } {
+    let ns: i64 = std.sys.Clock.wall().ns
+    if ns < 0i64 {
+        fail err("system clock precedes Unix epoch")
+    }
+    (ns / 1_000_000_000i64).to_u64()
+}
+
+/// Linear non-blocking exclusive advisory lock on an exact file path (e.g. `.git/overgit.lock`).
+pub linear struct FileLock {
+    priv fd: std.os.Fd,
+    pub path: str,
+}
+
+/// Attempts an exclusive non-blocking advisory lock on `path`.
+/// Returns `.None` when another process or open handle already holds the lock (`WouldBlock`).
+pub fn FileLock.try_acquire(path: str) -> Option<FileLock> needs { std.sys.Fs } fails { OvergitError } {
+    ensure_not_symlink(path)?
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, .ReadWriteCreateNoFollow)?
+    } catch {
+        e => fail io_err("cannot open lock file $path", e),
+    }
+    let locked: Result<bool, std.sys.IoError> = try {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        .Ok(true)
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => .Ok(false),
+        e => .Err(e),
+    }
+    match locked {
+        .Ok(true) => .Some(FileLock { fd, path: path.clone() }),
+        .Ok(false) => {
+            std.sys.Fs.close_quiet(move fd)
+            .None
+        },
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail io_err("cannot lock $path", e)
+        },
+    }
+}
+
+/// Acquires an exclusive non-blocking advisory lock on `path`, failing with `busy_msg` on contention.
+pub fn FileLock.acquire(path: str, busy_msg: str) -> FileLock needs { std.sys.Fs } fails { OvergitError } {
+    match FileLock.try_acquire(path)? {
+        .Some(lock) => lock,
+        .None => fail err(busy_msg),
+    }
+}
+
+pub fn FileLock.release(move lock: FileLock) needs { std.sys.Fs } {
+    let FileLock { fd, path: _ } = move lock
+    std.sys.Fs.close_quiet(move fd)
+}
+
+/// Linear hardlink-witness guard for Git's `index.lock` (exact port of Rust `mutation::GitIndexLock`).
+/// Links a private flock-held `overgit-index-guard` witness file to `index.lock` so stale locks
+/// from crashed Overgit processes can be identified by `(dev, ino)` and reclaimed safely.
+pub linear struct GitIndexLock {
+    pub index_path: str,
+    pub lock_path: str,
+    priv witness_fd: std.os.Fd,
+}
+
+pub fn GitIndexLock.acquire(index_path: str) -> GitIndexLock needs { std.sys.Fs } fails { OvergitError } {
+    let lock_path: str = sibling_path(index_path, "index.lock")
+    ensure_not_symlink(lock_path)?
+    let witness_path: str = sibling_path(index_path, "overgit-index-guard")
+    ensure_not_symlink(witness_path)?
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(witness_path, .ReadWriteCreateNoFollow)?
+    } catch {
+        e => fail io_err("cannot open index witness $witness_path", e),
+    }
+    let locked: Result<(), OvergitError> = try {
+        std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind: .WouldBlock, .. } => .Err(err("another overgit index guard is active")),
+        e => .Err(io_err("cannot lock index witness $witness_path", e)),
+    }
+    match locked {
+        .Ok(()) => {},
+        .Err(e) => {
+            std.sys.Fs.close_quiet(move fd)
+            fail e
+        },
+    }
+    let linked: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.link_os(std.path.OsPath.from_str(witness_path), std.path.OsPath.from_str(lock_path))?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match linked {
+        .Ok(()) => GitIndexLock {
+            index_path: index_path.clone(),
+            lock_path,
+            witness_fd: fd,
+        },
+        .Err(link_err) => {
+            let reclaimed: bool = if link_err.kind is .Exists {
+                let ours: Option<std.sys.Stat> = try {
+                    .Some(std.sys.Fs.stat_fd(fd)?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                let held: Option<std.sys.Stat> = try {
+                    lstat_opt(lock_path)?
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                match (ours, held) {
+                    (.Some(o), .Some(h)) => same_file_id(o, h),
+                    _ => false,
+                }
+            } else {
+                false
+            }
+            if reclaimed {
+                GitIndexLock {
+                    index_path: index_path.clone(),
+                    lock_path,
+                    witness_fd: fd,
+                }
+            } else {
+                std.sys.Fs.close_quiet(move fd)
+                fail io_err("cannot acquire Git index lock $lock_path", link_err)
+            }
+        },
+    }
+}
+
+/// Removes a stale `index.lock` only if it is hard-linked to our `overgit-index-guard` witness
+/// and no live Overgit process holds the witness advisory lock.
+pub fn GitIndexLock.clear_stale(index_path: str) needs { std.sys.Fs } fails { OvergitError } {
+    let witness_path: str = sibling_path(index_path, "overgit-index-guard")
+    let lock_path: str = sibling_path(index_path, "index.lock")
+    let w_meta: Option<std.sys.Stat> = try {
+        lstat_opt(witness_path)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let l_meta: Option<std.sys.Stat> = try {
+        lstat_opt(lock_path)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if w_meta is .Some(w) && l_meta is .Some(h) {
+        if same_file_id(w, h) {
+            let guard: GitIndexLock = GitIndexLock.acquire(index_path)?
+            GitIndexLock.release_quiet(move guard)
+        }
+    }
+}
+
+pub fn GitIndexLock.release(move guard: GitIndexLock) needs { std.sys.Fs, std.sys.Stdio } {
+    let GitIndexLock { index_path: _, lock_path, witness_fd } = move guard
+    let _ = try {
+        std.sys.Fs.remove(lock_path)?
+    } catch {
+        e => {
+            let detail: str = format_io_error(e)
+            std.sys.Stdio.eprintln("cannot remove recovery index lock $lock_path ($detail)")
+        },
+    }
+    std.sys.Fs.close_quiet(move witness_fd)
+}
+
+pub fn GitIndexLock.release_quiet(move guard: GitIndexLock) needs { std.sys.Fs } {
+    let GitIndexLock { index_path: _, lock_path, witness_fd } = move guard
+    let _ = try std.sys.Fs.remove(lock_path)
+    std.sys.Fs.close_quiet(move witness_fd)
+}
+
+/// Converts a child `Exit` into a POSIX shell exit code (`128 + signal` on signal termination).
+pub fn exit_code_u8(exit: std.sys.Exit) -> u8 {
+    match exit {
+        .Code { code } => code,
+        .Signal { number } => if number <= 127u8 { 128u8 + number } else { 255u8 },
+        .Unknown => 1u8,
+    }
+}
+
+/// Runs a child process inheriting stdin, stdout, and stderr (`own_group: false`),
+/// returning its exact exit status (`128 + signal` if signaled).
+pub fn run_passthrough_raw(
+    move argv: Vec<std.bytes.Bytes>,
+    cwd: str,
+    move env: Option<std.sys.EnvMap>,
+) -> u8 needs { std.sys.Process } fails { OvergitError } {
+    let cmd: std.sys.RawCommand = std.sys.RawCommand {
+        argv,
+        cwd: cwd.clone(),
+        env,
+    }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Inherit,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let exit: std.sys.Exit = try {
+        std.sys.run_raw_inherit(cmd, opts)?
+    } catch {
+        e => fail io_err("cannot start process", e),
+    }
+    exit_code_u8(exit)
+}
+
+pub fn run_passthrough(
+    program: str,
+    args: Vec<str>,
+    cwd: str,
+    move env: Option<std.sys.EnvMap>,
+) -> u8 needs { std.sys.Process } fails { OvergitError } {
+    let argv: Vec<std.bytes.Bytes> = Vec.with_capacity(args.len() + 1u64)
+    let prog_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    prog_b.push_str(program)
+    argv.push(move prog_b)
+    for a in args {
+        let ab: std.bytes.Bytes = std.bytes.Bytes.new()
+        ab.push_str(a)
+        argv.push(move ab)
+    }
+    run_passthrough_raw(move argv, cwd, move env)?
+}
+
+test "sys_atomic_write_and_permissions" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("overgit-sys-atomic-")?
+        defer dir.close_quiet()
+        let file: str = dir.join("sub/file.txt")?
+        let data: Vec<u8> = std.bytes.of_str("hello atomic\n")
+        write_atomic_durable(file, data.view_of())?
+        let got: str = std.sys.Fs.read_text(file)?
+        assert(got == "hello atomic\n")
+        let durable_st: Option<std.sys.Stat> = lstat_opt(file)?
+        assert(durable_st is .Some(ds) && (ds.mode & 0o777u16) == 0o600u16)
+
+        let script: str = dir.join("run.sh")?
+        let script_bytes: Vec<u8> = std.bytes.of_str("#!/bin/sh\n")
+        write_atomic_bytes(script, script_bytes.view_of(), 0o755u32)?
+        assert(is_executable(script))
+        set_executable(script, false)?
+        assert(!is_executable(script))
+
+        let link_path: str = dir.join("sym")?
+        write_atomic_symlink(link_path, "missing-target")?
+        let target: str = std.sys.Fs.read_link(link_path)?
+        assert(target == "missing-target")
+        // Atomic bytes write replaces a final-component symlink without following it
+        let replacement: Vec<u8> = std.bytes.of_str("replaced\n")
+        write_atomic_bytes(link_path, replacement.view_of(), 0o644u32)?
+        let st: Option<std.sys.Stat> = lstat_opt(link_path)?
+        assert(st is .Some(s) && s.kind is .File)
+        let missing: str = dir.join("missing-target")?
+        assert(!(exists_lstat(missing)?))
+    }
+}
+
+test "sys_symlink_safety_and_platform_aliases" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("overgit-sys-sym-")?
+        defer dir.close_quiet()
+        let real_dir: str = dir.join("real")?
+        std.sys.Fs.make_dir_all(real_dir)?
+        let link_dir: str = dir.join("link")?
+        std.sys.Fs.symlink(real_dir, link_dir)?
+        let through_link: str = "$link_dir/inside"
+        let res1: Result<(), OvergitError> = try {
+            ensure_not_symlink(link_dir)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        assert(res1.is_err())
+        let res2: Result<(), OvergitError> = try {
+            ensure_not_symlink(through_link)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        assert(res2.is_err())
+        let safe_path: str = "$real_dir/safe"
+        let res3: Result<(), OvergitError> = try {
+            ensure_not_symlink(safe_path)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        assert(res3.is_ok())
+        if std.os.target() is .MacOs {
+            assert(is_platform_symlink_alias("/tmp"))
+            assert(is_platform_symlink_alias("/var"))
+            assert(is_platform_symlink_alias("/etc"))
+            assert(!is_platform_symlink_alias("/tmp/other"))
+        }
+    }
+}
+
+test "sys_file_lock_contention_and_release" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("overgit-sys-lock-")?
+        defer dir.close_quiet()
+        let lock_path: str = dir.join("overgit.lock")?
+        // Scoped linear lock: released deterministically on every exit path.
+        {
+            let first_opt: Option<FileLock> = FileLock.try_acquire(lock_path)?
+            let first: FileLock = match move first_opt {
+                .Some(l) => l,
+                .None => {
+                    assert(false)
+                    return
+                },
+            }
+            defer FileLock.release(move first)
+            // Second non-blocking acquisition on a separate open file description must report contention.
+            let second_opt: Option<FileLock> = FileLock.try_acquire(lock_path)?
+            let contended: bool = match move second_opt {
+                .Some(l) => {
+                    FileLock.release(move l)
+                    false
+                },
+                .None => true,
+            }
+            assert(contended)
+        }
+        // After release, acquiring again succeeds.
+        let third_opt: Option<FileLock> = FileLock.try_acquire(lock_path)?
+        let reacquired: bool = match move third_opt {
+            .Some(l) => {
+                FileLock.release(move l)
+                true
+            },
+            .None => false,
+        }
+        assert(reacquired)
+    }
+}
+
+test "sys_git_index_lock_stale_witness_reclaim_and_foreign_refusal" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("overgit-sys-idx-")?
+        defer dir.close_quiet()
+        let index_path: str = dir.join("index")?
+        let lock_path: str = dir.join("index.lock")?
+        let witness_path: str = dir.join("overgit-index-guard")?
+
+        // 1. Normal acquire creates index.lock; second acquire contends; release removes index.lock.
+        {
+            let guard: GitIndexLock = GitIndexLock.acquire(index_path)?
+            defer GitIndexLock.release_quiet(move guard)
+            assert(exists_lstat(lock_path)?)
+            let second: Result<GitIndexLock, OvergitError> = try {
+                .Ok(GitIndexLock.acquire(index_path)?)
+            } catch {
+                e => .Err(e),
+            }
+            match move second {
+                .Ok(g) => {
+                    GitIndexLock.release_quiet(move g)
+                    assert(false)
+                },
+                .Err(_) => {},
+            }
+        }
+        assert(!(exists_lstat(lock_path)?))
+
+        // 2. Stale witness hardlink (simulating crashed Overgit) is reclaimed by clear_stale & acquire.
+        std.sys.Fs.link_os(std.path.OsPath.from_str(witness_path), std.path.OsPath.from_str(lock_path))?
+        assert(exists_lstat(lock_path)?)
+        GitIndexLock.clear_stale(index_path)?
+        assert(!(exists_lstat(lock_path)?))
+
+        // 3. Foreign index.lock (different inode, e.g. held by Git) is NOT cleared and blocks acquire.
+        let foreign: Vec<u8> = std.bytes.of_str("git lock")
+        std.sys.Fs.write_atomic(lock_path, foreign.view_of())?
+        GitIndexLock.clear_stale(index_path)?
+        assert(exists_lstat(lock_path)?)
+        let blocked: Result<GitIndexLock, OvergitError> = try {
+            .Ok(GitIndexLock.acquire(index_path)?)
+        } catch {
+            e => .Err(e),
+        }
+        match move blocked {
+            .Ok(g) => {
+                GitIndexLock.release_quiet(move g)
+                assert(false)
+            },
+            .Err(_) => {},
+        }
+    }
+}

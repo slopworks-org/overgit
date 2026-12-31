@@ -1,0 +1,923 @@
+namespace overgit.update
+
+// Self-update command (`overgit update`), porting `src/update.rs` with full parity:
+// channel persistence, HTTPS/loopback URL validation, curl downloads with redirect
+// checking and deadline budget, SHA-256 verification, tar extraction + symlink checks,
+// version verification, and atomic executable replacement.
+
+pub const VERSION: str = "0.1.0"
+
+priv const DEFAULT_BASE_URL: str = "https://github.com/slopworks-org/overgit/releases/download"
+priv const ARCHIVE_MAX_BYTES: u64 = 33_554_432u64
+
+@derive(Copy, Eq, Show)
+pub enum Channel {
+    Main,
+}
+
+pub fn Channel.default() -> Channel {
+    .Main
+}
+
+pub fn Channel.as_str(c: Channel) -> str {
+    match c {
+        .Main => "main",
+    }
+}
+
+pub fn Channel.parse(s: str) -> Option<Channel> {
+    if s == "main" {
+        .Some(.Main)
+    } else {
+        .None
+    }
+}
+
+pub fn current_version() -> str {
+    VERSION
+}
+
+@derive(Copy, Eq, Show)
+pub struct Options {
+    pub check: bool,
+    pub channel: Option<Channel>,
+    pub force: bool,
+    pub quiet: bool,
+}
+
+pub fn run(
+    opts: Options,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    run_with_version(current_version(), opts)?
+}
+
+priv fn run_with_version(
+    cur: str,
+    opts: Options,
+) -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    let channel: Channel = match opts.channel {
+        .Some(c) => c,
+        .None => read_channel()?,
+    }
+    let base_url: str = release_base_url()?
+    let (next, tag): (str, str) = fetch_latest(base_url, channel)?
+    let avail: bool = is_update_available(channel, next, cur)
+    if !opts.check {
+        if opts.force || avail {
+            install_release(base_url, next, tag)?
+        }
+        if opts.channel is .Some(selected) {
+            write_channel(selected)?
+        }
+    }
+    let msg: str = if opts.check && avail {
+        "overgit $cur -> $next available"
+    } else if opts.check {
+        "overgit $cur is up to date"
+    } else if !avail && !opts.force {
+        "overgit $cur is already up to date"
+    } else if cur == next {
+        "Reinstalled overgit $next"
+    } else {
+        "Updated overgit $cur -> $next"
+    }
+    if !opts.quiet {
+        let line: str = "$msg (channel: ${channel.as_str()})\n"
+        try {
+            std.sys.Stdio.write_out(line)?
+        } catch {
+            e => fail overgit.sys.io_err("cannot write stdout", e),
+        }
+    }
+    0u8
+}
+
+priv fn channel_path() -> str needs { std.sys.Env } fails { overgit.sys.OvergitError } {
+    if std.sys.Env.var("XDG_CONFIG_HOME") is .Some(dir) && dir.starts_with("/") {
+        return std.path.join_in(.Posix, dir, "overgit/update-channel")
+    }
+    if std.sys.Env.var("HOME") is .Some(home) && home.starts_with("/") {
+        return std.path.join_in(.Posix, home, ".config/overgit/update-channel")
+    }
+    fail overgit.sys.err("HOME is unset or relative")
+}
+
+priv fn read_channel() -> Channel needs { std.sys.Env, std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let path_res: Result<str, overgit.sys.OvergitError> = try {
+        .Ok(channel_path()?)
+    } catch {
+        e => .Err(e),
+    }
+    let path: str = match path_res {
+        .Ok(p) => p,
+        .Err(_) => return Channel.default(),
+    }
+    let read_res: Result<Option<str>, overgit.sys.OvergitError> = try {
+        .Ok(.Some(std.sys.Fs.read_text(path)?))
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => .Ok(.None),
+        std.sys.IoError { kind, path: ep } => .Err(overgit.sys.io_err("cannot read $path", std.sys.IoError { kind, path: ep })),
+        std.Malformed { .. } => .Err(overgit.sys.err("cannot read $path: invalid UTF-8")),
+    }
+    match read_res {
+        .Ok(.None) => Channel.default(),
+        .Ok(.Some(text)) => {
+            let trimmed: str = text.trim()
+            if trimmed == "main" {
+                .Main
+            } else {
+                let quoted: str = overgit.format.debug_quote(trimmed)
+                fail overgit.sys.err("unsupported update channel $quoted in $path; run overgit update --channel main")
+            }
+        },
+        .Err(e) => fail e,
+    }
+}
+
+priv fn write_channel(channel: Channel) needs { std.sys.Env, std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let path: str = channel_path()?
+    let body: str = "${channel.as_str()}\n"
+    let bytes: Vec<u8> = std.bytes.of_str(body)
+    write_staged_file(path, bytes.view_of(), 0o644u32)?
+}
+
+priv fn release_base_url() -> str needs { std.sys.Env } fails { overgit.sys.OvergitError } {
+    let raw: str = std.sys.Env.var("OVERGIT_UPDATE_BASE_URL") ?? ""
+    let trimmed: str = trim_trailing_slashes(raw.trim())
+    if trimmed.is_empty() {
+        return DEFAULT_BASE_URL
+    }
+    if !release_url_allowed(trimmed) {
+        fail overgit.sys.err("OVERGIT_UPDATE_BASE_URL must use https:// (or loopback http:// for local testing)")
+    }
+    trimmed
+}
+
+priv fn trim_trailing_slashes(s: str) -> str {
+    let end: u64 = s.len()
+    while end > 0u64 && s.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let slice: view str = s[0u64..end]
+    slice.to_owned()
+}
+
+priv fn release_url_allowed(url: str) -> bool {
+    if url.starts_with("https://") {
+        return true
+    }
+    if !url.starts_with("http://") {
+        return false
+    }
+    let rest: view str = url[7u64..url.len()]
+    let auth_end: u64 = 0u64
+    while auth_end < rest.len() {
+        let b: u8 = rest.byte(auth_end)
+        if b == '/' || b == '?' || b == '#' {
+            break
+        }
+        auth_end += 1u64
+    }
+    let authority: view str = rest[0u64..auth_end]
+    // Split on last ':'
+    let colon_idx: Option<u64> = .None
+    let i: u64 = authority.len()
+    while i > 0u64 {
+        i -= 1u64
+        if authority.byte(i) == ':' {
+            colon_idx = .Some(i)
+            break
+        }
+    }
+    let .Some(colon) = colon_idx else {
+        return false
+    }
+    let host: view str = authority[0u64..colon]
+    let port: view str = authority[(colon + 1u64)..authority.len()]
+    let host_ok: bool = host == "127.0.0.1" || host == "localhost" || host == "[::1]"
+    if !host_ok || port.is_empty() {
+        return false
+    }
+    for j in 0u64..port.len() {
+        let b: u8 = port.byte(j)
+        if b < '0' || b > '9' {
+            return false
+        }
+    }
+    let port_str: str = port.to_owned()
+    let parsed: Option<u64> = try {
+        .Some(std.num.parse_u64(port_str)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None,
+    }
+    match parsed {
+        .Some(p) => p <= 65_535u64,
+        .None => false,
+    }
+}
+
+priv fn run_tool(
+    name: str,
+    cmd: std.sys.Command,
+) -> std.sys.BytesOutput needs { std.sys.Process } fails { overgit.sys.OvergitError } {
+    try {
+        std.sys.run_bytes(cmd, 0u64)?
+    } catch {
+        std.sys.IoError { kind: .NotFound, .. } => {
+            fail overgit.sys.err("$name is required for overgit update")
+        },
+        e => {
+            let detail: str = overgit.sys.format_io_error(e)
+            fail overgit.sys.err("cannot run $name: $detail")
+        },
+    }
+}
+
+priv fn format_remaining_secs(remaining_ns: u64) -> str {
+    let whole: u64 = remaining_ns / 1_000_000_000u64
+    let frac_ms: u64 = (remaining_ns % 1_000_000_000u64) / 1_000_000u64
+    let out: str = ""
+    std.text.push_u64(mut out, whole)
+    out.push(".")
+    if frac_ms < 10u64 {
+        out.push("00")
+    } else if frac_ms < 100u64 {
+        out.push("0")
+    }
+    std.text.push_u64(mut out, frac_ms)
+    out
+}
+
+priv fn fetch_file(
+    url: str,
+    dest: str,
+    timeout: u64,
+    max_bytes: u64,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let start_ns: u64 = std.sys.Clock.now()
+    let budget_ns: u64 = timeout * 1_000_000_000u64
+    let current: str = url.clone()
+    for hop in 0u64..=5u64 {
+        let now_ns: u64 = std.sys.Clock.now()
+        let elapsed_ns: u64 = if now_ns >= start_ns { now_ns - start_ns } else { 0u64 }
+        if elapsed_ns >= budget_ns {
+            fail overgit.sys.err("download timed out for $url")
+        }
+        let remaining_ns: u64 = budget_ns - elapsed_ns
+        let cmd: std.sys.Command = std.sys.command("curl")
+        cmd.args.push("-q")
+        cmd.args.push("-gfsS")
+        if current.starts_with("https://") {
+            cmd.args.push("-L")
+            cmd.args.push("--proto")
+            cmd.args.push("=https")
+            cmd.args.push("--proto-redir")
+            cmd.args.push("=https")
+            cmd.args.push("--max-redirs")
+            let rem_hops: str = ""
+            std.text.push_u64(mut rem_hops, 5u64 - hop)
+            cmd.args.push(move rem_hops)
+        } else {
+            // Let curl resolve a relative Location, then check its authority
+            // before starting the next transfer.
+            cmd.args.push("--proto")
+            cmd.args.push("=http")
+            cmd.args.push("--noproxy")
+            cmd.args.push("*")
+            cmd.args.push("--write-out")
+            cmd.args.push("%{redirect_url}")
+        }
+        cmd.args.push("--max-time")
+        cmd.args.push(format_remaining_secs(remaining_ns))
+        cmd.args.push("--max-filesize")
+        let max_str: str = ""
+        std.text.push_u64(mut max_str, max_bytes)
+        cmd.args.push(move max_str)
+        cmd.args.push("-o")
+        cmd.args.push(dest.clone())
+        cmd.args.push("--")
+        cmd.args.push(current.clone())
+
+        let output: std.sys.BytesOutput = run_tool("curl", cmd)?
+        if !(output.status is .Code { code: 0u8 }) {
+            let stderr_text: str = std.text.from_utf8_lossy(output.stderr.view_of())
+            fail overgit.sys.err("download failed for $current: ${stderr_text.trim()}")
+        }
+        if output.stdout.is_empty() {
+            let st: std.sys.Stat = try {
+                std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dest))?
+            } catch {
+                e => fail overgit.sys.io_err("cannot stat downloaded file $dest", e),
+            }
+            if st.len > max_bytes {
+                fail overgit.sys.err("download exceeds ${max_bytes} bytes")
+            }
+            return
+        }
+        current = try {
+            std.text.from_utf8_slice(output.stdout.view_of())?
+        } catch {
+            std.Malformed { .. } => fail overgit.sys.err("unsupported release redirect URL"),
+        }
+        if !release_url_allowed(current) {
+            fail overgit.sys.err("unsupported release redirect URL")
+        }
+    }
+    fail overgit.sys.err("too many release redirects for $url")
+}
+
+priv fn make_work_dir(prefix: str) -> str needs { std.sys.Env, std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let root: str = std.sys.temp_dir()
+    let seed: (i32, u64) = std.sys.Fs.temp_seed(prefix)
+    let pid: i32 = seed.0
+    let nonce: u64 = seed.1
+    loop (attempt: u64 = 0u64) {
+        if attempt >= 64u64 {
+            fail overgit.sys.err("exhausted temporary directories in $root")
+        }
+        let name: str = "${prefix}-${pid}-${nonce + attempt}"
+        let candidate: str = std.path.join_in(.Posix, root, name)
+        let res: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.create_dir_mode(candidate, 0o700u32)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match res {
+            .Ok(()) => return candidate,
+            .Err(e) => if e.kind is .Exists {
+                continue(attempt + 1u64)
+            } else {
+                fail overgit.sys.io_err("cannot create temporary directory $candidate", e)
+            },
+        }
+    }
+}
+
+priv fn fetch_latest(
+    base_url: str,
+    channel: Channel,
+) -> (str, str) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    match channel {
+        .Main => {},
+    }
+    let work: str = make_work_dir("overgit-update-meta")?
+    defer {
+        let _ = try std.sys.Fs.remove_tree(work)
+    }
+    let path: str = std.path.join_in(.Posix, work, "channel.kv")
+    let url: str = "$base_url/channel-main/channel.kv"
+    fetch_file(url, path, 15u64, 4096u64)?
+    let body: str = try {
+        std.sys.Fs.read_text(path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail overgit.sys.io_err("cannot read $path", std.sys.IoError { kind, path: ep }),
+        std.Malformed { .. } => fail overgit.sys.err("invalid main channel manifest from $url"),
+    }
+    match parse_main_manifest(body) {
+        .Some(pair) => pair,
+        .None => fail overgit.sys.err("invalid main channel manifest from $url"),
+    }
+}
+
+priv fn hash_file_sha256(path: str) -> str needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let fd: std.os.Fd = try {
+        std.sys.Fs.open(path, .Read)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot open $path", e),
+    }
+    defer std.sys.Fs.close_quiet(move fd)
+    let hasher: std.crypto.Sha256 = std.crypto.Sha256.new()
+    let chunk: std.bytes.Bytes = std.bytes.Bytes.with_capacity(65_536u64)
+    loop {
+        chunk.clear()
+        let n: u64 = try {
+            std.sys.Fs.read_some(fd, mut chunk)?
+        } catch {
+            e => fail overgit.sys.io_err("cannot read $path", e),
+        }
+        if n == 0u64 {
+            break
+        }
+        hasher.update(chunk.view_of())
+    }
+    std.enc.hex_32(hasher.finish())
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if std.text.ascii_lower(a.byte(i)) != std.text.ascii_lower(b.byte(i)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn write_staged_file(
+    path: str,
+    bytes: [u8],
+    mode: u32,
+) needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let parent_raw: str = try {
+        std.path.parent_in(.Posix, path)?
+    } catch {
+        NotFound => fail overgit.sys.err("missing parent directory for $path"),
+    }
+    let parent: str = if parent_raw.is_empty() { "." } else { parent_raw }
+    try {
+        std.sys.Fs.make_dir_all(parent)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot create directory $parent", e),
+    }
+    let leaf: str = try {
+        std.path.file_name_in(.Posix, path)?
+    } catch {
+        NotFound => "tmp",
+    }
+    let seed: (i32, u64) = std.sys.Fs.temp_seed(leaf)
+    let pid: i32 = seed.0
+    let nonce: u64 = seed.1
+    let (fd, tmp_path): (std.os.Fd, str) = loop (attempt: u64 = 0u64) {
+        if attempt >= 64u64 {
+            fail overgit.sys.err("exhausted temporary filenames beside $path")
+        }
+        let name: str = ".overgit.update.${leaf}.${pid}.${nonce + attempt}"
+        let candidate: str = std.path.join_in(.Posix, parent, name)
+        let res: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(candidate), .CreateNew, mode)?)
+        } catch {
+            e => .Err(e),
+        }
+        match move res {
+            .Ok(f) => break (f, candidate),
+            .Err(e) => if e.kind is .Exists {
+                continue(attempt + 1u64)
+            } else {
+                fail overgit.sys.io_err("cannot create temporary file beside $path", e)
+            },
+        }
+    }
+    errdefer {
+        let _ = try std.sys.Fs.remove(tmp_path)
+    }
+    let write_ok: Result<(), overgit.sys.OvergitError> = try {
+        std.sys.Fs.write_all(fd, bytes)?
+        std.sys.set_file_mode(fd, mode)?
+        std.sys.Fs.sync(fd, .Stable)?
+        .Ok(())
+    } catch {
+        e => .Err(overgit.sys.io_err("cannot write temporary file for $path", e)),
+    }
+    let close_res: Result<(), std.sys.IoError> = try {
+        std.sys.Fs.close(move fd)?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match write_ok {
+        .Ok(()) => {},
+        .Err(e) => fail e,
+    }
+    match close_res {
+        .Ok(()) => {},
+        .Err(e) => fail overgit.sys.io_err("cannot close temporary file for $path", e),
+    }
+    try {
+        std.sys.Fs.rename(tmp_path, path)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot replace $path", e),
+    }
+}
+
+priv fn install_release(
+    base_url: str,
+    version: str,
+    tag: str,
+) needs { std.sys.Env, std.sys.Fs, std.sys.Process, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let target: str = target_triple()?
+    let stem: str = "overgit-v${version}-${target}"
+    let archive_name: str = "${stem}.tar.gz"
+    let member: str = "${stem}/overgit"
+
+    let work: str = make_work_dir("overgit-update")?
+    defer {
+        let _ = try std.sys.Fs.remove_tree(work)
+    }
+    let sums_path: str = std.path.join_in(.Posix, work, "SHA256SUMS")
+    let sums_url: str = "$base_url/$tag/SHA256SUMS"
+    fetch_file(sums_url, sums_path, 15u64, 65_536u64)?
+    let sums: str = try {
+        std.sys.Fs.read_text(sums_path)?
+    } catch {
+        std.sys.IoError { kind, path: ep } => fail overgit.sys.io_err("cannot read $sums_path", std.sys.IoError { kind, path: ep }),
+        std.Malformed { .. } => fail overgit.sys.err("invalid UTF-8 in SHA256SUMS"),
+    }
+    let .Some(expected) = find_checksum(sums, archive_name) else {
+        fail overgit.sys.err("release $tag does not include a build for $target")
+    }
+
+    let archive: str = std.path.join_in(.Posix, work, archive_name)
+    let url: str = "$base_url/$tag/$archive_name"
+    fetch_file(url, archive, 120u64, ARCHIVE_MAX_BYTES)?
+    let actual: str = hash_file_sha256(archive)?
+    if !eq_ignore_ascii_case(actual, expected) {
+        fail overgit.sys.err("checksum mismatch for $archive_name")
+    }
+
+    let extract: str = std.path.join_in(.Posix, work, "extract")
+    try {
+        std.sys.Fs.create_dir_mode(extract, 0o700u32)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot create extract directory", e),
+    }
+
+    let tar_cmd: std.sys.Command = std.sys.command("tar")
+    tar_cmd.args.push("-xzf")
+    tar_cmd.args.push(archive.clone())
+    tar_cmd.args.push("-C")
+    tar_cmd.args.push(extract.clone())
+    tar_cmd.args.push(member.clone())
+    let tar_out: std.sys.BytesOutput = run_tool("tar", tar_cmd)?
+    if !(tar_out.status is .Code { code: 0u8 }) {
+        let tar_err: str = std.text.from_utf8_lossy(tar_out.stderr.view_of())
+        fail overgit.sys.err("cannot extract $member: ${tar_err.trim()}")
+    }
+
+    let dir: str = std.path.join_in(.Posix, extract, stem)
+    let bin: str = std.path.join_in(.Posix, extract, member)
+    let dir_meta: std.sys.Stat = try {
+        std.sys.Fs.lstat(dir)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot inspect extracted $stem", e),
+    }
+    if !(dir_meta.kind is .Dir) {
+        fail overgit.sys.err("extracted $stem is not a directory")
+    }
+    let bin_meta: std.sys.Stat = try {
+        std.sys.Fs.lstat(bin)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot inspect extracted $member", e),
+    }
+    if !(bin_meta.kind is .File) || bin_meta.len == 0u64 {
+        fail overgit.sys.err("extracted $member is not a regular file")
+    }
+    overgit.sys.chmod_mode(bin, 0o755u32)?
+
+    let ver_cmd: std.sys.Command = std.sys.command(bin)
+    ver_cmd.args.push("--version")
+    ver_cmd.env = .Some(env_without("OVERGIT_BUILD_VERSION"))
+    let ver_out: std.sys.BytesOutput = run_tool("overgit", ver_cmd)?
+    let reported_raw: str = std.text.from_utf8_lossy(ver_out.stdout.view_of())
+    let got: str = reported_raw.trim()
+    let want: str = "overgit $version"
+    if !(ver_out.status is .Code { code: 0u8 }) || got != want {
+        let got_q: str = overgit.format.debug_quote(got)
+        let want_q: str = overgit.format.debug_quote(want)
+        fail overgit.sys.err("binary reported $got_q, expected $want_q")
+    }
+
+    let self_exe: str = try {
+        std.sys.Process.self_path()?
+    } catch {
+        e => fail overgit.sys.io_err("cannot locate current executable", e),
+    }
+    let exe: str = overgit.sys.canonicalize_existing(self_exe)?
+    let mode: u32 = match (try { overgit.sys.stat_follow_opt(exe)? } catch { std.sys.IoError { .. } => .None }) {
+        .Some(st) => ((st.mode & 0o777u16) | 0o100u16).to_u32(),
+        .None => 0o755u32,
+    }
+    let bin_bytes: Vec<u8> = try {
+        std.sys.Fs.read(bin)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot read extracted binary $bin", e),
+    }
+    write_staged_file(exe, bin_bytes.view_of(), mode)?
+}
+
+priv fn env_without(unset_key: str) -> Vec<str> needs { std.sys.Env } {
+    let entries: Vec<std.sys.EnvEntryBytes> = std.sys.Env.vars_bytes()
+    let out: Vec<str> = Vec.with_capacity(entries.len())
+    for entry in entries {
+        let k_res: Option<str> = try {
+            .Some(std.text.from_utf8_slice(entry.key.view_of())?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        let v_res: Option<str> = try {
+            .Some(std.text.from_utf8_slice(entry.value.view_of())?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        if k_res is .Some(k) && v_res is .Some(v) {
+            if k != unset_key && !k.is_empty() && !k.contains("=") && !k.contains("\0") && !v.contains("\0") {
+                out.push("$k=$v")
+            }
+        }
+    }
+    out
+}
+
+priv fn target_triple() -> str needs { std.sys.Env } fails { overgit.sys.OvergitError } {
+    let os: std.os.Os = std.os.target()
+    let arch: Option<std.os.CpuArch> = std.os.host_arch()
+    match (os, arch) {
+        (.Linux, .Some(.X86_64)) => "x86_64-unknown-linux-gnu",
+        (.Linux, .Some(.Aarch64)) => "aarch64-unknown-linux-gnu",
+        (.MacOs, .Some(.Aarch64)) => "aarch64-apple-darwin",
+        (.MacOs, .Some(.X86_64)) => "x86_64-apple-darwin",
+        _ => {
+            let os_name: str = match os {
+                .Linux => "linux",
+                .MacOs => "macos",
+                .Windows => "windows",
+                .Wasm => "wasm",
+            }
+            let arch_name: str = match arch {
+                .Some(.X86_64) => "x86_64",
+                .Some(.Aarch64) => "aarch64",
+                .None => "unknown",
+            }
+            fail overgit.sys.err("unsupported platform for self-update: $os_name/$arch_name")
+        },
+    }
+}
+
+priv fn is_ascii_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_ws_byte(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+priv fn find_checksum(sums: str, file: str) -> Option<str> {
+    let lines: Vec<str> = sums.lines()
+    for i in 0u64..lines.len() {
+        let line: str = strip_trailing_cr(lines[i])
+        let ws_pos: Option<u64> = for j in 0u64..line.len() {
+            if is_ws_byte(line.byte(j)) {
+                break .Some(j)
+            }
+        } else {
+            .None
+        }
+        let .Some(split_at) = ws_pos else { continue }
+        let hash: view str = line[0u64..split_at]
+        if hash.len() != 64u64 {
+            continue
+        }
+        let all_hex: bool = for k in 0u64..64u64 {
+            if !is_ascii_hex(hash.byte(k)) {
+                break false
+            }
+        } else {
+            true
+        }
+        if !all_hex {
+            continue
+        }
+        let name_start: u64 = split_at
+        while name_start < line.len() && is_ws_byte(line.byte(name_start)) {
+            name_start += 1u64
+        }
+        while name_start < line.len() && line.byte(name_start) == '*' {
+            name_start += 1u64
+        }
+        let name: view str = line[name_start..line.len()]
+        if name == file {
+            return .Some(hash.to_owned())
+        }
+    }
+    .None
+}
+
+priv fn strip_trailing_cr(s: str) -> str {
+    if s.len() > 0u64 && s.byte(s.len() - 1u64) == '\r' {
+        let v: view str = s[0u64..(s.len() - 1u64)]
+        v.to_owned()
+    } else {
+        s.clone()
+    }
+}
+
+priv fn strict_decimal(s: str) -> Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    if s.len() > 1u64 && s.byte(0u64) == '0' {
+        return .None
+    }
+    for i in 0u64..s.len() {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+    }
+    try {
+        .Some(std.num.parse_u64(s)?)
+    } catch {
+        std.Malformed { .. } => .None,
+        std.Overflow {} => .None,
+    }
+}
+
+priv fn parse_core(s: str) -> Option<(u64, u64, u64)> {
+    let parts: Vec<str> = s.split(".")
+    if parts.len() != 3u64 {
+        return .None
+    }
+    let .Some(a) = strict_decimal(parts[0u64]) else { return .None }
+    let .Some(b) = strict_decimal(parts[1u64]) else { return .None }
+    let .Some(c) = strict_decimal(parts[2u64]) else { return .None }
+    .Some((a, b, c))
+}
+
+priv fn valid_sha(sha: str) -> bool {
+    if sha.len() < 7u64 || sha.len() > 40u64 {
+        return false
+    }
+    for i in 0u64..sha.len() {
+        let b: u8 = sha.byte(i)
+        let ok: bool = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+priv fn split_once_str(s: str, needle: str) -> Option<(str, str)> {
+    let idx: Option<u64> = try {
+        .Some(s.find(needle)?)
+    } catch {
+        NotFound => .None,
+    }
+    let .Some(pos) = idx else { return .None }
+    let left: view str = s[0u64..pos]
+    let right: view str = s[(pos + needle.len())..s.len()]
+    .Some((left.to_owned(), right.to_owned()))
+}
+
+priv fn parse_main_version(s: str) -> Option<((u64, u64, u64), u64, str)> {
+    let .Some((base, suffix)) = split_once_str(s, "-main.") else { return .None }
+    let .Some((rev_str, sha)) = split_once_str(suffix, ".g") else { return .None }
+    let .Some(rev) = strict_decimal(rev_str) else { return .None }
+    if rev == 0u64 || !valid_sha(sha) {
+        return .None
+    }
+    let .Some(core) = parse_core(base) else { return .None }
+    .Some((core, rev, sha))
+}
+
+priv fn parse_main_manifest(text: str) -> Option<(str, str)> {
+    let ver: Option<str> = .None
+    let tag: Option<str> = .None
+    let commit: Option<str> = .None
+    let lines: Vec<str> = text.lines()
+    for i in 0u64..lines.len() {
+        let line: str = strip_trailing_cr(lines[i])
+        if line.is_empty() {
+            continue
+        }
+        let .Some((k, v)) = split_once_str(line, "=") else { return .None }
+        if k == "version" {
+            if ver.is_some() {
+                return .None
+            }
+            ver = .Some(move v)
+        } else if k == "tag" {
+            if tag.is_some() {
+                return .None
+            }
+            tag = .Some(move v)
+        } else if k == "commit" {
+            if commit.is_some() {
+                return .None
+            }
+            commit = .Some(move v)
+        }
+    }
+    let .Some(ver_val) = ver else { return .None }
+    let .Some(tag_val) = tag else { return .None }
+    let .Some((_, rev, sha)) = parse_main_version(ver_val) else { return .None }
+    if commit is .Some(c) {
+        if !valid_sha(c) || !c.starts_with(sha) {
+            return .None
+        }
+    }
+    let expected_tag: str = "main-${rev}-g${sha}"
+    if tag_val != expected_tag {
+        return .None
+    }
+    .Some((ver_val, tag_val))
+}
+
+priv fn cmp_core(a: (u64, u64, u64), b: (u64, u64, u64)) -> Ordering {
+    if a.0 != b.0 {
+        return if a.0 < b.0 { .Less } else { .Greater }
+    }
+    if a.1 != b.1 {
+        return if a.1 < b.1 { .Less } else { .Greater }
+    }
+    if a.2 != b.2 {
+        return if a.2 < b.2 { .Less } else { .Greater }
+    }
+    .Equal
+}
+
+priv fn is_update_available(channel: Channel, candidate: str, current: str) -> bool {
+    match channel {
+        .Main => {},
+    }
+    let .Some((cb, cr, _)) = parse_main_version(candidate) else {
+        return false
+    }
+    if parse_main_version(current) is .Some((b, r, _)) {
+        match cmp_core(cb, b) {
+            .Greater => true,
+            .Less => false,
+            .Equal => cr > r,
+        }
+    } else {
+        let cut: u64 = current.len()
+        for i in 0u64..current.len() {
+            let ch: u8 = current.byte(i)
+            if ch == '-' || ch == '+' {
+                cut = i
+                break
+            }
+        }
+        let core_view: view str = current[0u64..cut]
+        match parse_core(core_view.to_owned()) {
+            .Some(b) => !(cmp_core(cb, b) is .Less),
+            .None => false,
+        }
+    }
+}
+
+test "update_main_version_ordering" {
+    assert(is_update_available(.Main, "0.1.0-main.14.g1234567", "0.1.0-main.13.g3a8921d"))
+    assert(!is_update_available(.Main, "0.1.0-main.13.g3a8921d", "0.1.0-main.13.g3a8921d"))
+    assert(!is_update_available(.Main, "0.1.0-main.12.g3a8921d", "0.1.0-main.13.g3a8921d"))
+    assert(is_update_available(.Main, "0.2.0-main.1.g1234567", "0.1.0-main.99.g3a8921d"))
+    assert(is_update_available(.Main, "0.1.0-main.1.g3a8921d", "0.1.0"))
+    assert(!is_update_available(.Main, "0.0.9-main.99.g3a8921d", "0.1.0"))
+}
+
+test "update_url_validation" {
+    assert(release_url_allowed("https://github.com/slopworks-org/overgit/releases/download"))
+    assert(release_url_allowed("http://127.0.0.1:8080/releases"))
+    assert(release_url_allowed("http://localhost:12345"))
+    assert(release_url_allowed("http://[::1]:8080/path"))
+    assert(!release_url_allowed("http://example.com/releases"))
+    assert(!release_url_allowed("http://localhost:port"))
+    assert(!release_url_allowed("http://localhost"))
+    assert(!release_url_allowed("http://127.0.0.1:99999"))
+    assert(!release_url_allowed("ftp://127.0.0.1:8080"))
+}
+
+test "update_manifest_and_checksum_parsing" {
+    let ok: Option<(str, str)> = parse_main_manifest(
+        "version=0.1.0-main.99.g1234567\ntag=main-99-g1234567\ncommit=1234567890abcdef1234567890abcdef12345678\n",
+    )
+    assert(ok == .Some(("0.1.0-main.99.g1234567", "main-99-g1234567")))
+    assert(parse_main_manifest("version=0.1.0-main.99.g1234567\ntag=../evil\n").is_none())
+    assert(parse_main_manifest("version=0.1.0-main.99.g1234567\ntag=main-99-g1234567\ntag=main-99-g1234567\n").is_none())
+    assert(parse_main_manifest("version=0.1.0-main.99.g1234567\ntag=main-99-g1234567\ncommit=0000000\n").is_none())
+    assert(parse_main_manifest("version=01.0.0-main.1.g1234567\ntag=main-1-g1234567\n").is_none())
+
+    let sum: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let sums: str = "$sum  overgit-v0.1.0.tar.gz\n$sum *other.tar.gz\n"
+    assert(find_checksum(sums, "overgit-v0.1.0.tar.gz") == .Some(sum.clone()))
+    assert(find_checksum(sums, "other.tar.gz") == .Some(sum))
+    assert(find_checksum(sums, "missing.tar.gz").is_none())
+}
+
+test "update_channel_persistence" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("overgit-upd-chan-")?
+        defer dir.close_quiet()
+        let xdg: str = dir.join("config")?
+        let patch: std.sys.EnvPatch = std.sys.EnvPatch.new()
+        let p1: std.sys.EnvPatch = std.sys.EnvPatch.set(move patch, "XDG_CONFIG_HOME", xdg)?
+        provide { std.sys.Env.Overlay(move p1) } {
+            assert(read_channel()? == .Main)
+            write_channel(.Main)?
+            assert(read_channel()? == .Main)
+            let chan_file: str = channel_path()?
+            assert(std.sys.Fs.read_text(chan_file)? == "main\n")
+            let bogus: Vec<u8> = std.bytes.of_str("bogus\n")
+            std.sys.Fs.write(chan_file, bogus)?
+            let bad: Result<Channel, overgit.sys.OvergitError> = try {
+                .Ok(read_channel()?)
+            } catch {
+                e => .Err(e),
+            }
+            assert(bad is .Err(e) && e.msg.contains("unsupported update channel"))
+        }
+    }
+}

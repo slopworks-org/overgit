@@ -1,0 +1,9 @@
+Package {
+    name: "overgit"
+    version: "0.1.0"
+    src: "src"
+    entry: "overgit.main"
+    toolchain: "0.0.24"
+    caps: [.Fs, .Process, .Env, .Stdio, .Clock, .Tty, .Random]
+    test_caps: [.Fs, .Process, .Env, .Stdio, .Clock, .Tty, .Random]
+}

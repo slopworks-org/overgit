@@ -1,0 +1,1214 @@
+namespace overgit.model
+
+pub const MANIFEST: str = ".overgit/manifest.json"
+
+@derive(Eq)
+pub struct ModelError {
+    pub message: str,
+}
+
+impl std.Show for ModelError {
+    fn show(x: Self, mut s: str) {
+        s.push(x.message)
+    }
+}
+
+priv fn err(move message: str) -> ModelError {
+    ModelError { message }
+}
+
+priv fn quote(s: str) -> str {
+    overgit.format.debug_quote(s)
+}
+
+@derive(Eq)
+pub struct Snapshot {
+    pub mode: str,
+    pub data: Vec<u8>,
+}
+
+pub fn Snapshot.regular(move data: Vec<u8>) -> Snapshot {
+    Snapshot { mode: "100644", data }
+}
+
+pub fn Snapshot.validate(s: Snapshot) fails { ModelError } {
+    if !(s.mode == "100644" || s.mode == "100755" || s.mode == "120000") {
+        fail err("unsupported file mode ${s.mode}")
+    }
+    if s.mode == "120000" {
+        if s.data.is_empty() {
+            fail err("invalid symlink target")
+        }
+        let bytes: [u8] = s.data.view_of()
+        for i in 0..bytes.len() {
+            if bytes[i] == 0u8 {
+                fail err("invalid symlink target")
+            }
+        }
+    }
+}
+
+pub fn Snapshot.manifest(s: Snapshot, label: str) -> Manifest fails { ModelError } {
+    if s.mode != "100644" {
+        fail err("$label must be a regular file")
+    }
+    Manifest.parse(s.data.view_of())?
+}
+
+pub fn Snapshot.to_json_into(s: Snapshot, mut out: std.bytes.Bytes) {
+    out.push_str("{\"mode\":")
+    std.json.push_str(mut out, s.mode)
+    out.push_str(",\"data\":")
+    let encoded: str = std.enc.base64_str(s.data.view_of(), std.enc.Base64.Standard)
+    std.json.push_str(mut out, encoded)
+    out.push_byte('}')
+}
+
+pub fn Snapshot.from_cursor(c: std.json.Cursor) -> Snapshot fails { ModelError } {
+    let cur: std.json.Cursor = c
+    let mode: Option<str> = .None
+    let data: Option<Vec<u8>> = .None
+    loop {
+        let next: Option<std.json.Field> = try {
+            cur.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail err("invalid snapshot JSON"),
+        }
+        let .Some(field) = next else { break }
+        let key: str = try {
+            field.key_str()?
+        } catch {
+            std.json.Bad { .. } => fail err("invalid snapshot key"),
+        }
+        if key == "mode" {
+            if mode.is_some() {
+                fail err("duplicate field \"mode\"")
+            }
+            let val: str = try {
+                field.value.as_str()?
+            } catch {
+                std.json.Bad { .. } => fail err("invalid snapshot mode"),
+            }
+            mode = .Some(move val)
+        } else if key == "data" {
+            if data.is_some() {
+                fail err("duplicate field \"data\"")
+            }
+            let b64: str = try {
+                field.value.as_str()?
+            } catch {
+                std.json.Bad { .. } => fail err("invalid snapshot data"),
+            }
+            let decoded: Vec<u8> = try {
+                std.enc.base64_decode_vec(b64, std.enc.Base64.Standard)?
+            } catch {
+                std.Malformed { .. } => fail err("invalid base64 snapshot data"),
+            }
+            data = .Some(move decoded)
+        } else {
+            fail err("unknown field ${quote(key)}")
+        }
+    }
+    let .Some(mode_val) = mode else {
+        fail err("missing field \"mode\"")
+    }
+    let .Some(data_val) = data else {
+        fail err("missing field \"data\"")
+    }
+    Snapshot { mode: move mode_val, data: move data_val }
+}
+
+@derive(Copy, Eq)
+pub enum Kind {
+    Add,
+    Override,
+    Replace,
+    Delete,
+}
+
+pub fn Kind.name(k: Kind) -> str {
+    match k {
+        .Add => "add",
+        .Override => "override",
+        .Replace => "replace",
+        .Delete => "delete",
+    }
+}
+
+pub fn Kind.parse(s: str) -> Kind fails { ModelError } {
+    if s == "add" {
+        .Add
+    } else if s == "override" {
+        .Override
+    } else if s == "replace" {
+        .Replace
+    } else if s == "delete" {
+        .Delete
+    } else {
+        fail err("unknown entry kind ${quote(s)}")
+    }
+}
+
+impl std.Show for Kind {
+    fn show(x: Self, mut s: str) {
+        s.push(x.name())
+    }
+}
+
+@derive(Eq)
+pub struct Entry {
+    pub kind: Kind,
+    pub base: Option<Snapshot>,
+}
+
+pub fn Entry.owned(move base: Option<Snapshot>) -> Entry {
+    let kind: Kind = if base.is_some() { .Override } else { .Add }
+    Entry { kind, base }
+}
+
+pub fn Entry.replace() -> Entry {
+    Entry { kind: .Replace, base: .None }
+}
+
+pub fn Entry.to_json_into(e: Entry, mut out: std.bytes.Bytes) {
+    out.push_str("{\"kind\":")
+    std.json.push_str(mut out, e.kind.name())
+    out.push_str(",\"base\":")
+    match e.base {
+        .None => out.push_str("null"),
+        .Some(snap) => snap.to_json_into(mut out),
+    }
+    out.push_byte('}')
+}
+
+pub fn Entry.from_cursor(c: std.json.Cursor) -> Entry fails { ModelError } {
+    let cur: std.json.Cursor = c
+    let kind: Option<Kind> = .None
+    let base: Option<Snapshot> = .None
+    let seen_base: bool = false
+    loop {
+        let next: Option<std.json.Field> = try {
+            cur.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail err("invalid entry JSON"),
+        }
+        let .Some(field) = next else { break }
+        let key: str = try {
+            field.key_str()?
+        } catch {
+            std.json.Bad { .. } => fail err("invalid entry key"),
+        }
+        if key == "kind" {
+            if kind.is_some() {
+                fail err("duplicate field \"kind\"")
+            }
+            let kind_str: str = try {
+                field.value.as_str()?
+            } catch {
+                std.json.Bad { .. } => fail err("invalid entry kind"),
+            }
+            kind = .Some(Kind.parse(kind_str)?)
+        } else if key == "base" {
+            if seen_base {
+                fail err("duplicate field \"base\"")
+            }
+            seen_base = true
+            let val_kind: std.json.Kind = try {
+                field.value.kind()?
+            } catch {
+                std.json.Bad { .. } => fail err("invalid entry base"),
+            }
+            match val_kind {
+                .Null => {
+                    try {
+                        field.value.as_null()?
+                    } catch {
+                        std.json.Bad { .. } => fail err("invalid entry base"),
+                    }
+                    base = .None
+                },
+                .Object => {
+                    base = .Some(Snapshot.from_cursor(field.value)?)
+                },
+                _ => fail err("invalid entry base"),
+            }
+        } else {
+            fail err("unknown field ${quote(key)}")
+        }
+    }
+    let .Some(kind_val) = kind else {
+        fail err("missing field \"kind\"")
+    }
+    Entry { kind: kind_val, base }
+}
+
+@derive(Eq)
+pub struct Manifest {
+    pub version: u32,
+    pub entries: std.BTreeMap<str, Entry>,
+    pub opaque: std.BTreeSet<str>,
+    pub patterns: std.BTreeSet<str>,
+}
+
+pub fn Manifest.default() -> Manifest {
+    Manifest {
+        version: 2u32,
+        entries: std.BTreeMap.new<str, Entry>(),
+        opaque: std.BTreeSet.new<str>(),
+        patterns: std.BTreeSet.new<str>(),
+    }
+}
+
+impl std.Default for Manifest {
+    fn default() -> Self {
+        Manifest.default()
+    }
+}
+
+priv fn parse_entries_cursor(c: std.json.Cursor) -> std.BTreeMap<str, Entry> fails { ModelError } {
+    let cur: std.json.Cursor = c
+    let owners: std.BTreeMap<str, Entry> = std.BTreeMap.new<str, Entry>()
+    loop {
+        let next: Option<std.json.Field> = try {
+            cur.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail err("invalid entries JSON"),
+        }
+        let .Some(field) = next else { break }
+        let path: str = try {
+            field.key_str()?
+        } catch {
+            std.json.Bad { .. } => fail err("invalid entry path key"),
+        }
+        if owners.contains(path) {
+            fail err("duplicate manifest path ${quote(path)}")
+        }
+        let entry: Entry = Entry.from_cursor(field.value)?
+        owners.insert(move path, move entry)
+    }
+    owners
+}
+
+priv fn parse_string_set_cursor(c: std.json.Cursor, label: str) -> std.BTreeSet<str> fails { ModelError } {
+    let cur: std.json.Cursor = c
+    let set: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    loop {
+        let next: Option<std.json.Cursor> = try {
+            cur.next_elem()?
+        } catch {
+            std.json.Bad { .. } => fail err("invalid $label array"),
+        }
+        let .Some(elem) = next else { break }
+        let item: str = try {
+            elem.as_str()?
+        } catch {
+            std.json.Bad { .. } => fail err("invalid string in $label"),
+        }
+        let _ = set.insert(move item)
+    }
+    set
+}
+
+pub fn Manifest.parse(data: [u8]) -> Manifest fails { ModelError } {
+    // Validate a single complete RFC 8259 JSON document with no trailing tokens.
+    let check: std.json.Cursor = std.json.Cursor.new(data)
+    try {
+        check.skip_value()?
+    } catch {
+        std.json.Bad { .. } => fail err("invalid manifest JSON"),
+    }
+    if !check.at_end() {
+        fail err("trailing characters in manifest JSON")
+    }
+
+    let cur: std.json.Cursor = std.json.Cursor.new(data)
+    let version: Option<u32> = .None
+    let entries: Option<std.BTreeMap<str, Entry>> = .None
+    let opaque: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let seen_opaque: bool = false
+    let patterns: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let seen_patterns: bool = false
+
+    loop {
+        let next: Option<std.json.Field> = try {
+            cur.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail err("invalid manifest object"),
+        }
+        let .Some(field) = next else { break }
+        let key: str = try {
+            field.key_str()?
+        } catch {
+            std.json.Bad { .. } => fail err("invalid manifest key"),
+        }
+        if key == "version" {
+            if version.is_some() {
+                fail err("duplicate field \"version\"")
+            }
+            let raw_ver: u64 = try {
+                field.value.as_u64()?
+            } catch {
+                std.json.Bad { .. } => fail err("invalid manifest version"),
+            }
+            if raw_ver > std.u32.MAX.to_u64() {
+                fail err("manifest version out of range")
+            }
+            version = .Some(raw_ver.to_u32())
+        } else if key == "entries" {
+            if entries.is_some() {
+                fail err("duplicate field \"entries\"")
+            }
+            entries = .Some(parse_entries_cursor(field.value)?)
+        } else if key == "opaque" {
+            if seen_opaque {
+                fail err("duplicate field \"opaque\"")
+            }
+            seen_opaque = true
+            opaque = parse_string_set_cursor(field.value, "opaque")?
+        } else if key == "patterns" {
+            if seen_patterns {
+                fail err("duplicate field \"patterns\"")
+            }
+            seen_patterns = true
+            patterns = parse_string_set_cursor(field.value, "patterns")?
+        } else {
+            fail err("unknown field ${quote(key)}")
+        }
+    }
+
+    let .Some(version_val) = version else {
+        fail err("missing field \"version\"")
+    }
+    let .Some(entries_val) = entries else {
+        fail err("missing field \"entries\"")
+    }
+    let manifest: Manifest = Manifest {
+        version: version_val,
+        entries: move entries_val,
+        opaque: move opaque,
+        patterns: move patterns,
+    }
+    manifest.validate()?
+    manifest
+}
+
+priv fn Manifest.parse_str(text: str) -> Manifest fails { ModelError } {
+    Manifest.parse(text)?
+}
+
+pub fn Manifest.to_json_into(m: Manifest, mut out: std.bytes.Bytes) {
+    out.push_str("{\"version\":")
+    out.push_u64(m.version.to_u64())
+    out.push_str(",\"entries\":{")
+    let first_entry: bool = true
+    m.entries.for_each { path, entry =>
+        if !first_entry {
+            out.push_byte(',')
+        }
+        first_entry = false
+        std.json.push_str(mut out, path)
+        out.push_byte(':')
+        entry.to_json_into(mut out)
+    }
+    out.push_byte('}')
+    if !m.opaque.is_empty() {
+        out.push_str(",\"opaque\":[")
+        let first_opaque: bool = true
+        m.opaque.for_each { dir =>
+            if !first_opaque {
+                out.push_byte(',')
+            }
+            first_opaque = false
+            std.json.push_str(mut out, dir)
+        }
+        out.push_byte(']')
+    }
+    if !m.patterns.is_empty() {
+        out.push_str(",\"patterns\":[")
+        let first_pat: bool = true
+        m.patterns.for_each { pat =>
+            if !first_pat {
+                out.push_byte(',')
+            }
+            first_pat = false
+            std.json.push_str(mut out, pat)
+        }
+        out.push_byte(']')
+    }
+    out.push_byte('}')
+}
+
+priv fn Manifest.to_json_compact(m: Manifest) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    m.to_json_into(mut out)
+    out.to_str() ?? ""
+}
+
+/// Formats `m` identically to Rust `serde_json::to_string_pretty` (2-space indent, sorted keys).
+priv fn Manifest.to_json_pretty(m: Manifest) -> str {
+    let compact: str = m.to_json_compact()
+    std.json.format_pretty(compact) ?? compact
+}
+
+/// Serializes `m` for `.overgit/manifest.json` (pretty JSON with trailing newline).
+pub fn Manifest.to_json_bytes(m: Manifest) -> Vec<u8> {
+    let compact: std.bytes.Bytes = std.bytes.Bytes.new()
+    m.to_json_into(mut compact)
+    let pretty: std.bytes.Bytes = std.bytes.Bytes.new()
+    let ok: Result<(), std.json.Bad> = try std.json.format_pretty_into(
+        compact.view_of(),
+        std.json.PrettyOptions {},
+        mut pretty,
+    )
+    if ok is .Ok(_) {
+        pretty.push_byte('\n')
+        std.bytes.Bytes.into_vec(move pretty)
+    } else {
+        compact.push_byte('\n')
+        std.bytes.Bytes.into_vec(move compact)
+    }
+}
+
+pub fn Manifest.opaque_directory(m: Manifest, path: str) -> Option<str> {
+    if m.opaque.contains(path) {
+        return .Some(path.clone())
+    }
+    let ancestors: Vec<str> = parents(path)
+    for i in 0..ancestors.len() {
+        if m.opaque.contains(ancestors[i]) {
+            return .Some(ancestors[i].clone())
+        }
+    }
+    .None
+}
+
+pub fn Manifest.matching_pattern(m: Manifest, path: str) -> Option<str> {
+    let found: Option<str> = .None
+    m.patterns.for_each { pat =>
+        if found.is_none() && matches_pattern(pat, path) {
+            found = .Some(pat.clone())
+        }
+    }
+    found
+}
+
+pub fn Manifest.has_masks(m: Manifest) -> bool {
+    !m.opaque.is_empty() || !m.patterns.is_empty()
+}
+
+pub fn Manifest.is_masked(m: Manifest, path: str) -> bool {
+    m.opaque_directory(path).is_some() || m.matching_pattern(path).is_some()
+}
+
+/// Called for tracked paths. Untracked files only belong to the overlay after add.
+pub fn Manifest.manages_tracked(m: Manifest, path: str) -> bool {
+    m.entries.contains(path) || m.is_masked(path)
+}
+
+priv fn check_ancestors(
+    m: Manifest,
+    path: str,
+    folded: std.BTreeSet<str>,
+    directories: std.BTreeMap<str, str>,
+) fails { ModelError } {
+    let ancestors: Vec<str> = parents(path)
+    for i in 0..ancestors.len() {
+        let parent: str = ancestors[i].clone()
+        let identity: str = path_identity(parent)
+        if folded.contains(identity) {
+            fail err("overlapping manifest paths ${quote(path)} and ${quote(parent)}")
+        }
+        if directories.get_view(identity) is .Some(dir) {
+            if dir != parent {
+                fail err("ambiguous opaque directory spelling at ${quote(path)}; use ${quote(dir)}")
+            }
+            let allowed: bool = match m.entries.get_view(path) {
+                .Some(e) => !(e.kind is .Delete),
+                .None => false,
+            }
+            if !allowed {
+                fail err("redundant whiteout or opaque directory ${quote(path)} inside ${quote(dir)}")
+            }
+        }
+    }
+}
+
+pub fn Manifest.validate(m: Manifest) fails { ModelError } {
+    if m.version != 2u32 {
+        fail err("unsupported manifest version ${m.version}; expected 2")
+    }
+    m.patterns.for_each { pattern =>
+        validate_pattern(pattern)?
+    }
+    let folded: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    m.entries.for_each { path, entry =>
+        validate_path(path)?
+        if !folded.insert(path_identity(path)) {
+            fail err("canonically or case-colliding manifest path ${quote(path)}")
+        }
+        let expects_no_base: bool = entry.kind is .Add | .Replace
+        if expects_no_base != entry.base.is_none() {
+            fail err("invalid fork snapshot for ${quote(path)}")
+        }
+        if entry.base is .Some(base) {
+            base.validate()?
+        }
+        if entry.kind is .Delete {
+            if m.matching_pattern(path) is .Some(pattern) {
+                fail err("redundant whiteout ${quote(path)} matches pattern ${quote(pattern)}")
+            }
+        }
+    }
+    let directories: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    m.opaque.for_each { dir =>
+        validate_path(dir)?
+        let identity: str = path_identity(dir)
+        if folded.contains(identity) || directories.contains(identity) {
+            fail err("colliding opaque directory ${quote(dir)}")
+        }
+        directories.insert(move identity, dir.clone())
+    }
+    m.entries.for_each { path, _entry =>
+        check_ancestors(m, path, folded, directories)?
+    }
+    m.opaque.for_each { dir =>
+        check_ancestors(m, dir, folded, directories)?
+    }
+}
+
+pub fn parents(path: str) -> Vec<str> {
+    let result: Vec<str> = []
+    let bytes: [u8] = path
+    for i in 0..bytes.len() {
+        if bytes[i] == '/' {
+            let prefix: view str = path[0..i]
+            result.push(prefix.to_owned())
+        }
+    }
+    result
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let ab: [u8] = a
+    let bb: [u8] = b
+    for i in 0..ab.len() {
+        if std.text.ascii_lower(ab[i]) != std.text.ascii_lower(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn reserved(component: str, at_root: bool) -> bool {
+    eq_ignore_ascii_case(component, ".git")
+        || (at_root && eq_ignore_ascii_case(component, ".overgit"))
+}
+
+pub fn validate_path(path: str) fails { ModelError } {
+    if path.is_empty() {
+        fail err("invalid empty or NUL path")
+    }
+    let bytes: [u8] = path
+    for i in 0..bytes.len() {
+        if bytes[i] == 0u8 {
+            fail err("invalid empty or NUL path")
+        }
+    }
+    let parts: Vec<str> = path.split("/")
+    for index in 0..parts.len() {
+        let part: str = parts[index].clone()
+        if part.is_empty() || part == "." || part == ".." {
+            fail err("invalid path ${quote(path)}")
+        }
+        if reserved(part, index == 0) {
+            fail err("reserved path ${quote(path)}")
+        }
+    }
+}
+
+/// Portable ownership identity, without changing the stored path spelling.
+pub fn path_identity(path: str) -> str {
+    overgit.unicode.path_identity(path)
+}
+
+// A star spans characters inside a segment. A whole `**` spans path components.
+priv enum Atom {
+    Char { ch: u32 },
+    Any,
+    Star,
+    Class { negated: bool, ranges: Vec<(u32, u32)> },
+}
+
+priv fn Atom.accepts(atom: Atom, ch: u32) -> bool {
+    match atom {
+        .Char { ch: literal } => literal == ch,
+        .Any => true,
+        .Star => false,
+        .Class { negated, ranges } => {
+            let hit: bool = for i in 0..ranges.len() {
+                let (lo, hi): (u32, u32) = ranges[i]
+                if ch >= lo && ch <= hi {
+                    break true
+                }
+            } else {
+                false
+            }
+            negated != hit
+        },
+    }
+}
+
+priv struct CharIter {
+    scalars: Vec<u32>,
+    pos: u64,
+}
+
+priv fn CharIter.from_str(s: str) -> CharIter {
+    let scalars: Vec<u32> = []
+    for c: u32 in s.chars() {
+        scalars.push(c)
+    }
+    CharIter { scalars, pos: 0 }
+}
+
+priv fn CharIter.peek(it: CharIter) -> Option<u32> {
+    if it.pos < it.scalars.len() {
+        .Some(it.scalars[it.pos])
+    } else {
+        .None
+    }
+}
+
+priv fn CharIter.next(mut it: CharIter) -> Option<u32> {
+    if it.pos < it.scalars.len() {
+        let ch: u32 = it.scalars[it.pos]
+        it.pos += 1
+        .Some(ch)
+    } else {
+        .None
+    }
+}
+
+priv fn CharIter.next_if_eq(mut it: CharIter, expected: u32) -> bool {
+    if it.pos < it.scalars.len() && it.scalars[it.pos] == expected {
+        it.pos += 1
+        true
+    } else {
+        false
+    }
+}
+
+priv fn unescape(ch: u32, mut chars: CharIter) -> u32 fails { ModelError } {
+    if ch == '\\' {
+        let .Some(next) = chars.next() else {
+            fail err("trailing escape in pattern")
+        }
+        next
+    } else {
+        ch
+    }
+}
+
+priv fn class_char(mut chars: CharIter) -> u32 fails { ModelError } {
+    let .Some(ch) = chars.next() else {
+        fail err("unclosed character class in pattern")
+    }
+    unescape(ch, mut chars)?
+}
+
+priv fn character_class(mut chars: CharIter) -> Atom fails { ModelError } {
+    let negated: bool = chars.next_if_eq('!') || chars.next_if_eq('^')
+    let ranges: Vec<(u32, u32)> = []
+    loop {
+        let lo: u32 = class_char(mut chars)?
+        let hi: u32 = if !chars.next_if_eq('-') {
+            lo
+        } else if chars.peek() is .Some(pk) && pk == ']' {
+            ranges.push(('-', '-'))
+            lo
+        } else {
+            class_char(mut chars)?
+        }
+        if lo > hi {
+            fail err("reversed range in pattern")
+        }
+        ranges.push((lo, hi))
+        if chars.next_if_eq(']') {
+            return .Class { negated, ranges }
+        }
+    }
+}
+
+priv fn segment_atoms(segment: str) -> Vec<Atom> fails { ModelError } {
+    let chars: CharIter = CharIter.from_str(segment)
+    let atoms: Vec<Atom> = []
+    while chars.next() is .Some(ch) {
+        let atom: Atom = if ch == '*' {
+            while chars.next_if_eq('*') {}
+            .Star
+        } else if ch == '?' {
+            .Any
+        } else if ch == '[' {
+            character_class(mut chars)?
+        } else {
+            .Char { ch: unescape(ch, mut chars)? }
+        }
+        atoms.push(move atom)
+    }
+    atoms
+}
+
+/// A mismatch after a star retries the remaining rules one item further on.
+/// A trailing `**` needs a descendant, while a character `*` may be empty.
+priv fn wildcard_atoms(rules: [Atom], items: [u32]) -> bool {
+    let rule: u64 = 0
+    let position: u64 = 0
+    let last_star: Option<u64> = .None
+    let star_end: u64 = 0
+    while position < items.len() {
+        if rule < rules.len() && (rules[rule] is .Star) {
+            last_star = .Some(rule)
+            star_end = position
+            rule += 1
+        } else if rule < rules.len() && rules[rule].accepts(items[position]) {
+            rule += 1
+            position += 1
+        } else if last_star is .Some(back) {
+            star_end += 1
+            position = star_end
+            rule = back + 1
+        } else {
+            return false
+        }
+    }
+    while rule < rules.len() && (rules[rule] is .Star) {
+        rule += 1
+    }
+    rule == rules.len()
+}
+
+priv fn wildcard_segments(rules: [str], items: [str]) -> bool {
+    let rule: u64 = 0
+    let position: u64 = 0
+    let last_star: Option<u64> = .None
+    let star_end: u64 = 0
+    while position < items.len() {
+        if rule < rules.len() && rules[rule] == "**" {
+            if rule + 1 == rules.len() {
+                return true
+            }
+            last_star = .Some(rule)
+            star_end = position
+            rule += 1
+        } else if rule < rules.len() && match_segment(rules[rule], items[position]) {
+            rule += 1
+            position += 1
+        } else if last_star is .Some(back) {
+            star_end += 1
+            position = star_end
+            rule = back + 1
+        } else {
+            return false
+        }
+    }
+    while rule < rules.len() && rules[rule] == "**" && rule + 1 < rules.len() {
+        rule += 1
+    }
+    rule == rules.len()
+}
+
+priv fn has_glob_meta(rule: str) -> bool {
+    let bytes: [u8] = rule
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        if b == '*' || b == '?' || b == '[' || b == '\\' {
+            return true
+        }
+    }
+    false
+}
+
+priv fn match_segment(rule: str, text: str) -> bool {
+    if !has_glob_meta(rule) {
+        return rule == text
+    }
+    let atoms_res: Result<Vec<Atom>, ModelError> = try segment_atoms(rule)
+    match atoms_res {
+        .Err(_) => false,
+        .Ok(atoms) => {
+            let chars: Vec<u32> = []
+            for c: u32 in text.chars() {
+                chars.push(c)
+            }
+            wildcard_atoms(atoms.view_of(), chars.view_of())
+        },
+    }
+}
+
+priv fn pattern_segments(pattern: str) -> Vec<str> {
+    let trimmed: view str = if pattern.starts_with("/") {
+        pattern[1..]
+    } else {
+        pattern[0..]
+    }
+    trimmed.to_owned().split("/")
+}
+
+pub fn matches_pattern(pattern: str, path: str) -> bool {
+    if !pattern.contains("/") {
+        let basename: str = try {
+            let idx: u64 = path.rfind("/")?
+            let tail: view str = path[idx + 1..]
+            tail.to_owned()
+        } catch {
+            NotFound {} => path.clone(),
+        }
+        return match_segment(pattern, basename)
+    }
+    let rules: Vec<str> = pattern_segments(pattern)
+    let parts: Vec<str> = path.split("/")
+    wildcard_segments(rules.view_of(), parts.view_of())
+}
+
+pub fn validate_pattern(pattern: str) fails { ModelError } {
+    if pattern.is_empty() {
+        fail err("invalid empty or control-character pattern ${quote(pattern)}")
+    }
+    let bytes: [u8] = pattern
+    for i in 0..bytes.len() {
+        let b: u8 = bytes[i]
+        if b == 0u8 || b == '\n' || b == '\r' {
+            fail err("invalid empty or control-character pattern ${quote(pattern)}")
+        }
+    }
+    if pattern.starts_with("!") {
+        fail err("negation patterns are unsupported at ${quote(pattern)}; use `overgit add` to keep a specific file")
+    }
+    if pattern.ends_with("/") {
+        fail err("trailing '/' is unsupported in pattern ${quote(pattern)}; use `overgit rm <dir>` or `/**`")
+    }
+    let segs: Vec<str> = pattern_segments(pattern)
+    for index in 0..segs.len() {
+        let seg: str = segs[index].clone()
+        if seg.is_empty() {
+            fail err("invalid path segment in pattern ${quote(pattern)}")
+        }
+        let atoms: Vec<Atom> = segment_atoms(seg)?
+        let all_literal: bool = true
+        let literal: str = ""
+        for a in 0..atoms.len() {
+            match atoms[a] {
+                .Char { ch } => std.text.push_scalar(mut literal, ch),
+                _ => {
+                    all_literal = false
+                    break
+                },
+            }
+        }
+        if all_literal {
+            if literal == "." || literal == ".." {
+                fail err("invalid path segment in pattern ${quote(pattern)}")
+            }
+            if reserved(literal, index == 0) {
+                fail err("reserved pattern ${quote(pattern)}")
+            }
+        }
+    }
+}
+
+// --- Tests ported from src/model.rs and tests/models/wildcard.rs ---
+
+test "model: validate_pattern rejects invalid syntax" {
+    let invalid_list: Vec<str> = [
+        "",
+        "/",
+        "!SPEC.md",
+        "docs/",
+        "../SPEC.md",
+        "./SPEC.md",
+        "a//b",
+        ".git",
+        ".overgit",
+        "sub/.git",
+        r"\.git",
+        r"sub/\.git",
+        r"\.overgit",
+        r"/\.overgit",
+        r"\.",
+        r"\.\.",
+        r"a/\.\./b",
+        "[unclosed",
+        "[z-a]",
+        "trail\\",
+    ]
+    for i in 0..invalid_list.len() {
+        let r: Result<(), ModelError> = try validate_pattern(invalid_list[i])
+        assert r.is_err()
+    }
+}
+
+priv fn check_pattern_case(universe: [str], rules: [str], hidden: [str]) {
+    for r in 0..rules.len() {
+        let v: Result<(), ModelError> = try validate_pattern(rules[r])
+        assert v.is_ok()
+    }
+    for u in 0..universe.len() {
+        let file: str = universe[u].clone()
+        let matched: bool = for r in 0..rules.len() {
+            if matches_pattern(rules[r], file) {
+                break true
+            }
+        } else {
+            false
+        }
+        let expected: bool = for h in 0..hidden.len() {
+            if hidden[h] == file {
+                break true
+            }
+        } else {
+            false
+        }
+        assert matched == expected
+    }
+}
+
+test "model: matches_pattern covers globs, anchors, doublestar, and unicode" {
+    let universe: Vec<str> = [
+        "SPEC.md",
+        "sub/SPEC.md",
+        "docs/a.md",
+        "docs/nested/b.md",
+        "other/docs/c.md",
+        "dir",
+        "tree/one",
+        "tree/sub/two",
+        "item1.txt",
+        "itema.txt",
+        "star*file",
+        "item界",
+        "itemab",
+        "item/0",
+    ]
+    let u: [str] = universe.view_of()
+
+    let r1: Vec<str> = ["/SPEC.md"]
+    let h1: Vec<str> = ["SPEC.md"]
+    check_pattern_case(u, r1.view_of(), h1.view_of())
+
+    let r2: Vec<str> = ["docs/*.md"]
+    let h2: Vec<str> = ["docs/a.md"]
+    check_pattern_case(u, r2.view_of(), h2.view_of())
+
+    let r3: Vec<str> = ["docs/**/*.md"]
+    let h3: Vec<str> = ["docs/a.md", "docs/nested/b.md"]
+    check_pattern_case(u, r3.view_of(), h3.view_of())
+
+    let r4: Vec<str> = ["dir/**", "tree/**"]
+    let h4: Vec<str> = ["tree/one", "tree/sub/two"]
+    check_pattern_case(u, r4.view_of(), h4.view_of())
+
+    let r5: Vec<str> = ["item[0-9].???", r"star\*file"]
+    let h5: Vec<str> = ["item1.txt", "star*file"]
+    check_pattern_case(u, r5.view_of(), h5.view_of())
+
+    let r6: Vec<str> = ["item?"]
+    let h6: Vec<str> = ["item界"]
+    check_pattern_case(u, r6.view_of(), h6.view_of())
+
+    let r7: Vec<str> = ["item[.-0]0"]
+    let h7: Vec<str> = []
+    check_pattern_case(u, r7.view_of(), h7.view_of())
+}
+
+test "model: manifest parse rejects invalid patterns and redundant whiteouts" {
+    let cases: Vec<str> = [
+        "{\"version\":2,\"entries\":{},\"patterns\":[\"!SPEC.md\"]}",
+        "{\"version\":2,\"entries\":{},\"patterns\":[\"docs/\"]}",
+        "{\"version\":2,\"entries\":{},\"patterns\":[\"[unclosed\"]}",
+        "{\"version\":2,\"entries\":{\"a/SPEC.md\":{\"kind\":\"delete\",\"base\":{\"mode\":\"100644\",\"data\":\"YmFzZQo=\"}}},\"patterns\":[\"SPEC.md\"]}",
+    ]
+    for i in 0..cases.len() {
+        let r: Result<Manifest, ModelError> = try Manifest.parse_str(cases[i])
+        assert r.is_err()
+    }
+}
+
+test "model: manifest parse rejects overlapping or unsafe opaque paths" {
+    let cases: Vec<str> = [
+        "{\"version\":2,\"entries\":{},\"opaque\":[\"\"]}",
+        "{\"version\":2,\"entries\":{},\"opaque\":[\".\"]}",
+        "{\"version\":2,\"entries\":{},\"opaque\":[\"a/../b\"]}",
+        "{\"version\":2,\"entries\":{},\"opaque\":[\".git/info\"]}",
+        "{\"version\":2,\"entries\":{},\"opaque\":[\"a/\"]}",
+        "{\"version\":2,\"entries\":{},\"opaque\":[\"rules\",\"rules/nested\"]}",
+        "{\"version\":2,\"entries\":{},\"opaque\":[\"Rules\",\"rules\"]}",
+        "{\"version\":2,\"entries\":{\"rules\":{\"kind\":\"add\",\"base\":null}},\"opaque\":[\"rules\"]}",
+        "{\"version\":2,\"entries\":{\"RULES\":{\"kind\":\"add\",\"base\":null}},\"opaque\":[\"rules/a\"]}",
+        "{\"version\":2,\"entries\":{\"Rules/a\":{\"kind\":\"add\",\"base\":null}},\"opaque\":[\"rules\"]}",
+        "{\"version\":2,\"entries\":{\"rules/a\":{\"kind\":\"delete\",\"base\":{\"mode\":\"100644\",\"data\":\"\"}}},\"opaque\":[\"rules\"]}",
+    ]
+    for i in 0..cases.len() {
+        let r: Result<Manifest, ModelError> = try Manifest.parse_str(cases[i])
+        assert r.is_err()
+    }
+}
+
+test "model: manifest parse rejects canonical case and ancestor aliases" {
+    let nfc_e: str = "é"
+    let nfd_e: str = "e\u{301}"
+    let cases: Vec<str> = [
+        "{\"version\":2,\"entries\":{\"$nfc_e\":{\"kind\":\"add\",\"base\":null},\"$nfd_e\":{\"kind\":\"add\",\"base\":null}}}",
+        "{\"version\":2,\"entries\":{\"É\":{\"kind\":\"add\",\"base\":null},\"$nfd_e\":{\"kind\":\"add\",\"base\":null}}}",
+        "{\"version\":2,\"entries\":{\"É\":{\"kind\":\"add\",\"base\":null},\"$nfd_e/child\":{\"kind\":\"add\",\"base\":null}}}",
+        "{\"version\":2,\"entries\":{\"Parent\":{\"kind\":\"add\",\"base\":null},\"parent/child\":{\"kind\":\"add\",\"base\":null}}}",
+    ]
+    for i in 0..cases.len() {
+        let r: Result<Manifest, ModelError> = try Manifest.parse_str(cases[i])
+        assert r.is_err()
+    }
+}
+
+test "model: manifest parse rejects unknown fields, duplicate keys, bad version, trailing garbage, and bad base64" {
+    let cases: Vec<str> = [
+        "{\"version\":2,\"entries\":{},\"extra\":1}",
+        "{\"version\":2,\"entries\":{\"a\":{\"kind\":\"add\",\"base\":null,\"extra\":1}}}",
+        "{\"version\":2,\"entries\":{\"a\":{\"kind\":\"override\",\"base\":{\"mode\":\"100644\",\"data\":\"\",\"extra\":1}}}}",
+        "{\"version\":2,\"entries\":{\"a\":{\"kind\":\"add\",\"base\":null},\"a\":{\"kind\":\"add\",\"base\":null}}}",
+        "{\"version\":2,\"version\":2,\"entries\":{}}",
+        "{\"version\":1,\"entries\":{}}",
+        "{\"version\":2,\"entries\":{}} trailing",
+        "{\"version\":2,\"entries\":{\"a\":{\"kind\":\"override\",\"base\":{\"mode\":\"100644\",\"data\":\"!!!not-base64!!!\"}}}}",
+    ]
+    for i in 0..cases.len() {
+        let r: Result<Manifest, ModelError> = try Manifest.parse_str(cases[i])
+        assert r.is_err()
+    }
+}
+
+test "model: deterministic sorted-key pretty JSON serialization roundtrips cleanly" {
+    let m: Manifest = Manifest.default()
+    m.entries.insert("z.txt", Entry.owned(.None))
+    let base_bytes: Vec<u8> = b"base\n"
+    m.entries.insert("a.txt", Entry.owned(.Some(Snapshot.regular(move base_bytes))))
+    let pretty: str = m.to_json_pretty()
+    let expected: str = "{\n  \"version\": 2,\n  \"entries\": {\n    \"a.txt\": {\n      \"kind\": \"override\",\n      \"base\": {\n        \"mode\": \"100644\",\n        \"data\": \"YmFzZQo=\"\n      }\n    },\n    \"z.txt\": {\n      \"kind\": \"add\",\n      \"base\": null\n    }\n  }\n}"
+    assert pretty == expected
+    let bytes: Vec<u8> = m.to_json_bytes()
+    let reparsed: Manifest = Manifest.parse(bytes.view_of())?
+    assert reparsed == m
+    assert bytes[bytes.len() - 1] == '\n'
+
+    // Empty entries stays compact `{}` and omits opaque/patterns.
+    let empty: Manifest = Manifest.default()
+    assert empty.to_json_pretty() == "{\n  \"version\": 2,\n  \"entries\": {}\n}"
+}
+
+priv fn words(alphabet: [str], depth: u64) -> Vec<Vec<str>> {
+    let result: Vec<Vec<str>> = []
+    let empty: Vec<str> = []
+    result.push(move empty)
+    let level_start: u64 = 0
+    let level_end: u64 = 1
+    for _d in 0..depth {
+        let next: u64 = result.len()
+        for i in level_start..level_end {
+            for s in 0..alphabet.len() {
+                let word: Vec<str> = result[i].clone()
+                word.push(alphabet[s].clone())
+                result.push(move word)
+            }
+        }
+        level_start = next
+        level_end = result.len()
+    }
+    result
+}
+
+priv fn scalar_count(s: str) -> u64 {
+    let count: u64 = 0
+    for _c: u32 in s.chars() {
+        count += 1
+    }
+    count
+}
+
+// Enumerate every allocation of input to a star. This specification has no
+// greedy choice, retry pointer, or shared parsing code with the implementation.
+priv fn oracle_accepts(
+    rules: [str],
+    r_idx: u64,
+    text: [str],
+    t_idx: u64,
+    components: bool,
+) -> bool {
+    if r_idx >= rules.len() {
+        return t_idx >= text.len()
+    }
+    let rule: str = rules[r_idx].clone()
+    let star_tok: str = if components { "**" } else { "*" }
+    if rule == star_tok {
+        let rest_empty: bool = r_idx + 1 >= rules.len()
+        let minimum: u64 = if components && rest_empty { 1 } else { 0 }
+        let rem: u64 = text.len() - t_idx
+        if minimum > rem {
+            return false
+        }
+        for n in minimum..=rem {
+            if oracle_accepts(rules, r_idx + 1, text, t_idx + n, components) {
+                return true
+            }
+        }
+        return false
+    }
+    if t_idx >= text.len() {
+        return false
+    }
+    let first: str = text[t_idx].clone()
+    let matched: bool = if rule == "?" || rule == "*" {
+        true
+    } else if rule == "[!a]" {
+        first != "a" && scalar_count(first) == 1
+    } else if rule == r"\*" {
+        first == "*"
+    } else {
+        first == rule
+    }
+    matched && oracle_accepts(rules, r_idx + 1, text, t_idx + 1, components)
+}
+
+test "model: matching agrees with every star allocation through four tokens" {
+    let item_alpha: Vec<str> = ["a", "界", "*"]
+    let items: Vec<Vec<str>> = words(item_alpha.view_of(), 4)
+    let modes: [bool; 2] = [false, true]
+    for m in 0..2 {
+        let components: bool = modes[m]
+        let alphabet: Vec<str> = if components {
+            ["a", "界", "*", "**", "[!a]"]
+        } else {
+            ["a", "界", "*", "?", "[!a]", r"\*"]
+        }
+        let separator: str = if components { "/" } else { "" }
+        let all_rules: Vec<Vec<str>> = words(alphabet.view_of(), 4)
+        for ri in 1..all_rules.len() {
+            let joined: str = std.text.join(all_rules[ri].clone(), separator)
+            let pattern: str = if components { "/$joined" } else { move joined }
+            for ti in 1..items.len() {
+                let path: str = std.text.join(items[ti].clone(), separator)
+                let expected: bool = oracle_accepts(
+                    all_rules[ri].view_of(),
+                    0,
+                    items[ti].view_of(),
+                    0,
+                    components,
+                )
+                assert matches_pattern(pattern, path) == expected
+                if !components {
+                    assert matches_pattern(pattern, "sub/$path") == expected
+                }
+            }
+        }
+    }
+}

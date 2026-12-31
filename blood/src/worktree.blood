@@ -1,0 +1,1027 @@
+namespace overgit.worktree
+
+// Overlay linked worktree inspection, classification, race-safe pruning, and CLI
+// `overgit worktree prune` implementation (port of `src/worktree.rs`).
+
+@derive(Eq)
+pub struct StaleWorktree {
+    pub id: str,
+    pub admin_dir: str,
+    pub target: str,
+}
+
+@derive(Eq)
+pub enum OverlayWorktreeStatus {
+    ReachableValid {
+        id: str,
+        gitfile: str,
+    },
+    ReachableBrokenExternal {
+        id: str,
+        overgit_dir: str,
+    },
+    ReachableInvalid {
+        id: str,
+        reason: str,
+    },
+    UnreachableLocked {
+        id: str,
+        reason: Option<str>,
+    },
+    UnreachableUnlocked {
+        id: str,
+        admin_dir: str,
+        target: str,
+    },
+    InvalidAdminEntry {
+        id: str,
+        reason: str,
+    },
+}
+
+priv fn strip_eol(bytes: [u8]) -> [u8] {
+    let end: u64 = bytes.len()
+    if end > 0u64 && bytes[end - 1u64] == '\n' {
+        end -= 1u64
+    }
+    if end > 0u64 && bytes[end - 1u64] == '\r' {
+        end -= 1u64
+    }
+    bytes[0u64..end]
+}
+
+priv fn quote(s: str) -> str {
+    overgit.format.debug_quote(s)
+}
+
+priv fn write_stdout(bytes: [u8]) needs { std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    try {
+        std.sys.Stdio.write_out(bytes)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot write stdout", e),
+    }
+}
+
+priv fn lossy_name(raw: [u8]) -> str {
+    let out: str = std.text.with_capacity(raw.len())
+    let i: u64 = 0u64
+    while i < raw.len() {
+        let b: u8 = raw[i]
+        if b < 128u8 {
+            std.text.push_byte(mut out, b)
+        } else {
+            out.push("\u{FFFD}")
+        }
+        i += 1u64
+    }
+    out
+}
+
+pub fn resolve_overlay_common_dir(repo: overgit.repo.Repo) -> str needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let overlay_dir: str = repo.overlay_dir()
+    overgit.repo.ensure_not_symlink(overlay_dir)?
+    let meta_opt: Option<std.sys.Stat> = try {
+        overgit.sys.lstat_opt(overlay_dir)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot stat $overlay_dir", e),
+    }
+    let .Some(meta) = meta_opt else {
+        fail overgit.sys.err("missing overlay gitdir at $overlay_dir")
+    }
+    if meta.kind is .Dir {
+        return overgit.sys.canonicalize_existing(overlay_dir)?
+    }
+    if meta.kind is .File {
+        let target: str = overgit.repo.read_gitfile_target(overlay_dir)?
+        let target_meta_opt: Option<std.sys.Stat> = try {
+            overgit.sys.lstat_opt(target)?
+        } catch {
+            e => fail overgit.sys.io_err("cannot stat $target", e),
+        }
+        let .Some(target_meta) = target_meta_opt else {
+            fail overgit.sys.err("worktree admin directory $target is missing")
+        }
+        if !(target_meta.kind is .Dir) {
+            fail overgit.sys.err("invalid worktree admin directory $target")
+        }
+        let canon_target: str = overgit.sys.canonicalize_existing(target)?
+        let commondir_file: str = overgit.repo.path_join(canon_target, "commondir")
+        overgit.repo.ensure_not_symlink(commondir_file)?
+        let common_meta_opt: Option<std.sys.Stat> = try {
+            overgit.sys.lstat_opt(commondir_file)?
+        } catch {
+            e => fail overgit.sys.io_err("cannot stat $commondir_file", e),
+        }
+        if common_meta_opt is .Some(common_meta) {
+            if !(common_meta.kind is .File) {
+                fail overgit.sys.err("expected regular commondir file at $commondir_file")
+            }
+            let raw: Vec<u8> = try {
+                std.sys.Fs.read(commondir_file)?
+            } catch {
+                e => fail overgit.sys.io_err("cannot read $commondir_file", e),
+            }
+            let line: [u8] = strip_eol(raw.view_of())
+            if line.is_empty() {
+                fail overgit.sys.err("empty commondir file at $commondir_file")
+            }
+            let rel: str = try {
+                std.text.from_utf8_slice(line)?
+            } catch {
+                std.Malformed { .. } => fail overgit.sys.err("invalid UTF-8 commondir file at $commondir_file"),
+            }
+            let resolved: str = if rel.starts_with("/") {
+                rel
+            } else {
+                overgit.repo.path_join(canon_target, rel)
+            }
+            overgit.repo.ensure_not_symlink(resolved)?
+            return overgit.sys.canonicalize_existing(resolved)?
+        }
+        return canon_target
+    }
+    fail overgit.sys.err("unsupported overlay metadata type at $overlay_dir")
+}
+
+pub fn inspect_overlay_worktrees(
+    common_git_dir: str,
+) -> Vec<OverlayWorktreeStatus> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let worktrees_dir: str = overgit.repo.path_join(common_git_dir, "worktrees")
+    overgit.repo.ensure_not_symlink(worktrees_dir)?
+    let wt_meta_opt: Option<std.sys.Stat> = try {
+        overgit.sys.lstat_opt(worktrees_dir)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot stat $worktrees_dir", e),
+    }
+    let .Some(wt_meta) = wt_meta_opt else {
+        return []
+    }
+    if !(wt_meta.kind is .Dir) {
+        fail overgit.sys.err("invalid worktrees directory $worktrees_dir")
+    }
+    let listing: std.os.DirListing = try {
+        std.sys.Fs.list_lossless(worktrees_dir)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot list $worktrees_dir", e),
+    }
+    let names: Vec<str> = Vec.with_capacity(listing.entries.len())
+    for i in 0u64..listing.entries.len() {
+        names.push(listing.entries[i].name.clone())
+    }
+    names.sort()
+    let statuses: Vec<OverlayWorktreeStatus> = Vec.with_capacity(names.len() + listing.invalid.len())
+    for i in 0u64..names.len() {
+        statuses.push(classify_worktree_entry(worktrees_dir, names[i]))
+    }
+    for i in 0u64..listing.invalid.len() {
+        let name: str = lossy_name(listing.invalid[i].view_of())
+        let admin_dir: str = overgit.repo.path_join(worktrees_dir, name)
+        statuses.push(.InvalidAdminEntry {
+            id: name,
+            reason: "cannot inspect admin entry $admin_dir: non-UTF-8 filename",
+        })
+    }
+    statuses
+}
+
+priv fn classify_worktree_entry(
+    worktrees_dir: str,
+    id: str,
+) -> OverlayWorktreeStatus needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let admin_dir: str = overgit.repo.path_join(worktrees_dir, id)
+    let meta_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(admin_dir)
+    let meta: std.sys.Stat = match meta_res {
+        .Ok(m) => m,
+        .Err(error) => {
+            return .InvalidAdminEntry {
+                id: id.clone(),
+                reason: "cannot inspect admin entry $admin_dir: ${overgit.sys.format_io_error(error)}",
+            }
+        },
+    }
+    if !(meta.kind is .Dir) {
+        return .InvalidAdminEntry {
+            id: id.clone(),
+            reason: "admin entry $admin_dir is not a regular directory",
+        }
+    }
+
+    let lock_res: Result<(bool, Option<str>), overgit.sys.OvergitError> = try read_lock_state(admin_dir)
+    let (locked, lock_reason): (bool, Option<str>) = match lock_res {
+        .Ok(state) => state,
+        .Err(error) => {
+            return .InvalidAdminEntry {
+                id: id.clone(),
+                reason: "cannot inspect lock file for $id: ${error.msg}",
+            }
+        },
+    }
+
+    let gitdir_path: str = overgit.repo.path_join(admin_dir, "gitdir")
+    let target_res: Result<str, overgit.sys.OvergitError> = try read_admin_gitdir_raw(gitdir_path)
+    let target: str = match target_res {
+        .Ok(t) => t,
+        .Err(error) => {
+            return .InvalidAdminEntry {
+                id: id.clone(),
+                reason: error.msg,
+            }
+        },
+    }
+
+    if overgit.repo.path_parent(target) is .Some(parent) {
+        let parent_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(parent)
+        match parent_res {
+            .Err(err) if err.kind is .NotFound => {
+                if locked {
+                    .UnreachableLocked {
+                        id: id.clone(),
+                        reason: lock_reason,
+                    }
+                } else {
+                    .UnreachableUnlocked {
+                        id: id.clone(),
+                        admin_dir,
+                        target,
+                    }
+                }
+            },
+            .Err(err) => .InvalidAdminEntry {
+                id: id.clone(),
+                reason: "cannot inspect parent directory $parent: ${overgit.sys.format_io_error(err)}",
+            },
+            .Ok(_) => {
+                let target_stat: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(target)
+                match target_stat {
+                    .Ok(target_meta) => classify_reachable_entry(id, admin_dir, target, target_meta),
+                    .Err(error) if error.kind is .NotFound => .ReachableInvalid {
+                        id: id.clone(),
+                        reason: "gitfile $target is missing while directory $parent still exists",
+                    },
+                    .Err(error) => .InvalidAdminEntry {
+                        id: id.clone(),
+                        reason: "cannot inspect gitfile $target: ${overgit.sys.format_io_error(error)}",
+                    },
+                }
+            },
+        }
+    } else {
+        let target_stat: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(target)
+        match target_stat {
+            .Ok(target_meta) => classify_reachable_entry(id, admin_dir, target, target_meta),
+            .Err(error) => .InvalidAdminEntry {
+                id: id.clone(),
+                reason: "cannot inspect gitfile $target: ${overgit.sys.format_io_error(error)}",
+            },
+        }
+    }
+}
+
+priv fn classify_reachable_entry(
+    id: str,
+    admin_dir: str,
+    target: str,
+    target_meta: std.sys.Stat,
+) -> OverlayWorktreeStatus needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if target_meta.kind is .Symlink {
+        return .ReachableInvalid {
+            id: id.clone(),
+            reason: "gitfile $target is a symlink",
+        }
+    }
+    if !(target_meta.kind is .File) {
+        return .ReachableInvalid {
+            id: id.clone(),
+            reason: "gitfile $target is not a regular file",
+        }
+    }
+    let linked_res: Result<str, overgit.sys.OvergitError> = try overgit.repo.read_gitfile_target(target)
+    let linked_target: str = match linked_res {
+        .Ok(lt) => lt,
+        .Err(error) => {
+            return .ReachableInvalid {
+                id: id.clone(),
+                reason: "gitfile $target is invalid: ${error.msg}",
+            }
+        },
+    }
+    let same_res: Result<bool, overgit.sys.OvergitError> = try overgit.repo.same_existing_path(linked_target, admin_dir)
+    match same_res {
+        .Ok(true) => {},
+        .Ok(false) => {
+            return .ReachableInvalid {
+                id: id.clone(),
+                reason: "gitfile $target does not point back to $admin_dir",
+            }
+        },
+        .Err(error) => {
+            return .ReachableInvalid {
+                id: id.clone(),
+                reason: "cannot verify gitfile $target: ${error.msg}",
+            }
+        },
+    }
+    let canon_res: Result<str, overgit.sys.OvergitError> = try overgit.sys.canonicalize_existing(target)
+    let canonical_target: str = match canon_res {
+        .Ok(c) => c,
+        .Err(error) => {
+            return .ReachableInvalid {
+                id: id.clone(),
+                reason: "cannot resolve gitfile $target: ${error.msg}",
+            }
+        },
+    }
+    let safe_res: Result<(), overgit.sys.OvergitError> = try overgit.repo.ensure_not_symlink(canonical_target)
+    if safe_res is .Err(error) {
+        return .ReachableInvalid {
+            id: id.clone(),
+            reason: "gitfile $target is invalid: ${error.msg}",
+        }
+    }
+    if overgit.repo.path_parent(canonical_target) is .Some(overgit_dir) {
+        if overgit.repo.path_file_name(overgit_dir) == .Some(".overgit") {
+            let broken_res: Result<bool, overgit.sys.OvergitError> = try is_broken_external_checkout(admin_dir, overgit_dir)
+            match broken_res {
+                .Ok(true) => {
+                    return .ReachableBrokenExternal {
+                        id: id.clone(),
+                        overgit_dir,
+                    }
+                },
+                .Ok(false) => {},
+                .Err(error) => {
+                    return .ReachableInvalid {
+                        id: id.clone(),
+                        reason: "cannot inspect checkout at $overgit_dir: ${error.msg}",
+                    }
+                },
+            }
+        }
+    }
+    .ReachableValid {
+        id: id.clone(),
+        gitfile: canonical_target,
+    }
+}
+
+priv fn read_lock_state(admin_dir: str) -> (bool, Option<str>) needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let locked_path: str = overgit.repo.path_join(admin_dir, "locked")
+    let meta_opt: Option<std.sys.Stat> = try {
+        overgit.sys.lstat_opt(locked_path)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot stat $locked_path", e),
+    }
+    let .Some(meta) = meta_opt else {
+        return (false, .None)
+    }
+    let reason: Option<str> = if meta.kind is .File {
+        let text_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(locked_path)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        match text_opt {
+            .Some(text) => {
+                let trimmed: str = text.trim()
+                if trimmed.is_empty() {
+                    .None
+                } else {
+                    .Some(trimmed)
+                }
+            },
+            .None => .None,
+        }
+    } else {
+        .None
+    }
+    (true, reason)
+}
+
+priv fn read_admin_gitdir_raw(admin_gitdir: str) -> str needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    overgit.repo.ensure_not_symlink(admin_gitdir)?
+    let meta_opt: Option<std.sys.Stat> = try {
+        overgit.sys.lstat_opt(admin_gitdir)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot stat $admin_gitdir", e),
+    }
+    let .Some(meta) = meta_opt else {
+        fail overgit.sys.err("missing worktree gitdir at $admin_gitdir")
+    }
+    if !(meta.kind is .File) {
+        fail overgit.sys.err("expected regular worktree gitdir at $admin_gitdir")
+    }
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(admin_gitdir)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot read $admin_gitdir", e),
+    }
+    let line: [u8] = strip_eol(bytes.view_of())
+    if line.is_empty() {
+        fail overgit.sys.err("empty worktree gitdir at $admin_gitdir")
+    }
+    let target: str = try {
+        std.text.from_utf8_slice(line)?
+    } catch {
+        std.Malformed { .. } => fail overgit.sys.err("invalid UTF-8 worktree gitdir at $admin_gitdir"),
+    }
+    if target.starts_with("/") {
+        target
+    } else {
+        let .Some(parent) = overgit.repo.path_parent(admin_gitdir) else {
+            fail overgit.sys.err("worktree gitdir has no parent")
+        }
+        overgit.repo.path_join(parent, target)
+    }
+}
+
+priv fn is_broken_external_checkout(
+    admin_dir: str,
+    overgit_dir: str,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let manifest: str = overgit.repo.path_join(overgit_dir, "manifest.json")
+    overgit.repo.ensure_not_symlink(manifest)?
+    let manifest_exists: bool = try {
+        overgit.sys.exists_follow(manifest)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot inspect $manifest", e),
+    }
+    if manifest_exists {
+        return false
+    }
+    let nested_dir: str = overgit.repo.path_join(overgit_dir, ".overgit")
+    let nested_manifest: str = overgit.repo.path_join(nested_dir, "manifest.json")
+    let nested_dir_meta: Option<std.sys.Stat> = try {
+        overgit.sys.lstat_opt(nested_dir)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot stat $nested_dir", e),
+    }
+    let nested_manifest_meta: Option<std.sys.Stat> = try {
+        overgit.sys.lstat_opt(nested_manifest)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot stat $nested_manifest", e),
+    }
+    let has_nested_manifest: bool = (nested_dir_meta is .Some(d) && (d.kind is .Dir))
+        && (nested_manifest_meta is .Some(m) && !(m.kind is .Symlink))
+    if has_nested_manifest {
+        return true
+    }
+    let cmd: overgit.git.GitCmd = overgit.git.command(overgit_dir)
+    cmd.env("GIT_DIR", admin_dir)
+    cmd.args(["config", "--get", "core.worktree"])
+    let output: overgit.git.GitOutput = cmd.run_output()?
+    if output.exit_code() == .Some(1u8) {
+        return true
+    }
+    overgit.git.check(output)?
+    let configured: str = overgit.git.text(output.stdout)?
+    let configured_path: str = overgit.repo.path_join(admin_dir, configured)
+    let left: Option<str> = try {
+        .Some(overgit.sys.canonicalize_existing(configured_path)?)
+    } catch {
+        overgit.sys.OvergitError { .. } => .None,
+    }
+    let right: Option<str> = try {
+        .Some(overgit.sys.canonicalize_existing(overgit_dir)?)
+    } catch {
+        overgit.sys.OvergitError { .. } => .None,
+    }
+    left == right
+}
+
+priv fn verify_still_stale_unlocked(entry: StaleWorktree) needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let meta: std.sys.Stat = try {
+        std.sys.Fs.lstat(entry.admin_dir)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot inspect ${entry.admin_dir}", e),
+    }
+    if !(meta.kind is .Dir) {
+        fail overgit.sys.err("worktree admin entry ${entry.admin_dir} is no longer a regular directory")
+    }
+    let lock_path: str = overgit.repo.path_join(entry.admin_dir, "locked")
+    let lock_meta: Option<std.sys.Stat> = try {
+        overgit.sys.lstat_opt(lock_path)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot stat $lock_path", e),
+    }
+    if lock_meta.is_some() {
+        fail overgit.sys.err("worktree ${entry.id} became locked; refusing to prune")
+    }
+    let current_target: str = read_admin_gitdir_raw(overgit.repo.path_join(entry.admin_dir, "gitdir"))?
+    if current_target != entry.target {
+        fail overgit.sys.err("worktree ${entry.id} changed target; refusing to prune")
+    }
+    let .Some(parent) = overgit.repo.path_parent(entry.target) else {
+        fail overgit.sys.err("gitfile ${entry.target} has no parent directory")
+    }
+    let parent_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(parent)
+    match parent_res {
+        .Err(err) if err.kind is .NotFound => {},
+        .Err(err) => fail overgit.sys.io_err("cannot verify parent directory $parent for worktree ${entry.id}", err),
+        .Ok(_) => {
+            let target_res: Result<std.sys.Stat, std.sys.IoError> = try std.sys.Fs.lstat(entry.target)
+            match target_res {
+                .Ok(_) => fail overgit.sys.err("worktree ${entry.id} is now reachable at ${entry.target}; refusing to prune"),
+                .Err(error) if error.kind is .NotFound => fail overgit.sys.err("parent directory $parent still exists for worktree ${entry.id}; refusing to prune"),
+                .Err(error) => fail overgit.sys.io_err("cannot verify target ${entry.target} for worktree ${entry.id}", error),
+            }
+        },
+    }
+}
+
+pub fn prune_stale_unlocked(
+    common_git_dir: str,
+    stale: [StaleWorktree],
+) -> Vec<str> needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    if stale.is_empty() {
+        return []
+    }
+    let worktrees_dir: str = overgit.repo.path_join(common_git_dir, "worktrees")
+    overgit.repo.ensure_not_symlink(worktrees_dir)?
+    for i in 0u64..stale.len() {
+        verify_still_stale_unlocked(stale[i])?
+    }
+    for i in 0u64..stale.len() {
+        try {
+            std.sys.Fs.remove_tree(stale[i].admin_dir)?
+        } catch {
+            e => fail overgit.sys.io_err("cannot remove stale worktree ${stale[i].admin_dir}", e),
+        }
+    }
+    let rm_res: Result<(), std.sys.IoError> = try std.sys.Fs.remove(worktrees_dir)
+    match rm_res {
+        .Ok(()) => {},
+        .Err(err) if err.kind is .NotFound | .NotEmpty => {},
+        .Err(err) => fail overgit.sys.io_err("cannot remove empty worktrees directory $worktrees_dir", err),
+    }
+    let pruned: Vec<str> = Vec.with_capacity(stale.len())
+    for i in 0u64..stale.len() {
+        pruned.push(stale[i].id.clone())
+    }
+    pruned
+}
+
+priv fn render_locked_entries(
+    mut out: std.bytes.Bytes,
+    cfg: overgit.format.RenderConfig,
+    locked: [(str, Option<str>)],
+) {
+    for idx in 0u64..locked.len() {
+        if idx > 0u64 {
+            out.push_byte('\n')
+        }
+        let id: str = locked[idx].0.clone()
+        let detail: str = match locked[idx].1 {
+            .None => "unlock it before pruning",
+            .Some(text) => "$text; unlock it before pruning",
+        }
+        overgit.format.write_labeled(
+            mut out,
+            cfg,
+            "",
+            "skipped:",
+            .Warning,
+            "locked overlay worktree ${quote(id)}: $detail",
+        )
+        overgit.format.write_labeled(
+            mut out,
+            cfg,
+            "  ",
+            "hint:",
+            .Hint,
+            "unlock with overgit git worktree unlock <path> or remove its lock file, then retry overgit worktree prune",
+        )
+    }
+}
+
+pub fn prune(
+    mut repo: overgit.repo.Repo,
+    dry_run: bool,
+    quiet: bool,
+) -> u8 needs { overgit.format.ColorConfig, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty } fails { overgit.sys.OvergitError } {
+    if repo.has_conflicting_overlay_dirs() {
+        fail overgit.sys.err("both .overgit/gitdir and legacy .overgit/.git exist; run overgit doctor before pruning")
+    }
+    repo.require_overlay()?
+    let lock: Option<overgit.sys.FileLock> = if !dry_run {
+        .Some(repo.lock()?)
+    } else {
+        .None
+    }
+    defer {
+        match move lock {
+            .Some(l) => overgit.sys.FileLock.release(move l),
+            .None => {},
+        }
+    }
+    let common_git_dir: str = resolve_overlay_common_dir(repo)?
+    let statuses: Vec<OverlayWorktreeStatus> = inspect_overlay_worktrees(common_git_dir)?
+    let stale_unlocked: Vec<StaleWorktree> = []
+    let locked: Vec<(str, Option<str>)> = []
+    for i in 0u64..statuses.len() {
+        match statuses[i] {
+            .UnreachableUnlocked { id, admin_dir, target } => {
+                stale_unlocked.push(StaleWorktree {
+                    id: id.clone(),
+                    admin_dir: admin_dir.clone(),
+                    target: target.clone(),
+                })
+            },
+            .UnreachableLocked { id, reason } => {
+                locked.push((id.clone(), reason.clone()))
+            },
+            _ => {},
+        }
+    }
+
+    let cfg: overgit.format.RenderConfig = overgit.format.RenderConfig.stdout()
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+
+    if !quiet {
+        render_locked_entries(mut out, cfg, locked.view_of())
+    }
+
+    if stale_unlocked.is_empty() {
+        if !quiet && locked.is_empty() {
+            out.push_str("no stale overlay worktrees to prune\n")
+        }
+        if !out.is_empty() {
+            write_stdout(out.view_of())?
+        }
+        return 0u8
+    }
+
+    if dry_run {
+        if !quiet {
+            if !locked.is_empty() {
+                out.push_byte('\n')
+            }
+            for i in 0u64..stale_unlocked.len() {
+                overgit.format.write_labeled(
+                    mut out,
+                    cfg,
+                    "",
+                    "info:",
+                    .Info,
+                    "would prune stale overlay worktree ${quote(stale_unlocked[i].id)}",
+                )
+            }
+        }
+        if !out.is_empty() {
+            write_stdout(out.view_of())?
+        }
+        return 4u8
+    }
+
+    let pruned: Vec<str> = prune_stale_unlocked(common_git_dir, stale_unlocked.view_of())?
+    if !quiet {
+        if !locked.is_empty() {
+            out.push_byte('\n')
+        }
+        for i in 0u64..pruned.len() {
+            overgit.format.write_labeled(
+                mut out,
+                cfg,
+                "",
+                "fixed:",
+                .Success,
+                "pruned stale overlay worktree ${quote(pruned[i])}",
+            )
+        }
+    }
+    if !out.is_empty() {
+        write_stdout(out.view_of())?
+    }
+    0u8
+}
+
+// --- Unit tests ported from src/worktree.rs ---
+
+priv fn write_admin_entry(
+    common: str,
+    name: str,
+    target: str,
+) -> str needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let admin_dir: str = overgit.repo.path_join(overgit.repo.path_join(common, "worktrees"), name)
+    try {
+        std.sys.Fs.make_dir_all(admin_dir)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot create $admin_dir", e),
+    }
+    let content: Vec<u8> = std.bytes.of_str("$target\n")
+    try {
+        std.sys.Fs.write_atomic(overgit.repo.path_join(admin_dir, "gitdir"), content.view_of())?
+    } catch {
+        e => fail overgit.sys.io_err("cannot write gitdir", e),
+    }
+    admin_dir
+}
+
+test "worktree: inspect classifies non-directory admin entry and parent or target errors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("overgit-wt-inspect-")?
+        defer dir.close_quiet()
+        let root: str = dir.path()
+        let common: str = overgit.repo.path_join(root, "common")
+        let worktrees: str = overgit.repo.path_join(common, "worktrees")
+        std.sys.Fs.make_dir_all(worktrees)?
+
+        // Regular file in worktrees/ is not a regular directory.
+        std.sys.Fs.write_atomic(overgit.repo.path_join(worktrees, "a-file"), b"not a dir\n")?
+
+        // Grandparent is a regular file -> lstat(parent) returns NotDir.
+        let grandparent_blocker: str = overgit.repo.path_join(root, "grandparent-file")
+        std.sys.Fs.write_atomic(grandparent_blocker, b"blocker\n")?
+        let _ = write_admin_entry(
+            common,
+            "b-parent-err",
+            overgit.repo.path_join(grandparent_blocker, "child/gitdir"),
+        )?
+
+        // Parent is a regular file -> lstat(parent) is Ok, lstat(target) returns NotDir.
+        let parent_blocker: str = overgit.repo.path_join(root, "parent-file")
+        std.sys.Fs.write_atomic(parent_blocker, b"blocker\n")?
+        let _ = write_admin_entry(
+            common,
+            "c-target-err",
+            overgit.repo.path_join(parent_blocker, "gitdir"),
+        )?
+
+        // Parent directory exists, gitfile is missing -> ReachableInvalid (not InvalidAdminEntry).
+        let existing_parent: str = overgit.repo.path_join(root, "existing-parent")
+        std.sys.Fs.create_dir(existing_parent)?
+        let _ = write_admin_entry(
+            common,
+            "d-missing-gitfile",
+            overgit.repo.path_join(existing_parent, "gitdir"),
+        )?
+
+        let statuses: Vec<OverlayWorktreeStatus> = inspect_overlay_worktrees(common)?
+        assert(statuses.len() == 4u64)
+
+        match statuses[0u64] {
+            .InvalidAdminEntry { id, reason } => {
+                assert(id == "a-file")
+                assert(reason.contains("is not a regular directory"))
+            },
+            _ => assert(false),
+        }
+        match statuses[1u64] {
+            .InvalidAdminEntry { id, reason } => {
+                assert(id == "b-parent-err")
+                assert(reason.contains("cannot inspect parent directory"))
+            },
+            _ => assert(false),
+        }
+        match statuses[2u64] {
+            .InvalidAdminEntry { id, reason } => {
+                assert(id == "c-target-err")
+                assert(reason.contains("cannot inspect gitfile"))
+            },
+            _ => assert(false),
+        }
+        match statuses[3u64] {
+            .ReachableInvalid { id, reason } => {
+                assert(id == "d-missing-gitfile")
+                assert(reason.contains("is missing while directory"))
+            },
+            _ => assert(false),
+        }
+    }
+}
+
+test "worktree: read_lock_state handles regular whitespace symlink and directory locks" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("overgit-wt-lock-")?
+        defer dir.close_quiet()
+        let root: str = dir.path()
+
+        let unlocked: str = overgit.repo.path_join(root, "unlocked")
+        std.sys.Fs.create_dir(unlocked)?
+        assert(read_lock_state(unlocked)? == (false, .None))
+
+        let with_reason: str = overgit.repo.path_join(root, "with-reason")
+        std.sys.Fs.create_dir(with_reason)?
+        std.sys.Fs.write_atomic(overgit.repo.path_join(with_reason, "locked"), b"  offline \n")?
+        assert(read_lock_state(with_reason)? == (true, .Some("offline")))
+
+        let whitespace: str = overgit.repo.path_join(root, "whitespace")
+        std.sys.Fs.create_dir(whitespace)?
+        std.sys.Fs.write_atomic(overgit.repo.path_join(whitespace, "locked"), b"   \n\t ")?
+        assert(read_lock_state(whitespace)? == (true, .None))
+
+        let empty: str = overgit.repo.path_join(root, "empty")
+        std.sys.Fs.create_dir(empty)?
+        std.sys.Fs.write_atomic(overgit.repo.path_join(empty, "locked"), b"")?
+        assert(read_lock_state(empty)? == (true, .None))
+
+        let target_reason: str = overgit.repo.path_join(root, "outside-reason")
+        std.sys.Fs.write_atomic(target_reason, b"do not read\n")?
+        let symlinked: str = overgit.repo.path_join(root, "symlinked")
+        std.sys.Fs.create_dir(symlinked)?
+        std.sys.Fs.symlink(target_reason, overgit.repo.path_join(symlinked, "locked"))?
+        assert(read_lock_state(symlinked)? == (true, .None))
+
+        let dir_lock: str = overgit.repo.path_join(root, "dir-lock")
+        std.sys.Fs.make_dir_all(overgit.repo.path_join(dir_lock, "locked"))?
+        assert(read_lock_state(dir_lock)? == (true, .None))
+    }
+}
+
+test "worktree: is_broken_external_checkout checks manifest nested layout and core.worktree" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("overgit-wt-broken-")?
+        defer dir.close_quiet()
+        let root: str = dir.path()
+        let base_worktree: str = overgit.repo.path_join(root, "base")
+        let overgit_dir: str = overgit.repo.path_join(base_worktree, ".overgit")
+        std.sys.Fs.make_dir_all(overgit_dir)?
+        let admin_dir: str = overgit.repo.path_join(root, "admin")
+        let _ = overgit.git.run(root, ["init", "--bare", admin_dir.clone()])?
+
+        // 1. manifest.json present -> not broken.
+        let manifest_path: str = overgit.repo.path_join(overgit_dir, "manifest.json")
+        std.sys.Fs.write_atomic(manifest_path, b"{}\n")?
+        assert(!is_broken_external_checkout(admin_dir, overgit_dir)?)
+        std.sys.Fs.remove(manifest_path)?
+
+        // 2. core.worktree unset (exit code 1) -> broken.
+        assert(is_broken_external_checkout(admin_dir, overgit_dir)?)
+
+        // 3. core.worktree pointing to base worktree (not overgit_dir) -> not broken.
+        let c1: overgit.git.GitCmd = overgit.git.command(overgit_dir)
+        c1.env("GIT_DIR", admin_dir)
+        c1.args(["config", "core.worktree", base_worktree.clone()])
+        let _ = c1.run_checked()?
+        assert(!is_broken_external_checkout(admin_dir, overgit_dir)?)
+
+        // 4. .overgit/.overgit exists WITHOUT manifest.json and core.worktree -> base -> not broken.
+        let nested_dir: str = overgit.repo.path_join(overgit_dir, ".overgit")
+        std.sys.Fs.create_dir(nested_dir)?
+        assert(!is_broken_external_checkout(admin_dir, overgit_dir)?)
+
+        // 5. .overgit/.overgit/manifest.json is a symlink -> not treated as nested manifest.
+        let outside_manifest: str = overgit.repo.path_join(root, "outside-manifest.json")
+        std.sys.Fs.write_atomic(outside_manifest, b"{}\n")?
+        let nested_manifest: str = overgit.repo.path_join(nested_dir, "manifest.json")
+        std.sys.Fs.symlink(outside_manifest, nested_manifest)?
+        assert(!is_broken_external_checkout(admin_dir, overgit_dir)?)
+        std.sys.Fs.remove(nested_manifest)?
+
+        // 6. .overgit/.overgit/manifest.json is a regular file -> broken even if core.worktree -> base.
+        std.sys.Fs.write_atomic(nested_manifest, b"{}\n")?
+        assert(is_broken_external_checkout(admin_dir, overgit_dir)?)
+        std.sys.Fs.remove_tree(nested_dir)?
+
+        // 7. .overgit/.overgit is a symlink to a directory with manifest.json -> ignored.
+        let outside_nested: str = overgit.repo.path_join(root, "outside-nested")
+        std.sys.Fs.create_dir(outside_nested)?
+        std.sys.Fs.write_atomic(overgit.repo.path_join(outside_nested, "manifest.json"), b"{}\n")?
+        std.sys.Fs.symlink(outside_nested, nested_dir)?
+        assert(!is_broken_external_checkout(admin_dir, overgit_dir)?)
+        std.sys.Fs.remove(nested_dir)?
+
+        // 8. core.worktree pointing directly to overgit_dir -> broken.
+        let c2: overgit.git.GitCmd = overgit.git.command(overgit_dir)
+        c2.env("GIT_DIR", admin_dir)
+        c2.args(["config", "core.worktree", overgit_dir.clone()])
+        let _ = c2.run_checked()?
+        assert(is_broken_external_checkout(admin_dir, overgit_dir)?)
+    }
+}
+
+test "worktree: verify and prune refuse changed state and preserve admin dir" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("overgit-wt-prune-")?
+        defer dir.close_quiet()
+        let root: str = dir.path()
+        let common: str = overgit.repo.path_join(root, "common")
+        let missing_parent: str = overgit.repo.path_join(root, "missing-wt/.overgit")
+        let target: str = overgit.repo.path_join(missing_parent, "gitdir")
+        let admin_dir: str = write_admin_entry(common, "stale", target)?
+        let entry: StaleWorktree = StaleWorktree {
+            id: "stale",
+            admin_dir: admin_dir.clone(),
+            target: target.clone(),
+        }
+        let entries: Vec<StaleWorktree> = [entry.clone()]
+
+        // Baseline: genuinely stale and unlocked passes verification.
+        verify_still_stale_unlocked(entry)?
+
+        // 1. Entry became locked -> Err, admin_dir preserved.
+        let lock_file: str = overgit.repo.path_join(admin_dir, "locked")
+        std.sys.Fs.write_atomic(lock_file, b"busy\n")?
+        let r1: Result<Vec<str>, overgit.sys.OvergitError> = try prune_stale_unlocked(common, entries.view_of())
+        match r1 {
+            .Err(err) => assert(err.msg.contains("became locked")),
+            .Ok(_) => assert(false),
+        }
+        assert(std.sys.Fs.exists(admin_dir)?)
+        std.sys.Fs.remove(lock_file)?
+
+        // 2. gitdir target changed -> Err, admin_dir preserved.
+        let other_target: str = overgit.repo.path_join(root, "other-wt/.overgit/gitdir")
+        let other_bytes: Vec<u8> = std.bytes.of_str("$other_target\n")
+        std.sys.Fs.write_atomic(overgit.repo.path_join(admin_dir, "gitdir"), other_bytes.view_of())?
+        let r2: Result<Vec<str>, overgit.sys.OvergitError> = try prune_stale_unlocked(common, entries.view_of())
+        match r2 {
+            .Err(err) => assert(err.msg.contains("changed target")),
+            .Ok(_) => assert(false),
+        }
+        assert(std.sys.Fs.exists(admin_dir)?)
+        let orig_bytes: Vec<u8> = std.bytes.of_str("$target\n")
+        std.sys.Fs.write_atomic(overgit.repo.path_join(admin_dir, "gitdir"), orig_bytes.view_of())?
+
+        // 3. Parent directory reappeared without gitfile -> Err, admin_dir preserved.
+        std.sys.Fs.make_dir_all(missing_parent)?
+        let r3: Result<Vec<str>, overgit.sys.OvergitError> = try prune_stale_unlocked(common, entries.view_of())
+        match r3 {
+            .Err(err) => assert(err.msg.contains("parent directory") && err.msg.contains("still exists")),
+            .Ok(_) => assert(false),
+        }
+        assert(std.sys.Fs.exists(admin_dir)?)
+
+        // 4. Target gitfile reappeared -> Err, admin_dir preserved.
+        std.sys.Fs.write_atomic(target, b"gitdir: /somewhere\n")?
+        let r4: Result<Vec<str>, overgit.sys.OvergitError> = try prune_stale_unlocked(common, entries.view_of())
+        match r4 {
+            .Err(err) => assert(err.msg.contains("is now reachable")),
+            .Ok(_) => assert(false),
+        }
+        assert(std.sys.Fs.exists(admin_dir)?)
+        let missing_wt_dir: str = overgit.repo.path_join(root, "missing-wt")
+        std.sys.Fs.remove_tree(missing_wt_dir)?
+
+        // 5. Parent non-NotFound error (grandparent is a regular file) -> Err, admin_dir preserved.
+        std.sys.Fs.write_atomic(missing_wt_dir, b"file\n")?
+        let r5: Result<Vec<str>, overgit.sys.OvergitError> = try prune_stale_unlocked(common, entries.view_of())
+        match r5 {
+            .Err(err) => assert(err.msg.contains("cannot verify parent directory")),
+            .Ok(_) => assert(false),
+        }
+        assert(std.sys.Fs.exists(admin_dir)?)
+        std.sys.Fs.remove(missing_wt_dir)?
+
+        // 6. Target non-NotFound error (parent is a regular file) -> Err, admin_dir preserved.
+        std.sys.Fs.make_dir_all(missing_wt_dir)?
+        std.sys.Fs.write_atomic(missing_parent, b"file\n")?
+        let r6: Result<Vec<str>, overgit.sys.OvergitError> = try prune_stale_unlocked(common, entries.view_of())
+        match r6 {
+            .Err(err) => assert(err.msg.contains("cannot verify target")),
+            .Ok(_) => assert(false),
+        }
+        assert(std.sys.Fs.exists(admin_dir)?)
+        std.sys.Fs.remove_tree(missing_wt_dir)?
+
+        // 7. Admin entry replaced by a regular file -> Err, preserved.
+        let file_admin: str = overgit.repo.path_join(common, "worktrees/not-dir")
+        std.sys.Fs.write_atomic(file_admin, b"file\n")?
+        let file_entry: StaleWorktree = StaleWorktree {
+            id: "not-dir",
+            admin_dir: file_admin.clone(),
+            target: target.clone(),
+        }
+        let r7: Result<(), overgit.sys.OvergitError> = try verify_still_stale_unlocked(file_entry)
+        match r7 {
+            .Err(err) => assert(err.msg.contains("no longer a regular directory")),
+            .Ok(()) => assert(false),
+        }
+        assert(std.sys.Fs.exists(file_admin)?)
+        std.sys.Fs.remove(file_admin)?
+
+        // 8. Clean stale entry is pruned and empty worktrees/ directory is removed.
+        let pruned: Vec<str> = prune_stale_unlocked(common, entries.view_of())?
+        assert(pruned.len() == 1u64 && pruned[0u64] == "stale")
+        assert(!std.sys.Fs.exists(admin_dir)?)
+        assert(!std.sys.Fs.exists(overgit.repo.path_join(common, "worktrees"))?)
+    }
+}
+
+test "worktree: render_locked_entries separates multiple entries without leading blank line" {
+    let cfg: overgit.format.RenderConfig = overgit.format.RenderConfig {
+        width: 120u64,
+        color: false,
+    }
+
+    let single_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let single_items: Vec<(str, Option<str>)> = [("wt-a", .Some("offline"))]
+    render_locked_entries(mut single_buf, cfg, single_items.view_of())
+    let single_text: str = single_buf.to_str()?
+    assert(!single_text.starts_with("\n"))
+    assert(!single_text.contains("\n\n"))
+    assert(single_text.contains("skipped: locked overlay worktree \"wt-a\": offline; unlock it before pruning\n"))
+
+    let pair_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let pair_items: Vec<(str, Option<str>)> = [
+        ("wt-a", .Some("offline")),
+        ("wt-b", .None),
+    ]
+    render_locked_entries(mut pair_buf, cfg, pair_items.view_of())
+    let pair_text: str = pair_buf.to_str()?
+    assert(!pair_text.starts_with("\n"))
+    let blocks: Vec<str> = pair_text.split("\n\n")
+    assert(blocks.len() == 2u64)
+    assert(blocks[0u64].contains("\"wt-a\": offline;"))
+    assert(blocks[1u64].contains("\"wt-b\": unlock it before pruning"))
+}

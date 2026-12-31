@@ -1,0 +1,3169 @@
+namespace overgit.cli
+
+// Lossless CLI parser and help renderer for Overgit, matching `src/main.rs` and
+// `tests/suite/help.rs`. Passthrough subcommands (`base`, `diff`, `log`, `push`,
+// `fetch`, `git`, and trailing `pull` args) preserve raw OS byte arguments verbatim.
+
+@derive(Copy, Eq, Show)
+pub enum AddMode {
+    Auto,
+    Replace,
+    Override,
+}
+
+@derive(Copy, Eq, Show)
+pub enum SyncStyle {
+    Merge,
+    Diff3,
+    Zdiff3,
+}
+
+pub fn SyncStyle.as_str(s: SyncStyle) -> str {
+    match s {
+        .Merge => "merge",
+        .Diff3 => "diff3",
+        .Zdiff3 => "zdiff3",
+    }
+}
+
+priv fn parse_sync_style(s: str) -> Option<SyncStyle> {
+    if s == "merge" {
+        .Some(.Merge)
+    } else if s == "diff3" {
+        .Some(.Diff3)
+    } else if s == "zdiff3" {
+        .Some(.Zdiff3)
+    } else {
+        .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ResolveDecision {
+    Keep,
+    Replace,
+    Drop,
+    Adopt,
+    TakeUpstream,
+}
+
+pub fn ResolveDecision.as_str(d: ResolveDecision) -> str {
+    match d {
+        .Keep => "keep",
+        .Replace => "replace",
+        .Drop => "drop",
+        .Adopt => "adopt",
+        .TakeUpstream => "take-upstream",
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum ListKind {
+    Add,
+    Override,
+    Replace,
+    Delete,
+    Opaque,
+    Pattern,
+}
+
+pub fn ListKind.as_str(k: ListKind) -> str {
+    match k {
+        .Add => "add",
+        .Override => "override",
+        .Replace => "replace",
+        .Delete => "delete",
+        .Opaque => "opaque",
+        .Pattern => "pattern",
+    }
+}
+
+priv fn parse_list_kind(s: str) -> Option<ListKind> {
+    if s == "add" {
+        .Some(.Add)
+    } else if s == "override" {
+        .Some(.Override)
+    } else if s == "replace" {
+        .Some(.Replace)
+    } else if s == "delete" {
+        .Some(.Delete)
+    } else if s == "opaque" {
+        .Some(.Opaque)
+    } else if s == "pattern" {
+        .Some(.Pattern)
+    } else {
+        .None
+    }
+}
+
+@derive(Copy, Eq, Show)
+pub enum HookCommand {
+    Install,
+    Uninstall,
+}
+
+@derive(Eq)
+pub enum WorktreeCommand {
+    Add {
+        path: str,
+        commit: Option<str>,
+        branch: Option<str>,
+        overlay_branch: Option<str>,
+    },
+    List,
+    Remove {
+        path: str,
+        force: bool,
+    },
+    Prune {
+        dry_run: bool,
+    },
+}
+
+pub enum Command {
+    Init {
+        remote: Option<str>,
+        branch: str,
+        quiet: bool,
+    },
+    Clone {
+        url: str,
+        directory: Option<str>,
+        base: Option<str>,
+        branch: Option<str>,
+        quiet: bool,
+    },
+    Status {
+        short: bool,
+        all: bool,
+        porcelain: bool,
+        quiet: bool,
+    },
+    Add {
+        force: bool,
+        mode: AddMode,
+        quiet: bool,
+        paths: Vec<str>,
+    },
+    Rm {
+        force: bool,
+        patterns: Vec<str>,
+        quiet: bool,
+        paths: Vec<str>,
+    },
+    Untrack {
+        force: bool,
+        all: bool,
+        keep_file: bool,
+        patterns: Vec<str>,
+        quiet: bool,
+        paths: Vec<str>,
+    },
+    Commit {
+        message: Option<str>,
+        amend: bool,
+        no_all: bool,
+        quiet: bool,
+    },
+    Base {
+        git_args: Vec<std.bytes.Bytes>,
+    },
+    Sync {
+        dry_run: bool,
+        abort: bool,
+        force: bool,
+        only: Vec<str>,
+        inspect: Option<str>,
+        style: SyncStyle,
+        quiet: bool,
+    },
+    Resolve {
+        decision: Option<ResolveDecision>,
+        force: bool,
+        quiet: bool,
+        paths: Vec<str>,
+    },
+    Push {
+        args: Vec<std.bytes.Bytes>,
+    },
+    Pull {
+        cont: bool,
+        abort: bool,
+        force: bool,
+        ff_only: bool,
+        rebase: bool,
+        no_rebase: bool,
+        ff: bool,
+        no_ff: bool,
+        quiet: bool,
+        args: Vec<std.bytes.Bytes>,
+    },
+    List {
+        kind: Option<ListKind>,
+        porcelain: bool,
+        quiet: bool,
+    },
+    Which {
+        porcelain: bool,
+        quiet: bool,
+        paths: Vec<str>,
+    },
+    Diff {
+        args: Vec<std.bytes.Bytes>,
+    },
+    Log {
+        args: Vec<std.bytes.Bytes>,
+    },
+    Fetch {
+        args: Vec<std.bytes.Bytes>,
+    },
+    Attach {
+        dry_run: bool,
+        force: bool,
+        quiet: bool,
+    },
+    Detach {
+        force: bool,
+        quiet: bool,
+    },
+    Doctor {
+        fix: bool,
+        rebuild: bool,
+        porcelain: bool,
+        verbose: bool,
+        quiet: bool,
+    },
+    Worktree {
+        action: WorktreeCommand,
+    },
+    Hooks {
+        action: HookCommand,
+    },
+    Git {
+        args: Vec<std.bytes.Bytes>,
+    },
+    Update {
+        check: bool,
+        channel: Option<overgit.update.Channel>,
+        force: bool,
+    },
+}
+
+pub struct ParsedCli {
+    pub dir: str,
+    pub quiet: bool,
+    pub color: overgit.format.ColorChoice,
+    pub command: Command,
+}
+
+pub enum ParseOutcome {
+    Run { cli: ParsedCli },
+    PrintStdout { text: str, code: u8 },
+    PrintStderr { text: str, code: u8 },
+}
+
+priv struct GlobalOpts {
+    dir: str,
+    quiet: bool,
+    color: overgit.format.ColorChoice,
+}
+
+/// Parses raw process arguments from `std.sys.Env` using the current build version.
+pub fn parse_env() -> ParseOutcome needs { std.sys.Env } {
+    let raw: Vec<std.bytes.Bytes> = []
+    let i: u64 = 0u64
+    while std.sys.Env.arg_bytes(i) is .Some(arg) {
+        raw.push(move arg)
+        i += 1u64
+    }
+    parse_raw(raw.view_of(), overgit.update.current_version())
+}
+
+/// Parses a slice of UTF-8 string arguments (without argv[0]).
+priv fn parse_strings(args: [str], version: str) -> ParseOutcome {
+    let raw: Vec<std.bytes.Bytes> = Vec.with_capacity(args.len())
+    for i in 0u64..args.len() {
+        let b: std.bytes.Bytes = std.bytes.Bytes.new()
+        b.push_str(args[i])
+        raw.push(move b)
+    }
+    parse_raw(raw.view_of(), version)
+}
+
+/// Parses raw OS byte arguments (without argv[0]) into a `ParseOutcome`.
+pub fn parse_raw(args: [std.bytes.Bytes], version: str) -> ParseOutcome {
+    let dir: str = "."
+    let quiet: bool = false
+    let color: overgit.format.ColorChoice = .Auto
+    let i: u64 = 0u64
+    while i < args.len() {
+        let tok_opt: Option<str> = bytes_to_str_opt(args[i])
+        let .Some(tok) = tok_opt else {
+            return usage_err("unexpected non-UTF-8 argument", "overgit [OPTIONS] <COMMAND>")
+        }
+        if tok == "--help" {
+            return .PrintStdout { text: root_help_long(), code: 0u8 }
+        }
+        if tok == "-h" {
+            return .PrintStdout { text: root_help_short(), code: 0u8 }
+        }
+        if tok == "--version" || tok == "-V" {
+            return .PrintStdout { text: "overgit $version\n", code: 0u8 }
+        }
+        if tok == "--quiet" {
+            quiet = true
+            i += 1u64
+            continue
+        }
+        if tok == "--color" {
+            i += 1u64
+            if i >= args.len() {
+                return usage_err(
+                    "a value is required for '--color <COLOR>' but none was supplied",
+                    "overgit [OPTIONS] <COMMAND>",
+                )
+            }
+            let .Some(val) = bytes_to_str_opt(args[i]) else {
+                return usage_err("invalid UTF-8 value for '--color <COLOR>'", "overgit [OPTIONS] <COMMAND>")
+            }
+            let .Some(parsed_color) = parse_color_strict(val) else {
+                return usage_err(
+                    "invalid value '$val' for '--color <COLOR>'\n  [possible values: auto, always, never]",
+                    "overgit [OPTIONS] <COMMAND>",
+                )
+            }
+            color = parsed_color
+            i += 1u64
+            continue
+        }
+        if tok.starts_with("--color=") {
+            let val: view str = tok[8u64..tok.len()]
+            let .Some(parsed_color) = parse_color_strict(val.to_owned()) else {
+                return usage_err(
+                    "invalid value '$val' for '--color <COLOR>'\n  [possible values: auto, always, never]",
+                    "overgit [OPTIONS] <COMMAND>",
+                )
+            }
+            color = parsed_color
+            i += 1u64
+            continue
+        }
+        if tok == "--" {
+            return usage_err("unexpected argument '--' found", "overgit [OPTIONS] <COMMAND>")
+        }
+        if tok.starts_with("--") {
+            return usage_err("unexpected argument '$tok' found", "overgit [OPTIONS] <COMMAND>")
+        }
+        if tok.starts_with("-") && tok.len() > 1u64 {
+            let j: u64 = 1u64
+            while j < tok.len() {
+                let ch: u8 = tok.byte(j)
+                if ch == 'q' {
+                    quiet = true
+                    j += 1u64
+                } else if ch == 'h' {
+                    return .PrintStdout { text: root_help_short(), code: 0u8 }
+                } else if ch == 'V' {
+                    return .PrintStdout { text: "overgit $version\n", code: 0u8 }
+                } else if ch == 'C' {
+                    if j + 1u64 < tok.len() {
+                        let rest: view str = tok[(j + 1u64)..tok.len()]
+                        dir = rest.to_owned()
+                        j = tok.len()
+                    } else {
+                        i += 1u64
+                        if i >= args.len() {
+                            return usage_err(
+                                "a value is required for '-C <WORKING_DIRECTORY>' but none was supplied",
+                                "overgit [OPTIONS] <COMMAND>",
+                            )
+                        }
+                        let .Some(val) = bytes_to_str_opt(args[i]) else {
+                            return usage_err(
+                                "invalid UTF-8 value for '-C <WORKING_DIRECTORY>'",
+                                "overgit [OPTIONS] <COMMAND>",
+                            )
+                        }
+                        dir = val
+                        j = tok.len()
+                    }
+                } else {
+                    let bad_flag: str = short_flag_name(ch)
+                    return usage_err("unexpected argument '$bad_flag' found", "overgit [OPTIONS] <COMMAND>")
+                }
+            }
+            i += 1u64
+            continue
+        }
+        // First positional argument is the subcommand name.
+        let sub_args: [std.bytes.Bytes] = args[(i + 1u64)..args.len()]
+        let globals: GlobalOpts = GlobalOpts { dir, quiet, color }
+        return dispatch_subcommand(tok, sub_args, globals)
+    }
+    .PrintStderr { text: root_help_short(), code: 2u8 }
+}
+
+priv fn dispatch_subcommand(
+    sub: str,
+    args: [std.bytes.Bytes],
+    globals: GlobalOpts,
+) -> ParseOutcome {
+    if sub == "help" {
+        parse_help_subcommand(args)
+    } else if sub == "init" {
+        parse_init(args, globals)
+    } else if sub == "clone" {
+        parse_clone(args, globals)
+    } else if sub == "status" {
+        parse_status(args, globals)
+    } else if sub == "add" {
+        parse_add(args, globals)
+    } else if sub == "rm" {
+        parse_rm(args, globals)
+    } else if sub == "untrack" {
+        parse_untrack(args, globals)
+    } else if sub == "commit" {
+        parse_commit(args, globals)
+    } else if sub == "base" {
+        parse_passthrough_base(args, globals)
+    } else if sub == "sync" {
+        parse_sync(args, globals)
+    } else if sub == "resolve" {
+        parse_resolve(args, globals)
+    } else if sub == "push" {
+        parse_passthrough_push(args, globals)
+    } else if sub == "pull" {
+        parse_pull(args, globals)
+    } else if sub == "list" {
+        parse_list(args, globals)
+    } else if sub == "which" || sub == "inspect" {
+        parse_which(args, globals)
+    } else if sub == "diff" {
+        parse_passthrough_diff(args, globals)
+    } else if sub == "log" {
+        parse_passthrough_log(args, globals)
+    } else if sub == "fetch" {
+        parse_passthrough_fetch(args, globals)
+    } else if sub == "attach" {
+        parse_attach(args, globals)
+    } else if sub == "detach" {
+        parse_detach(args, globals)
+    } else if sub == "doctor" {
+        parse_doctor(args, globals)
+    } else if sub == "worktree" {
+        parse_worktree(args, globals)
+    } else if sub == "hooks" {
+        parse_hooks(args, globals)
+    } else if sub == "git" {
+        parse_passthrough_git(args, globals)
+    } else if sub == "update" {
+        parse_update(args, globals)
+    } else {
+        usage_err("unrecognized subcommand '$sub'", "overgit [OPTIONS] <COMMAND>")
+    }
+}
+
+priv fn make_run(globals: GlobalOpts, sub_quiet: bool, move command: Command) -> ParseOutcome {
+    .Run {
+        cli: ParsedCli {
+            dir: globals.dir.clone(),
+            quiet: globals.quiet || sub_quiet,
+            color: globals.color,
+            command,
+        },
+    }
+}
+
+// ============================================================================
+// Common parsing utilities
+// ============================================================================
+
+priv fn clone_bytes(b: std.bytes.Bytes) -> std.bytes.Bytes {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(b.len())
+    out.push_bytes(b.view_of())
+    out
+}
+
+priv fn bytes_eq_str(b: std.bytes.Bytes, s: str) -> bool {
+    let bv: [u8] = b.view_of()
+    let sv: [u8] = s
+    if bv.len() != sv.len() {
+        return false
+    }
+    for i in 0u64..bv.len() {
+        if bv[i] != sv[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_to_str_opt(b: std.bytes.Bytes) -> Option<str> {
+    try {
+        .Some(b.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn short_flag_name(ch: u8) -> str {
+    let s: str = "-"
+    if ch < 128u8 {
+        std.text.push_byte(mut s, ch)
+    } else {
+        s.push("?")
+    }
+    s
+}
+
+priv fn parse_color_strict(s: str) -> Option<overgit.format.ColorChoice> {
+    if s == "auto" {
+        .Some(.Auto)
+    } else if s == "always" {
+        .Some(.Always)
+    } else if s == "never" {
+        .Some(.Never)
+    } else {
+        .None
+    }
+}
+
+priv fn usage_err(message: str, usage: str) -> ParseOutcome {
+    .PrintStderr {
+        text: "error: $message\n\nUsage: $usage\n\nFor more information, try '--help'.\n",
+        code: 2u8,
+    }
+}
+
+priv fn conflict_err(a: str, b: str, usage: str) -> ParseOutcome {
+    usage_err("the argument '$a' cannot be used with '$b'", usage)
+}
+
+priv fn missing_val_err(opt: str, usage: str) -> ParseOutcome {
+    usage_err("a value is required for '$opt' but none was supplied", usage)
+}
+
+priv fn split_long_eq(tok: str) -> Option<(str, str)> {
+    let idx: Option<u64> = try {
+        .Some(tok.find("=")?)
+    } catch {
+        NotFound => .None,
+    }
+    let .Some(pos) = idx else { return .None }
+    let k: view str = tok[0u64..pos]
+    let v: view str = tok[(pos + 1u64)..tok.len()]
+    .Some((k.to_owned(), v.to_owned()))
+}
+
+/// Decodes all tokens to UTF-8 strings (for non-passthrough subcommands).
+priv fn decode_all_utf8(args: [std.bytes.Bytes], usage: str) -> Result<Vec<str>, ParseOutcome> {
+    let out: Vec<str> = Vec.with_capacity(args.len())
+    for i in 0u64..args.len() {
+        let .Some(s) = bytes_to_str_opt(args[i]) else {
+            return .Err(usage_err("invalid UTF-8 argument", usage))
+        }
+        out.push(move s)
+    }
+    .Ok(out)
+}
+
+/// Checks for leading `-h` / `--help` and handles leading `--` stripping for pure
+/// passthrough subcommands (`base`, `diff`, `log`, `push`, `fetch`, `git`).
+priv enum PassthroughParse {
+    Help { long: bool },
+    Forwarded { args: Vec<std.bytes.Bytes> },
+}
+
+priv fn parse_passthrough_args(args: [std.bytes.Bytes]) -> PassthroughParse {
+    if args.len() > 0u64 {
+        if bytes_eq_str(args[0u64], "--help") {
+            return .Help { long: true }
+        }
+        if bytes_eq_str(args[0u64], "-h") {
+            return .Help { long: false }
+        }
+    }
+    let start: u64 = if args.len() > 0u64 && bytes_eq_str(args[0u64], "--") {
+        1u64
+    } else {
+        0u64
+    }
+    let forwarded: Vec<std.bytes.Bytes> = Vec.with_capacity(args.len() - start)
+    for i in start..args.len() {
+        forwarded.push(clone_bytes(args[i]))
+    }
+    .Forwarded { args: forwarded }
+}
+
+// ============================================================================
+// Subcommand parsers
+// ============================================================================
+
+priv fn parse_help_subcommand(args: [std.bytes.Bytes]) -> ParseOutcome {
+    let toks: Vec<str> = match decode_all_utf8(args, "overgit help [COMMAND]...") {
+        .Ok(v) => v,
+        .Err(out) => return out,
+    }
+    if toks.is_empty() {
+        return .PrintStdout { text: root_help_long(), code: 0u8 }
+    }
+    let first: str = toks[0u64].clone()
+    if toks.len() == 1u64 {
+        match subcommand_help(first, true) {
+            .Some(text) => return .PrintStdout { text, code: 0u8 },
+            .None => return usage_err("unrecognized subcommand '$first'", "overgit [OPTIONS] <COMMAND>"),
+        }
+    }
+    if toks.len() == 2u64 {
+        let second: str = toks[1u64].clone()
+        if first == "worktree" {
+            match worktree_sub_help(second, true) {
+                .Some(text) => return .PrintStdout { text, code: 0u8 },
+                .None => return usage_err("unrecognized subcommand '$second'", "overgit worktree <COMMAND>"),
+            }
+        }
+        if first == "hooks" {
+            match hooks_sub_help(second, true) {
+                .Some(text) => return .PrintStdout { text, code: 0u8 },
+                .None => return usage_err("unrecognized subcommand '$second'", "overgit hooks <COMMAND>"),
+            }
+        }
+    }
+    usage_err("unrecognized subcommand '${toks[toks.len() - 1u64]}'", "overgit [OPTIONS] <COMMAND>")
+}
+
+priv fn parse_init(args: [std.bytes.Bytes], globals: GlobalOpts) -> ParseOutcome {
+    let usage: str = "overgit init [OPTIONS]"
+    let toks: Vec<str> = match decode_all_utf8(args, usage) {
+        .Ok(v) => v,
+        .Err(out) => return out,
+    }
+    let remote: Option<str> = .None
+    let branch: str = "main"
+    let quiet: bool = false
+    let i: u64 = 0u64
+    while i < toks.len() {
+        let tok: str = toks[i].clone()
+        if tok == "--help" {
+            return .PrintStdout { text: help_init(true), code: 0u8 }
+        }
+        if tok == "-h" {
+            return .PrintStdout { text: help_init(false), code: 0u8 }
+        }
+        if tok == "--quiet" {
+            quiet = true
+            i += 1u64
+            continue
+        }
+        if tok == "--remote" {
+            i += 1u64
+            if i >= toks.len() {
+                return missing_val_err("--remote <REMOTE>", usage)
+            }
+            remote = .Some(toks[i].clone())
+            i += 1u64
+            continue
+        }
+        if tok == "--branch" {
+            i += 1u64
+            if i >= toks.len() {
+                return missing_val_err("--branch <BRANCH>", usage)
+            }
+            branch = toks[i].clone()
+            i += 1u64
+            continue
+        }
+        if split_long_eq(tok) is .Some((k, v)) {
+            if k == "--remote" {
+                remote = .Some(v)
+                i += 1u64
+                continue
+            }
+            if k == "--branch" {
+                branch = v
+                i += 1u64
+                continue
+            }
+            return usage_err("unexpected argument '$tok' found", usage)
+        }
+        if tok.starts_with("-") && !tok.starts_with("--") && tok.len() > 1u64 {
+            for j in 1u64..tok.len() {
+                let ch: u8 = tok.byte(j)
+                if ch == 'q' {
+                    quiet = true
+                } else if ch == 'h' {
+                    return .PrintStdout { text: help_init(false), code: 0u8 }
+                } else {
+                    return usage_err("unexpected argument '${short_flag_name(ch)}' found", usage)
+                }
+            }
+            i += 1u64
+            continue
+        }
+        return usage_err("unexpected argument '$tok' found", usage)
+    }
+    make_run(globals, quiet, .Init { remote, branch, quiet })
+}
+
+priv fn parse_clone(args: [std.bytes.Bytes], globals: GlobalOpts) -> ParseOutcome {
+    let usage: str = "overgit clone [OPTIONS] <URL> [DIRECTORY]"
+    let toks: Vec<str> = match decode_all_utf8(args, usage) {
+        .Ok(v) => v,
+        .Err(out) => return out,
+    }
+    let base: Option<str> = .None
+    let branch: Option<str> = .None
+    let quiet: bool = false
+    let positionals: Vec<str> = []
+    let after_dd: bool = false
+    let i: u64 = 0u64
+    while i < toks.len() {
+        let tok: str = toks[i].clone()
+        if after_dd {
+            positionals.push(move tok)
+            i += 1u64
+            continue
+        }
+        if tok == "--" {
+            after_dd = true
+            i += 1u64
+            continue
+        }
+        if tok == "--help" {
+            return .PrintStdout { text: help_clone(true), code: 0u8 }
+        }
+        if tok == "-h" {
+            return .PrintStdout { text: help_clone(false), code: 0u8 }
+        }
+        if tok == "--quiet" {
+            quiet = true
+            i += 1u64
+            continue
+        }
+        if tok == "--base" {
+            i += 1u64
+            if i >= toks.len() {
+                return missing_val_err("--base <BASE>", usage)
+            }
+            base = .Some(toks[i].clone())
+            i += 1u64
+            continue
+        }
+        if tok == "--branch" {
+            i += 1u64
+            if i >= toks.len() {
+                return missing_val_err("--branch <BRANCH>", usage)
+            }
+            branch = .Some(toks[i].clone())
+            i += 1u64
+            continue
+        }
+        if split_long_eq(tok) is .Some((k, v)) {
+            if k == "--base" {
+                base = .Some(v)
+                i += 1u64
+                continue
+            }
+            if k == "--branch" {
+                branch = .Some(v)
+                i += 1u64
+                continue
+            }
+            return usage_err("unexpected argument '$tok' found", usage)
+        }
+        if tok.starts_with("--") {
+            return usage_err("unexpected argument '$tok' found", usage)
+        }
+        if tok.starts_with("-") && tok.len() > 1u64 {
+            for j in 1u64..tok.len() {
+                let ch: u8 = tok.byte(j)
+                if ch == 'q' {
+                    quiet = true
+                } else if ch == 'h' {
+                    return .PrintStdout { text: help_clone(false), code: 0u8 }
+                } else {
+                    return usage_err("unexpected argument '${short_flag_name(ch)}' found", usage)
+                }
+            }
+            i += 1u64
+            continue
+        }
+        positionals.push(move tok)
+        i += 1u64
+    }
+    if positionals.is_empty() {
+        return usage_err("the following required arguments were not provided:\n  <URL>", usage)
+    }
+    if positionals.len() > 2u64 {
+        return usage_err("unexpected argument '${positionals[2u64]}' found", usage)
+    }
+    let url: str = positionals[0u64].clone()
+    let directory: Option<str> = if positionals.len() == 2u64 {
+        .Some(positionals[1u64].clone())
+    } else {
+        .None
+    }
+    make_run(globals, quiet, .Clone { url, directory, base, branch, quiet })
+}
+
+priv fn parse_status(args: [std.bytes.Bytes], globals: GlobalOpts) -> ParseOutcome {
+    let usage: str = "overgit status [OPTIONS]"
+    let toks: Vec<str> = match decode_all_utf8(args, usage) {
+        .Ok(v) => v,
+        .Err(out) => return out,
+    }
+    let short: bool = false
+    let all: bool = false
+    let porcelain: bool = false
+    let quiet: bool = false
+    for i in 0u64..toks.len() {
+        let tok: str = toks[i].clone()
+        if tok == "--help" {
+            return .PrintStdout { text: help_status(true), code: 0u8 }
+        }
+        if tok == "-h" {
+            return .PrintStdout { text: help_status(false), code: 0u8 }
+        }
+        if tok == "--short" {
+            short = true
+        } else if tok == "--all" {
+            all = true
+        } else if tok == "--porcelain" {
+            porcelain = true
+        } else if tok == "--quiet" {
+            quiet = true
+        } else if tok.starts_with("-") && !tok.starts_with("--") && tok.len() > 1u64 {
+            for j in 1u64..tok.len() {
+                let ch: u8 = tok.byte(j)
+                if ch == 's' {
+                    short = true
+                } else if ch == 'q' {
+                    quiet = true
+                } else if ch == 'h' {
+                    return .PrintStdout { text: help_status(false), code: 0u8 }
+                } else {
+                    return usage_err("unexpected argument '${short_flag_name(ch)}' found", usage)
+                }
+            }
+        } else {
+            return usage_err("unexpected argument '$tok' found", usage)
+        }
+    }
+    if short && porcelain {
+        return conflict_err("--short", "--porcelain", usage)
+    }
+    if all && porcelain {
+        return conflict_err("--all", "--porcelain", usage)
+    }
+    make_run(globals, quiet, .Status { short, all, porcelain, quiet })
+}
+
+priv fn parse_add(args: [std.bytes.Bytes], globals: GlobalOpts) -> ParseOutcome {
+    let usage: str = "overgit add [OPTIONS] <PATHS>..."
+    let toks: Vec<str> = match decode_all_utf8(args, usage) {
+        .Ok(v) => v,
+        .Err(out) => return out,
+    }
+    let force: bool = false
+    let replace: bool = false
+    let override_mode: bool = false
+    let quiet: bool = false
+    let paths: Vec<str> = []
+    let after_dd: bool = false
+    for i in 0u64..toks.len() {
+        let tok: str = toks[i].clone()
+        if after_dd {
+            paths.push(move tok)
+            continue
+        }
+        if tok == "--" {
+            after_dd = true
+            continue
+        }
+        if tok == "--help" {
+            return .PrintStdout { text: help_add(true), code: 0u8 }
+        }
+        if tok == "-h" {
+            return .PrintStdout { text: help_add(false), code: 0u8 }
+        }
+        if tok == "--force" {
+            force = true
+        } else if tok == "--replace" {
+            replace = true
+        } else if tok == "--override" {
+            override_mode = true
+        } else if tok == "--quiet" {
+            quiet = true
+        } else if tok.starts_with("--") {
+            return usage_err("unexpected argument '$tok' found", usage)
+        } else if tok.starts_with("-") && tok.len() > 1u64 {
+            for j in 1u64..tok.len() {
+                let ch: u8 = tok.byte(j)
+                if ch == 'f' {
+                    force = true
+                } else if ch == 'q' {
+                    quiet = true
+                } else if ch == 'h' {
+                    return .PrintStdout { text: help_add(false), code: 0u8 }
+                } else {
+                    return usage_err("unexpected argument '${short_flag_name(ch)}' found", usage)
+                }
+            }
+        } else {
+            paths.push(move tok)
+        }
+    }
+    if replace && override_mode {
+        return conflict_err("--replace", "--override", usage)
+    }
+    if paths.is_empty() {
+        return usage_err("the following required arguments were not provided:\n  <PATHS>...", usage)
+    }
+    let mode: AddMode = if replace {
+        .Replace
+    } else if override_mode {
+        .Override
+    } else {
+        .Auto
+    }
+    make_run(globals, quiet, .Add { force, mode, quiet, paths })
+}
+
+priv fn parse_rm(args: [std.bytes.Bytes], globals: GlobalOpts) -> ParseOutcome {
+    let usage: str = "overgit rm [OPTIONS] [PATHS]..."
+    let toks: Vec<str> = match decode_all_utf8(args, usage) {
+        .Ok(v) => v,
+        .Err(out) => return out,
+    }
+    let force: bool = false
+    let patterns: Vec<str> = []
+    let quiet: bool = false
+    let paths: Vec<str> = []
+    let after_dd: bool = false
+    let i: u64 = 0u64
+    while i < toks.len() {
+        let tok: str = toks[i].clone()
+        if after_dd {
+            paths.push(move tok)
+            i += 1u64
+            continue
+        }
+        if tok == "--" {
+            after_dd = true
+            i += 1u64
+            continue
+        }
+        if tok == "--help" {
+            return .PrintStdout { text: help_rm(true), code: 0u8 }
+        }
+        if tok == "-h" {
+            return .PrintStdout { text: help_rm(false), code: 0u8 }
+        }
+        if tok == "--force" {
+            force = true
+            i += 1u64
+            continue
+        }
+        if tok == "--quiet" {
+            quiet = true
+            i += 1u64
+            continue
+        }
+        if tok == "--pattern" {
+            i += 1u64
+            if i >= toks.len() {
+                return missing_val_err("--pattern <PATTERN>", usage)
+            }
+            patterns.push(toks[i].clone())
+            i += 1u64
+            continue
+        }
+        if split_long_eq(tok) is .Some((k, v)) {
+            if k == "--pattern" {
+                patterns.push(move v)
+                i += 1u64
+                continue
+            }
+            return usage_err("unexpected argument '$tok' found", usage)
+        }
+        if tok.starts_with("--") {
+            return usage_err("unexpected argument '$tok' found", usage)
+        }
+        if tok.starts_with("-") && tok.len() > 1u64 {
+            let j: u64 = 1u64
+            while j < tok.len() {
+                let ch: u8 = tok.byte(j)
+                if ch == 'f' {
+                    force = true
+                    j += 1u64
+                } else if ch == 'q' {
+                    quiet = true
+                    j += 1u64
+                } else if ch == 'h' {
+                    return .PrintStdout { text: help_rm(false), code: 0u8 }
+                } else if ch == 'p' {
+                    if j + 1u64 < tok.len() {
+                        let rest: view str = tok[(j + 1u64)..tok.len()]
+                        patterns.push(rest.to_owned())
+                        j = tok.len()
+                    } else {
+                        i += 1u64
+                        if i >= toks.len() {
+                            return missing_val_err("--pattern <PATTERN>", usage)
+                        }
+                        patterns.push(toks[i].clone())
+                        j = tok.len()
+                    }
+                } else {
+                    return usage_err("unexpected argument '${short_flag_name(ch)}' found", usage)
+                }
+            }
+            i += 1u64
+            continue
+        }
+        paths.push(move tok)
+        i += 1u64
+    }
+    if paths.is_empty() && patterns.is_empty() {
+        return usage_err("the following required arguments were not provided:\n  <PATHS>...", usage)
+    }
+    make_run(globals, quiet, .Rm { force, patterns, quiet, paths })
+}
+
+priv fn parse_untrack(args: [std.bytes.Bytes], globals: GlobalOpts) -> ParseOutcome {
+    let usage: str = "overgit untrack [OPTIONS] [PATHS]..."
+    let toks: Vec<str> = match decode_all_utf8(args, usage) {
+        .Ok(v) => v,
+        .Err(out) => return out,
+    }
+    let force: bool = false
+    let all: bool = false
+    let keep_file: bool = false
+    let patterns: Vec<str> = []
+    let quiet: bool = false
+    let paths: Vec<str> = []
+    let after_dd: bool = false
+    let i: u64 = 0u64
+    while i < toks.len() {
+        let tok: str = toks[i].clone()
+        if after_dd {
+            paths.push(move tok)
+            i += 1u64
+            continue
+        }
+        if tok == "--" {
+            after_dd = true
+            i += 1u64
+            continue
+        }
+        if tok == "--help" {
+            return .PrintStdout { text: help_untrack(true), code: 0u8 }
+        }
+        if tok == "-h" {
+            return .PrintStdout { text: help_untrack(false), code: 0u8 }
+        }
+        if tok == "--force" {
+            force = true
+            i += 1u64
+            continue
+        }
+        if tok == "--all" {
+            all = true
+            i += 1u64
+            continue
+        }
+        if tok == "--keep-file" {
+            keep_file = true
+            i += 1u64
+            continue
+        }
+        if tok == "--quiet" {
+            quiet = true
+            i += 1u64
+            continue
+        }
+        if tok == "--pattern" {
+            i += 1u64
+            if i >= toks.len() {
+                return missing_val_err("--pattern <PATTERN>", usage)
+            }
+            patterns.push(toks[i].clone())
+            i += 1u64
+            continue
+        }
+        if split_long_eq(tok) is .Some((k, v)) {
+            if k == "--pattern" {
+                patterns.push(move v)
+                i += 1u64
+                continue
+            }
+            return usage_err("unexpected argument '$tok' found", usage)
+        }
+        if tok.starts_with("--") {
+            return usage_err("unexpected argument '$tok' found", usage)
+        }
+        if tok.starts_with("-") && tok.len() > 1u64 {
+            let j: u64 = 1u64
+            while j < tok.len() {
+                let ch: u8 = tok.byte(j)
+                if ch == 'f' {
+                    force = true
+                    j += 1u64
+                } else if ch == 'q' {
+                    quiet = true
+                    j += 1u64
+                } else if ch == 'h' {
+                    return .PrintStdout { text: help_untrack(false), code: 0u8 }
+                } else if ch == 'p' {
+                    if j + 1u64 < tok.len() {
+                        let rest: view str = tok[(j + 1u64)..tok.len()]
+                        patterns.push(rest.to_owned())
+                        j = tok.len()
+                    } else {
+                        i += 1u64
+                        if i >= toks.len() {
+                            return missing_val_err("--pattern <PATTERN>", usage)
+                        }
+                        patterns.push(toks[i].clone())
+                        j = tok.len()
+                    }
+                } else {
+                    return usage_err("unexpected argument '${short_flag_name(ch)}' found", usage)
+                }
+            }
+            i += 1u64
+            continue
+        }
+        paths.push(move tok)
+        i += 1u64
+    }
+    if all && !paths.is_empty() {
+        return conflict_err("--all", "<PATHS>...", usage)
+    }
+    if all && !patterns.is_empty() {
+        return conflict_err("--all", "--pattern <PATTERN>", usage)
+    }
+    if !all && paths.is_empty() && patterns.is_empty() {
+        return usage_err("the following required arguments were not provided:\n  <PATHS>...", usage)
+    }
+    make_run(globals, quiet, .Untrack { force, all, keep_file, patterns, quiet, paths })
+}
+
+priv fn parse_commit(args: [std.bytes.Bytes], globals: GlobalOpts) -> ParseOutcome {
+    let usage: str = "overgit commit [OPTIONS]"
+    let toks: Vec<str> = match decode_all_utf8(args, usage) {
+        .Ok(v) => v,
+        .Err(out) => return out,
+    }
+    let message: Option<str> = .None
+    let amend: bool = false
+    let no_all: bool = false
+    let quiet: bool = false
+    let i: u64 = 0u64
+    while i < toks.len() {
+        let tok: str = toks[i].clone()
+        if tok == "--help" {
+            return .PrintStdout { text: help_commit(true), code: 0u8 }
+        }
+        if tok == "-h" {
+            return .PrintStdout { text: help_commit(false), code: 0u8 }
+        }
+        if tok == "--amend" {
+            amend = true
+            i += 1u64
+            continue
+        }
+        if tok == "--no-all" {
+            no_all = true
+            i += 1u64
+            continue
+        }
+        if tok == "--quiet" {
+            quiet = true
+            i += 1u64
+            continue
+        }
+        if tok == "--message" {
+            i += 1u64
+            if i >= toks.len() {
+                return missing_val_err("--message <MESSAGE>", usage)
+            }
+            message = .Some(toks[i].clone())
+            i += 1u64
+            continue
+        }
+        if split_long_eq(tok) is .Some((k, v)) {
+            if k == "--message" {
+                message = .Some(move v)
+                i += 1u64
+                continue
+            }
+            return usage_err("unexpected argument '$tok' found", usage)
+        }
+        if tok.starts_with("-") && !tok.starts_with("--") && tok.len() > 1u64 {
+            let j: u64 = 1u64
+            while j < tok.len() {
+                let ch: u8 = tok.byte(j)
+                if ch == 'q' {
+                    quiet = true
+                    j += 1u64
+                } else if ch == 'h' {
+                    return .PrintStdout { text: help_commit(false), code: 0u8 }
+                } else if ch == 'm' {
+                    if j + 1u64 < tok.len() {
+                        let rest: view str = tok[(j + 1u64)..tok.len()]
+                        message = .Some(rest.to_owned())
+                        j = tok.len()
+                    } else {
+                        i += 1u64
+                        if i >= toks.len() {
+                            return missing_val_err("--message <MESSAGE>", usage)
+                        }
+                        message = .Some(toks[i].clone())
+                        j = tok.len()
+                    }
+                } else {
+                    return usage_err("unexpected argument '${short_flag_name(ch)}' found", usage)
+                }
+            }
+            i += 1u64
+            continue
+        }
+        return usage_err("unexpected argument '$tok' found", usage)
+    }
+    make_run(globals, quiet, .Commit { message, amend, no_all, quiet })
+}
+
+priv fn parse_passthrough_base(args: [std.bytes.Bytes], globals: GlobalOpts) -> ParseOutcome {
+    match parse_passthrough_args(args) {
+        .Help { long } => .PrintStdout { text: help_base(long), code: 0u8 },
+        .Forwarded { args: git_args } => make_run(globals, false, .Base { git_args }),
+    }
+}
+
+priv fn parse_sync(args: [std.bytes.Bytes], globals: GlobalOpts) -> ParseOutcome {
+    let usage: str = "overgit sync [OPTIONS]"
+    let toks: Vec<str> = match decode_all_utf8(args, usage) {
+        .Ok(v) => v,
+        .Err(out) => return out,
+    }
+    let dry_run: bool = false
+    let abort: bool = false
+    let force: bool = false
+    let only: Vec<str> = []
+    let inspect: Option<str> = .None
+    let style: SyncStyle = .Merge
+    let quiet: bool = false
+    let i: u64 = 0u64
+    while i < toks.len() {
+        let tok: str = toks[i].clone()
+        if tok == "--help" {
+            return .PrintStdout { text: help_sync(true), code: 0u8 }
+        }
+        if tok == "-h" {
+            return .PrintStdout { text: help_sync(false), code: 0u8 }
+        }
+        if tok == "--dry-run" {
+            dry_run = true
+            i += 1u64
+            continue
+        }
+        if tok == "--abort" {
+            abort = true
+            i += 1u64
+            continue
+        }
+        if tok == "--force" {
+            force = true
+            i += 1u64
+            continue
+        }
+        if tok == "--quiet" {
+            quiet = true
+            i += 1u64
+            continue
+        }
+        if tok == "--only" {
+            i += 1u64
+            if i >= toks.len() {
+                return missing_val_err("--only <ONLY>", usage)
+            }
+            only.push(toks[i].clone())
+            i += 1u64
+            continue
+        }
+        if tok == "--inspect" {
+            i += 1u64
+            if i >= toks.len() {
+                return missing_val_err("--inspect <INSPECT>", usage)
+            }
+            inspect = .Some(toks[i].clone())
+            i += 1u64
+            continue
+        }
+        if tok == "--style" {
+            i += 1u64
+            if i >= toks.len() {
+                return missing_val_err("--style <STYLE>", usage)
+            }
+            let val: str = toks[i].clone()
+            let .Some(st) = parse_sync_style(val) else {
+                return usage_err(
+                    "invalid value '$val' for '--style <STYLE>'\n  [possible values: merge, diff3, zdiff3]",
+                    usage,
+                )
+            }
+            style = st
+            i += 1u64
+            continue
+        }
+        if split_long_eq(tok) is .Some((k, v)) {
+            if k == "--only" {
+                only.push(move v)
+                i += 1u64
+                continue
+            }
+            if k == "--inspect" {
+                inspect = .Some(move v)
+                i += 1u64
+                continue
+            }
+            if k == "--style" {
+                let .Some(st) = parse_sync_style(v) else {
+                    return usage_err(
+                        "invalid value '$v' for '--style <STYLE>'\n  [possible values: merge, diff3, zdiff3]",
+                        usage,
+                    )
+                }
+                style = st
+                i += 1u64
+                continue
+            }
+            return usage_err("unexpected argument '$tok' found", usage)
+        }
+        if tok.starts_with("-") && !tok.starts_with("--") && tok.len() > 1u64 {
+            for j in 1u64..tok.len() {
+                let ch: u8 = tok.byte(j)
+                if ch == 'n' {
+                    dry_run = true
+                } else if ch == 'f' {
+                    force = true
+                } else if ch == 'q' {
+                    quiet = true
+                } else if ch == 'h' {
+                    return .PrintStdout { text: help_sync(false), code: 0u8 }
+                } else {
+                    return usage_err("unexpected argument '${short_flag_name(ch)}' found", usage)
+                }
+            }
+            i += 1u64
+            continue
+        }
+        return usage_err("unexpected argument '$tok' found", usage)
+    }
+    if dry_run && abort {
+        return conflict_err("--dry-run", "--abort", usage)
+    }
+    if !only.is_empty() && abort {
+        return conflict_err("--only <ONLY>", "--abort", usage)
+    }
+    if inspect.is_some() && dry_run {
+        return conflict_err("--inspect <INSPECT>", "--dry-run", usage)
+    }
+    if inspect.is_some() && abort {
+        return conflict_err("--inspect <INSPECT>", "--abort", usage)
+    }
+    if inspect.is_some() && !only.is_empty() {
+        return conflict_err("--inspect <INSPECT>", "--only <ONLY>", usage)
+    }
+    make_run(globals, quiet, .Sync { dry_run, abort, force, only, inspect, style, quiet })
+}
+
+priv fn parse_resolve(args: [std.bytes.Bytes], globals: GlobalOpts) -> ParseOutcome {
+    let usage: str = "overgit resolve [OPTIONS] <PATHS>..."
+    let toks: Vec<str> = match decode_all_utf8(args, usage) {
+        .Ok(v) => v,
+        .Err(out) => return out,
+    }
+    let decision: Option<ResolveDecision> = .None
+    let decision_flag: str = ""
+    let force: bool = false
+    let quiet: bool = false
+    let paths: Vec<str> = []
+    let after_dd: bool = false
+    for i in 0u64..toks.len() {
+        let tok: str = toks[i].clone()
+        if after_dd {
+            paths.push(move tok)
+            continue
+        }
+        if tok == "--" {
+            after_dd = true
+            continue
+        }
+        if tok == "--help" {
+            return .PrintStdout { text: help_resolve(true), code: 0u8 }
+        }
+        if tok == "-h" {
+            return .PrintStdout { text: help_resolve(false), code: 0u8 }
+        }
+        let next_dec: Option<ResolveDecision> = if tok == "--keep" {
+            .Some(.Keep)
+        } else if tok == "--replace" {
+            .Some(.Replace)
+        } else if tok == "--drop" {
+            .Some(.Drop)
+        } else if tok == "--adopt" {
+            .Some(.Adopt)
+        } else if tok == "--take-upstream" {
+            .Some(.TakeUpstream)
+        } else {
+            .None
+        }
+        if next_dec is .Some(d) {
+            if decision is .Some(prev) && prev != d {
+                return conflict_err(decision_flag, tok, usage)
+            }
+            decision = .Some(d)
+            decision_flag = tok
+            continue
+        }
+        if tok == "--force" {
+            force = true
+        } else if tok == "--quiet" {
+            quiet = true
+        } else if tok.starts_with("--") {
+            return usage_err("unexpected argument '$tok' found", usage)
+        } else if tok.starts_with("-") && tok.len() > 1u64 {
+            for j in 1u64..tok.len() {
+                let ch: u8 = tok.byte(j)
+                if ch == 'f' {
+                    force = true
+                } else if ch == 'q' {
+                    quiet = true
+                } else if ch == 'h' {
+                    return .PrintStdout { text: help_resolve(false), code: 0u8 }
+                } else {
+                    return usage_err("unexpected argument '${short_flag_name(ch)}' found", usage)
+                }
+            }
+        } else {
+            paths.push(move tok)
+        }
+    }
+    if paths.is_empty() {
+        return usage_err("the following required arguments were not provided:\n  <PATHS>...", usage)
+    }
+    make_run(globals, quiet, .Resolve { decision, force, quiet, paths })
+}
+
+priv fn parse_passthrough_push(args: [std.bytes.Bytes], globals: GlobalOpts) -> ParseOutcome {
+    match parse_passthrough_args(args) {
+        .Help { long } => .PrintStdout { text: help_push(long), code: 0u8 },
+        .Forwarded { args: forwarded } => make_run(globals, false, .Push { args: forwarded }),
+    }
+}
+
+priv fn is_pull_short_cluster(tok: str) -> bool {
+    if !tok.starts_with("-") || tok.starts_with("--") || tok.len() <= 1u64 {
+        return false
+    }
+    for j in 1u64..tok.len() {
+        let ch: u8 = tok.byte(j)
+        if ch != 'f' && ch != 'q' && ch != 'h' {
+            return false
+        }
+    }
+    true
+}
+
+priv fn parse_pull(args: [std.bytes.Bytes], globals: GlobalOpts) -> ParseOutcome {
+    let usage: str = "overgit pull [OPTIONS] [ARGS]..."
+    let cont: bool = false
+    let abort: bool = false
+    let force: bool = false
+    let ff_only: bool = false
+    let rebase: bool = false
+    let no_rebase: bool = false
+    let ff: bool = false
+    let no_ff: bool = false
+    let quiet: bool = false
+    let trailing: Vec<std.bytes.Bytes> = []
+    let i: u64 = 0u64
+    while i < args.len() {
+        if bytes_eq_str(args[i], "--") {
+            for k in (i + 1u64)..args.len() {
+                trailing.push(clone_bytes(args[k]))
+            }
+            break
+        }
+        let tok_opt: Option<str> = bytes_to_str_opt(args[i])
+        let .Some(tok) = tok_opt else {
+            for k in i..args.len() {
+                trailing.push(clone_bytes(args[k]))
+            }
+            break
+        }
+        if tok == "--help" {
+            return .PrintStdout { text: help_pull(true), code: 0u8 }
+        }
+        if tok == "-h" {
+            return .PrintStdout { text: help_pull(false), code: 0u8 }
+        }
+        if tok == "--continue" {
+            cont = true
+            i += 1u64
+        } else if tok == "--abort" {
+            abort = true
+            i += 1u64
+        } else if tok == "--force" {
+            force = true
+            i += 1u64
+        } else if tok == "--ff-only" {
+            ff_only = true
+            i += 1u64
+        } else if tok == "--rebase" {
+            rebase = true
+            i += 1u64
+        } else if tok == "--no-rebase" {
+            no_rebase = true
+            i += 1u64
+        } else if tok == "--ff" {
+            ff = true
+            i += 1u64
+        } else if tok == "--no-ff" {
+            no_ff = true
+            i += 1u64
+        } else if tok == "--quiet" {
+            quiet = true
+            i += 1u64
+        } else if is_pull_short_cluster(tok) {
+            for j in 1u64..tok.len() {
+                let ch: u8 = tok.byte(j)
+                if ch == 'f' {
+                    force = true
+                } else if ch == 'q' {
+                    quiet = true
+                } else if ch == 'h' {
+                    return .PrintStdout { text: help_pull(false), code: 0u8 }
+                }
+            }
+            i += 1u64
+        } else {
+            // Unrecognized option or positional starts trailing_var_arg capture verbatim.
+            for k in i..args.len() {
+                trailing.push(clone_bytes(args[k]))
+            }
+            break
+        }
+    }
+    if cont && abort {
+        return conflict_err("--continue", "--abort", usage)
+    }
+    if ff_only && no_ff {
+        return conflict_err("--ff-only", "--no-ff", usage)
+    }
+    if ff_only && rebase {
+        return conflict_err("--ff-only", "--rebase", usage)
+    }
+    if rebase && no_rebase {
+        return conflict_err("--rebase", "--no-rebase", usage)
+    }
+    if ff && no_ff {
+        return conflict_err("--ff", "--no-ff", usage)
+    }
+    make_run(
+        globals,
+        quiet,
+        .Pull {
+            cont,
+            abort,
+            force,
+            ff_only,
+            rebase,
+            no_rebase,
+            ff,
+            no_ff,
+            quiet,
+            args: trailing,
+        },
+    )
+}
+
+priv fn parse_list(args: [std.bytes.Bytes], globals: GlobalOpts) -> ParseOutcome {
+    let usage: str = "overgit list [OPTIONS]"
+    let toks: Vec<str> = match decode_all_utf8(args, usage) {
+        .Ok(v) => v,
+        .Err(out) => return out,
+    }
+    let kind: Option<ListKind> = .None
+    let porcelain: bool = false
+    let quiet: bool = false
+    let i: u64 = 0u64
+    while i < toks.len() {
+        let tok: str = toks[i].clone()
+        if tok == "--help" {
+            return .PrintStdout { text: help_list(true), code: 0u8 }
+        }
+        if tok == "-h" {
+            return .PrintStdout { text: help_list(false), code: 0u8 }
+        }
+        if tok == "--porcelain" {
+            porcelain = true
+            i += 1u64
+            continue
+        }
+        if tok == "--quiet" {
+            quiet = true
+            i += 1u64
+            continue
+        }
+        if tok == "--kind" {
+            i += 1u64
+            if i >= toks.len() {
+                return missing_val_err("--kind <KIND>", usage)
+            }
+            let val: str = toks[i].clone()
+            let .Some(k) = parse_list_kind(val) else {
+                return usage_err(
+                    "invalid value '$val' for '--kind <KIND>'\n  [possible values: add, override, replace, delete, opaque, pattern]",
+                    usage,
+                )
+            }
+            kind = .Some(k)
+            i += 1u64
+            continue
+        }
+        if split_long_eq(tok) is .Some((k, v)) {
+            if k == "--kind" {
+                let .Some(parsed) = parse_list_kind(v) else {
+                    return usage_err(
+                        "invalid value '$v' for '--kind <KIND>'\n  [possible values: add, override, replace, delete, opaque, pattern]",
+                        usage,
+                    )
+                }
+                kind = .Some(parsed)
+                i += 1u64
+                continue
+            }
+            return usage_err("unexpected argument '$tok' found", usage)
+        }
+        if tok.starts_with("-") && !tok.starts_with("--") && tok.len() > 1u64 {
+            for j in 1u64..tok.len() {
+                let ch: u8 = tok.byte(j)
+                if ch == 'q' {
+                    quiet = true
+                } else if ch == 'h' {
+                    return .PrintStdout { text: help_list(false), code: 0u8 }
+                } else {
+                    return usage_err("unexpected argument '${short_flag_name(ch)}' found", usage)
+                }
+            }
+            i += 1u64
+            continue
+        }
+        return usage_err("unexpected argument '$tok' found", usage)
+    }
+    make_run(globals, quiet, .List { kind, porcelain, quiet })
+}
+
+priv fn parse_which(args: [std.bytes.Bytes], globals: GlobalOpts) -> ParseOutcome {
+    let usage: str = "overgit which [OPTIONS] <PATHS>..."
+    let toks: Vec<str> = match decode_all_utf8(args, usage) {
+        .Ok(v) => v,
+        .Err(out) => return out,
+    }
+    let porcelain: bool = false
+    let quiet: bool = false
+    let paths: Vec<str> = []
+    let after_dd: bool = false
+    for i in 0u64..toks.len() {
+        let tok: str = toks[i].clone()
+        if after_dd {
+            paths.push(move tok)
+            continue
+        }
+        if tok == "--" {
+            after_dd = true
+            continue
+        }
+        if tok == "--help" {
+            return .PrintStdout { text: help_which(true), code: 0u8 }
+        }
+        if tok == "-h" {
+            return .PrintStdout { text: help_which(false), code: 0u8 }
+        }
+        if tok == "--porcelain" {
+            porcelain = true
+        } else if tok == "--quiet" {
+            quiet = true
+        } else if tok.starts_with("--") {
+            return usage_err("unexpected argument '$tok' found", usage)
+        } else if tok.starts_with("-") && tok.len() > 1u64 {
+            for j in 1u64..tok.len() {
+                let ch: u8 = tok.byte(j)
+                if ch == 'q' {
+                    quiet = true
+                } else if ch == 'h' {
+                    return .PrintStdout { text: help_which(false), code: 0u8 }
+                } else {
+                    return usage_err("unexpected argument '${short_flag_name(ch)}' found", usage)
+                }
+            }
+        } else {
+            paths.push(move tok)
+        }
+    }
+    if paths.is_empty() {
+        return usage_err("the following required arguments were not provided:\n  <PATHS>...", usage)
+    }
+    make_run(globals, quiet, .Which { porcelain, quiet, paths })
+}
+
+priv fn parse_passthrough_diff(args: [std.bytes.Bytes], globals: GlobalOpts) -> ParseOutcome {
+    match parse_passthrough_args(args) {
+        .Help { long } => .PrintStdout { text: help_diff(long), code: 0u8 },
+        .Forwarded { args: forwarded } => make_run(globals, false, .Diff { args: forwarded }),
+    }
+}
+
+priv fn parse_passthrough_log(args: [std.bytes.Bytes], globals: GlobalOpts) -> ParseOutcome {
+    match parse_passthrough_args(args) {
+        .Help { long } => .PrintStdout { text: help_log(long), code: 0u8 },
+        .Forwarded { args: forwarded } => make_run(globals, false, .Log { args: forwarded }),
+    }
+}
+
+priv fn parse_passthrough_fetch(args: [std.bytes.Bytes], globals: GlobalOpts) -> ParseOutcome {
+    match parse_passthrough_args(args) {
+        .Help { long } => .PrintStdout { text: help_fetch(long), code: 0u8 },
+        .Forwarded { args: forwarded } => make_run(globals, false, .Fetch { args: forwarded }),
+    }
+}
+
+priv fn parse_attach(args: [std.bytes.Bytes], globals: GlobalOpts) -> ParseOutcome {
+    let usage: str = "overgit attach [OPTIONS]"
+    let toks: Vec<str> = match decode_all_utf8(args, usage) {
+        .Ok(v) => v,
+        .Err(out) => return out,
+    }
+    let dry_run: bool = false
+    let force: bool = false
+    let quiet: bool = false
+    for i in 0u64..toks.len() {
+        let tok: str = toks[i].clone()
+        if tok == "--help" {
+            return .PrintStdout { text: help_attach(true), code: 0u8 }
+        }
+        if tok == "-h" {
+            return .PrintStdout { text: help_attach(false), code: 0u8 }
+        }
+        if tok == "--dry-run" {
+            dry_run = true
+        } else if tok == "--force" {
+            force = true
+        } else if tok == "--quiet" {
+            quiet = true
+        } else if tok.starts_with("-") && !tok.starts_with("--") && tok.len() > 1u64 {
+            for j in 1u64..tok.len() {
+                let ch: u8 = tok.byte(j)
+                if ch == 'n' {
+                    dry_run = true
+                } else if ch == 'f' {
+                    force = true
+                } else if ch == 'q' {
+                    quiet = true
+                } else if ch == 'h' {
+                    return .PrintStdout { text: help_attach(false), code: 0u8 }
+                } else {
+                    return usage_err("unexpected argument '${short_flag_name(ch)}' found", usage)
+                }
+            }
+        } else {
+            return usage_err("unexpected argument '$tok' found", usage)
+        }
+    }
+    make_run(globals, quiet, .Attach { dry_run, force, quiet })
+}
+
+priv fn parse_detach(args: [std.bytes.Bytes], globals: GlobalOpts) -> ParseOutcome {
+    let usage: str = "overgit detach [OPTIONS]"
+    let toks: Vec<str> = match decode_all_utf8(args, usage) {
+        .Ok(v) => v,
+        .Err(out) => return out,
+    }
+    let force: bool = false
+    let quiet: bool = false
+    for i in 0u64..toks.len() {
+        let tok: str = toks[i].clone()
+        if tok == "--help" {
+            return .PrintStdout { text: help_detach(true), code: 0u8 }
+        }
+        if tok == "-h" {
+            return .PrintStdout { text: help_detach(false), code: 0u8 }
+        }
+        if tok == "--force" {
+            force = true
+        } else if tok == "--quiet" {
+            quiet = true
+        } else if tok.starts_with("-") && !tok.starts_with("--") && tok.len() > 1u64 {
+            for j in 1u64..tok.len() {
+                let ch: u8 = tok.byte(j)
+                if ch == 'f' {
+                    force = true
+                } else if ch == 'q' {
+                    quiet = true
+                } else if ch == 'h' {
+                    return .PrintStdout { text: help_detach(false), code: 0u8 }
+                } else {
+                    return usage_err("unexpected argument '${short_flag_name(ch)}' found", usage)
+                }
+            }
+        } else {
+            return usage_err("unexpected argument '$tok' found", usage)
+        }
+    }
+    make_run(globals, quiet, .Detach { force, quiet })
+}
+
+priv fn parse_doctor(args: [std.bytes.Bytes], globals: GlobalOpts) -> ParseOutcome {
+    let usage: str = "overgit doctor [OPTIONS]"
+    let toks: Vec<str> = match decode_all_utf8(args, usage) {
+        .Ok(v) => v,
+        .Err(out) => return out,
+    }
+    let fix: bool = false
+    let rebuild: bool = false
+    let porcelain: bool = false
+    let verbose: bool = false
+    let quiet: bool = false
+    for i in 0u64..toks.len() {
+        let tok: str = toks[i].clone()
+        if tok == "--help" {
+            return .PrintStdout { text: help_doctor(true), code: 0u8 }
+        }
+        if tok == "-h" {
+            return .PrintStdout { text: help_doctor(false), code: 0u8 }
+        }
+        if tok == "--fix" {
+            fix = true
+        } else if tok == "--rebuild" {
+            rebuild = true
+        } else if tok == "--porcelain" {
+            porcelain = true
+        } else if tok == "--verbose" {
+            verbose = true
+        } else if tok == "--quiet" {
+            quiet = true
+        } else if tok.starts_with("-") && !tok.starts_with("--") && tok.len() > 1u64 {
+            for j in 1u64..tok.len() {
+                let ch: u8 = tok.byte(j)
+                if ch == 'v' {
+                    verbose = true
+                } else if ch == 'q' {
+                    quiet = true
+                } else if ch == 'h' {
+                    return .PrintStdout { text: help_doctor(false), code: 0u8 }
+                } else {
+                    return usage_err("unexpected argument '${short_flag_name(ch)}' found", usage)
+                }
+            }
+        } else {
+            return usage_err("unexpected argument '$tok' found", usage)
+        }
+    }
+    if rebuild && !fix {
+        return usage_err(
+            "the following required arguments were not provided:\n  --fix",
+            usage,
+        )
+    }
+    if verbose && porcelain {
+        return conflict_err("--verbose", "--porcelain", usage)
+    }
+    make_run(globals, quiet, .Doctor { fix, rebuild, porcelain, verbose, quiet })
+}
+
+priv fn parse_worktree(args: [std.bytes.Bytes], globals: GlobalOpts) -> ParseOutcome {
+    let usage: str = "overgit worktree <COMMAND>"
+    let toks: Vec<str> = match decode_all_utf8(args, usage) {
+        .Ok(v) => v,
+        .Err(out) => return out,
+    }
+    if toks.is_empty() {
+        return .PrintStderr { text: help_worktree(false), code: 2u8 }
+    }
+    let first: str = toks[0u64].clone()
+    if first == "--help" {
+        return .PrintStdout { text: help_worktree(true), code: 0u8 }
+    }
+    if first == "-h" {
+        return .PrintStdout { text: help_worktree(false), code: 0u8 }
+    }
+    if first == "help" {
+        if toks.len() == 1u64 {
+            return .PrintStdout { text: help_worktree(true), code: 0u8 }
+        }
+        let target: str = toks[1u64].clone()
+        match worktree_sub_help(target, true) {
+            .Some(text) => return .PrintStdout { text, code: 0u8 },
+            .None => return usage_err("unrecognized subcommand '$target'", usage),
+        }
+    }
+    let rest: [str] = toks.view_of()[1u64..toks.len()]
+    if first == "add" {
+        parse_worktree_add(rest, globals)
+    } else if first == "list" {
+        parse_worktree_list(rest, globals)
+    } else if first == "remove" {
+        parse_worktree_remove(rest, globals)
+    } else if first == "prune" {
+        parse_worktree_prune(rest, globals)
+    } else {
+        usage_err("unrecognized subcommand '$first'", usage)
+    }
+}
+
+priv fn parse_worktree_add(toks: [str], globals: GlobalOpts) -> ParseOutcome {
+    let usage: str = "overgit worktree add [OPTIONS] <PATH> [COMMIT]"
+    let branch: Option<str> = .None
+    let overlay_branch: Option<str> = .None
+    let positionals: Vec<str> = []
+    let after_dd: bool = false
+    let i: u64 = 0u64
+    while i < toks.len() {
+        let tok: str = toks[i].clone()
+        if after_dd {
+            positionals.push(move tok)
+            i += 1u64
+            continue
+        }
+        if tok == "--" {
+            after_dd = true
+            i += 1u64
+            continue
+        }
+        if tok == "--help" {
+            return .PrintStdout { text: help_worktree_add(true), code: 0u8 }
+        }
+        if tok == "-h" {
+            return .PrintStdout { text: help_worktree_add(false), code: 0u8 }
+        }
+        if tok == "--branch" {
+            i += 1u64
+            if i >= toks.len() {
+                return missing_val_err("--branch <BRANCH>", usage)
+            }
+            branch = .Some(toks[i].clone())
+            i += 1u64
+            continue
+        }
+        if tok == "--overlay-branch" {
+            i += 1u64
+            if i >= toks.len() {
+                return missing_val_err("--overlay-branch <OVERLAY_BRANCH>", usage)
+            }
+            overlay_branch = .Some(toks[i].clone())
+            i += 1u64
+            continue
+        }
+        if split_long_eq(tok) is .Some((k, v)) {
+            if k == "--branch" {
+                branch = .Some(move v)
+                i += 1u64
+                continue
+            }
+            if k == "--overlay-branch" {
+                overlay_branch = .Some(move v)
+                i += 1u64
+                continue
+            }
+            return usage_err("unexpected argument '$tok' found", usage)
+        }
+        if tok.starts_with("--") {
+            return usage_err("unexpected argument '$tok' found", usage)
+        }
+        if tok.starts_with("-") && tok.len() > 1u64 {
+            let j: u64 = 1u64
+            while j < tok.len() {
+                let ch: u8 = tok.byte(j)
+                if ch == 'h' {
+                    return .PrintStdout { text: help_worktree_add(false), code: 0u8 }
+                } else if ch == 'b' {
+                    if j + 1u64 < tok.len() {
+                        let rest: view str = tok[(j + 1u64)..tok.len()]
+                        branch = .Some(rest.to_owned())
+                        j = tok.len()
+                    } else {
+                        i += 1u64
+                        if i >= toks.len() {
+                            return missing_val_err("--branch <BRANCH>", usage)
+                        }
+                        branch = .Some(toks[i].clone())
+                        j = tok.len()
+                    }
+                } else {
+                    return usage_err("unexpected argument '${short_flag_name(ch)}' found", usage)
+                }
+            }
+            i += 1u64
+            continue
+        }
+        positionals.push(move tok)
+        i += 1u64
+    }
+    if positionals.is_empty() {
+        return usage_err("the following required arguments were not provided:\n  <PATH>", usage)
+    }
+    if positionals.len() > 2u64 {
+        return usage_err("unexpected argument '${positionals[2u64]}' found", usage)
+    }
+    let path: str = positionals[0u64].clone()
+    let commit: Option<str> = if positionals.len() == 2u64 {
+        .Some(positionals[1u64].clone())
+    } else {
+        .None
+    }
+    make_run(globals, false, .Worktree { action: .Add { path, commit, branch, overlay_branch } })
+}
+
+priv fn parse_worktree_list(toks: [str], globals: GlobalOpts) -> ParseOutcome {
+    let usage: str = "overgit worktree list"
+    for i in 0u64..toks.len() {
+        let tok: str = toks[i].clone()
+        if tok == "--help" {
+            return .PrintStdout { text: help_worktree_list(true), code: 0u8 }
+        }
+        if tok == "-h" {
+            return .PrintStdout { text: help_worktree_list(false), code: 0u8 }
+        }
+        return usage_err("unexpected argument '$tok' found", usage)
+    }
+    make_run(globals, false, .Worktree { action: .List })
+}
+
+priv fn parse_worktree_remove(toks: [str], globals: GlobalOpts) -> ParseOutcome {
+    let usage: str = "overgit worktree remove [OPTIONS] <PATH>"
+    let force: bool = false
+    let positionals: Vec<str> = []
+    let after_dd: bool = false
+    for i in 0u64..toks.len() {
+        let tok: str = toks[i].clone()
+        if after_dd {
+            positionals.push(move tok)
+            continue
+        }
+        if tok == "--" {
+            after_dd = true
+            continue
+        }
+        if tok == "--help" {
+            return .PrintStdout { text: help_worktree_remove(true), code: 0u8 }
+        }
+        if tok == "-h" {
+            return .PrintStdout { text: help_worktree_remove(false), code: 0u8 }
+        }
+        if tok == "--force" {
+            force = true
+        } else if tok.starts_with("--") {
+            return usage_err("unexpected argument '$tok' found", usage)
+        } else if tok.starts_with("-") && tok.len() > 1u64 {
+            for j in 1u64..tok.len() {
+                let ch: u8 = tok.byte(j)
+                if ch == 'f' {
+                    force = true
+                } else if ch == 'h' {
+                    return .PrintStdout { text: help_worktree_remove(false), code: 0u8 }
+                } else {
+                    return usage_err("unexpected argument '${short_flag_name(ch)}' found", usage)
+                }
+            }
+        } else {
+            positionals.push(move tok)
+        }
+    }
+    if positionals.is_empty() {
+        return usage_err("the following required arguments were not provided:\n  <PATH>", usage)
+    }
+    if positionals.len() > 1u64 {
+        return usage_err("unexpected argument '${positionals[1u64]}' found", usage)
+    }
+    make_run(globals, false, .Worktree { action: .Remove { path: positionals[0u64].clone(), force } })
+}
+
+priv fn parse_worktree_prune(toks: [str], globals: GlobalOpts) -> ParseOutcome {
+    let usage: str = "overgit worktree prune [OPTIONS]"
+    let dry_run: bool = false
+    for i in 0u64..toks.len() {
+        let tok: str = toks[i].clone()
+        if tok == "--help" {
+            return .PrintStdout { text: help_worktree_prune(true), code: 0u8 }
+        }
+        if tok == "-h" {
+            return .PrintStdout { text: help_worktree_prune(false), code: 0u8 }
+        }
+        if tok == "--dry-run" {
+            dry_run = true
+        } else if tok.starts_with("-") && !tok.starts_with("--") && tok.len() > 1u64 {
+            for j in 1u64..tok.len() {
+                let ch: u8 = tok.byte(j)
+                if ch == 'n' {
+                    dry_run = true
+                } else if ch == 'h' {
+                    return .PrintStdout { text: help_worktree_prune(false), code: 0u8 }
+                } else {
+                    return usage_err("unexpected argument '${short_flag_name(ch)}' found", usage)
+                }
+            }
+        } else {
+            return usage_err("unexpected argument '$tok' found", usage)
+        }
+    }
+    make_run(globals, false, .Worktree { action: .Prune { dry_run } })
+}
+
+priv fn parse_hooks(args: [std.bytes.Bytes], globals: GlobalOpts) -> ParseOutcome {
+    let usage: str = "overgit hooks <COMMAND>"
+    let toks: Vec<str> = match decode_all_utf8(args, usage) {
+        .Ok(v) => v,
+        .Err(out) => return out,
+    }
+    if toks.is_empty() {
+        return .PrintStderr { text: help_hooks(false), code: 2u8 }
+    }
+    let first: str = toks[0u64].clone()
+    if first == "--help" {
+        return .PrintStdout { text: help_hooks(true), code: 0u8 }
+    }
+    if first == "-h" {
+        return .PrintStdout { text: help_hooks(false), code: 0u8 }
+    }
+    if first == "help" {
+        if toks.len() == 1u64 {
+            return .PrintStdout { text: help_hooks(true), code: 0u8 }
+        }
+        let target: str = toks[1u64].clone()
+        match hooks_sub_help(target, true) {
+            .Some(text) => return .PrintStdout { text, code: 0u8 },
+            .None => return usage_err("unrecognized subcommand '$target'", usage),
+        }
+    }
+    let rest: [str] = toks.view_of()[1u64..toks.len()]
+    if first == "install" {
+        for i in 0u64..rest.len() {
+            if rest[i] == "--help" {
+                return .PrintStdout { text: help_hooks_install(true), code: 0u8 }
+            }
+            if rest[i] == "-h" {
+                return .PrintStdout { text: help_hooks_install(false), code: 0u8 }
+            }
+            return usage_err("unexpected argument '${rest[i]}' found", "overgit hooks install")
+        }
+        make_run(globals, false, .Hooks { action: .Install })
+    } else if first == "uninstall" {
+        for i in 0u64..rest.len() {
+            if rest[i] == "--help" {
+                return .PrintStdout { text: help_hooks_uninstall(true), code: 0u8 }
+            }
+            if rest[i] == "-h" {
+                return .PrintStdout { text: help_hooks_uninstall(false), code: 0u8 }
+            }
+            return usage_err("unexpected argument '${rest[i]}' found", "overgit hooks uninstall")
+        }
+        make_run(globals, false, .Hooks { action: .Uninstall })
+    } else {
+        usage_err("unrecognized subcommand '$first'", usage)
+    }
+}
+
+priv fn parse_passthrough_git(args: [std.bytes.Bytes], globals: GlobalOpts) -> ParseOutcome {
+    match parse_passthrough_args(args) {
+        .Help { long } => .PrintStdout { text: help_git(long), code: 0u8 },
+        .Forwarded { args: forwarded } => {
+            if forwarded.is_empty() {
+                return usage_err(
+                    "the following required arguments were not provided:\n  <ARGS>...",
+                    "overgit git <ARGS>...",
+                )
+            }
+            make_run(globals, false, .Git { args: forwarded })
+        },
+    }
+}
+
+priv fn parse_update(args: [std.bytes.Bytes], globals: GlobalOpts) -> ParseOutcome {
+    let usage: str = "overgit update [OPTIONS]"
+    let toks: Vec<str> = match decode_all_utf8(args, usage) {
+        .Ok(v) => v,
+        .Err(out) => return out,
+    }
+    let check: bool = false
+    let channel: Option<overgit.update.Channel> = .None
+    let force: bool = false
+    let i: u64 = 0u64
+    while i < toks.len() {
+        let tok: str = toks[i].clone()
+        if tok == "--help" {
+            return .PrintStdout { text: help_update(true), code: 0u8 }
+        }
+        if tok == "-h" {
+            return .PrintStdout { text: help_update(false), code: 0u8 }
+        }
+        if tok == "--check" {
+            check = true
+            i += 1u64
+            continue
+        }
+        if tok == "--force" {
+            force = true
+            i += 1u64
+            continue
+        }
+        if tok == "--channel" {
+            i += 1u64
+            if i >= toks.len() {
+                return missing_val_err("--channel <CHANNEL>", usage)
+            }
+            let val: str = toks[i].clone()
+            let .Some(ch) = overgit.update.Channel.parse(val) else {
+                return usage_err(
+                    "invalid value '$val' for '--channel <CHANNEL>'\n  [possible values: main]",
+                    usage,
+                )
+            }
+            channel = .Some(ch)
+            i += 1u64
+            continue
+        }
+        if split_long_eq(tok) is .Some((k, v)) {
+            if k == "--channel" {
+                let .Some(ch) = overgit.update.Channel.parse(v) else {
+                    return usage_err(
+                        "invalid value '$v' for '--channel <CHANNEL>'\n  [possible values: main]",
+                        usage,
+                    )
+                }
+                channel = .Some(ch)
+                i += 1u64
+                continue
+            }
+            return usage_err("unexpected argument '$tok' found", usage)
+        }
+        if tok.starts_with("-") && !tok.starts_with("--") && tok.len() > 1u64 {
+            for j in 1u64..tok.len() {
+                let ch: u8 = tok.byte(j)
+                if ch == 'f' {
+                    force = true
+                } else if ch == 'h' {
+                    return .PrintStdout { text: help_update(false), code: 0u8 }
+                } else {
+                    return usage_err("unexpected argument '${short_flag_name(ch)}' found", usage)
+                }
+            }
+            i += 1u64
+            continue
+        }
+        return usage_err("unexpected argument '$tok' found", usage)
+    }
+    if force && check {
+        return conflict_err("--force", "--check", usage)
+    }
+    make_run(globals, false, .Update { check, channel, force })
+}
+
+// ============================================================================
+// Help text rendering (matching `src/main.rs` and `tests/suite/help.rs`)
+// ============================================================================
+
+priv fn subcommand_help(sub: str, long: bool) -> Option<str> {
+    if sub == "init" {
+        .Some(help_init(long))
+    } else if sub == "clone" {
+        .Some(help_clone(long))
+    } else if sub == "status" {
+        .Some(help_status(long))
+    } else if sub == "add" {
+        .Some(help_add(long))
+    } else if sub == "rm" {
+        .Some(help_rm(long))
+    } else if sub == "untrack" {
+        .Some(help_untrack(long))
+    } else if sub == "commit" {
+        .Some(help_commit(long))
+    } else if sub == "base" {
+        .Some(help_base(long))
+    } else if sub == "sync" {
+        .Some(help_sync(long))
+    } else if sub == "resolve" {
+        .Some(help_resolve(long))
+    } else if sub == "push" {
+        .Some(help_push(long))
+    } else if sub == "pull" {
+        .Some(help_pull(long))
+    } else if sub == "list" {
+        .Some(help_list(long))
+    } else if sub == "which" || sub == "inspect" {
+        .Some(help_which(long))
+    } else if sub == "diff" {
+        .Some(help_diff(long))
+    } else if sub == "log" {
+        .Some(help_log(long))
+    } else if sub == "fetch" {
+        .Some(help_fetch(long))
+    } else if sub == "attach" {
+        .Some(help_attach(long))
+    } else if sub == "detach" {
+        .Some(help_detach(long))
+    } else if sub == "doctor" {
+        .Some(help_doctor(long))
+    } else if sub == "worktree" {
+        .Some(help_worktree(long))
+    } else if sub == "hooks" {
+        .Some(help_hooks(long))
+    } else if sub == "git" {
+        .Some(help_git(long))
+    } else if sub == "update" {
+        .Some(help_update(long))
+    } else {
+        .None
+    }
+}
+
+priv fn worktree_sub_help(sub: str, long: bool) -> Option<str> {
+    if sub == "add" {
+        .Some(help_worktree_add(long))
+    } else if sub == "list" {
+        .Some(help_worktree_list(long))
+    } else if sub == "remove" {
+        .Some(help_worktree_remove(long))
+    } else if sub == "prune" {
+        .Some(help_worktree_prune(long))
+    } else {
+        .None
+    }
+}
+
+priv fn hooks_sub_help(sub: str, long: bool) -> Option<str> {
+    if sub == "install" {
+        .Some(help_hooks_install(long))
+    } else if sub == "uninstall" {
+        .Some(help_hooks_uninstall(long))
+    } else {
+        .None
+    }
+}
+
+priv fn push_root_subcommands(mut out: str) {
+    out.push("Everyday commands:\n")
+    out.push("  init     Create an empty overlay in the current base repository\n")
+    out.push("  clone    Clone an overlay, optionally cloning its base first\n")
+    out.push("  status   Show both repositories and local overlay health; porcelain is JSON\n")
+    out.push("  add      Own files or recursive directories and stage their content\n")
+    out.push("  rm       Hide base files, make directories opaque, add pattern masks, or remove additions\n")
+    out.push("  untrack  Return paths or pattern masks to the base repository\n")
+    out.push("  commit   Record current owned content; missing files retain their saved content\n")
+    out.push("  base     Run Git against the base, detaching, reattaching, and syncing automatically\n")
+    out.push("  sync     Three-way merge current base revisions into the overlay\n")
+    out.push("  resolve  Resolve sync conflicts or choose an ownership decision\n")
+    out.push("  push     Push the overlay using Git options\n")
+    out.push("  pull     Fetch and integrate overlay changes directly into the working tree\n")
+    out.push("  help     Print this message or the help of the given subcommand(s)\n\n")
+    out.push("Inspection & plumbing:\n")
+    out.push("  list      List paths and rules owned by the overlay\n")
+    out.push("  which     Report ownership; exit 1 if any path is outside the overlay [aliases: inspect]\n")
+    out.push("  diff      Show an overlay diff using Git options\n")
+    out.push("  log       Show overlay history using Git options\n")
+    out.push("  fetch     Fetch the overlay using Git options\n")
+    out.push("  attach    Restore saved overlay files and local Git state onto disk\n")
+    out.push("  detach    Save current overlay content and restore pristine base files\n")
+    out.push("  doctor    Diagnose local state; fix repairs safe drift while retaining normal edits\n")
+    out.push("  worktree  Manage paired linked worktrees for the base and overlay\n")
+    out.push("  hooks     Manage opt-in base hooks that reapply the overlay\n")
+    out.push("  git       Run arbitrary Git against the overlay, bypassing overgit safeguards\n")
+    out.push("  update    Update overgit to the latest build on the configured update channel\n\n")
+}
+
+priv fn root_help_long() -> str {
+    let out: str = ""
+    out.push("An independent Git overlay in a shared working tree\n\n")
+    out.push("Setup & track:\n")
+    out.push("  overgit init | clone    Create or install an overlay in a Git worktree\n")
+    out.push("  overgit add | rm        Own, override, or hide files, dirs, and patterns\n")
+    out.push("  overgit untrack         Return paths or patterns to the base repository\n")
+    out.push("  overgit commit -m <msg> Save overlay changes\n\n")
+    out.push("Update base repo:\n")
+    out.push("  overgit base pull       Detach, pull the base repo, reattach, and sync automatically\n")
+    out.push("  overgit sync            Three-way merge upstream base changes into owned files\n\n")
+    out.push("Re-mount vs merge:\n")
+    out.push("  attach only restores saved overlay files onto disk;\n")
+    out.push("  sync merges new upstream base changes into your owned files.\n\n")
+    out.push("Use overgit <command> --help for workflows and safety details.\n")
+    out.push("Exit codes: 0 success, 1 failure, 2 usage, 3 pending sync/pull, 4 attention needed.\n")
+    out.push("Git passthrough commands retain Git exit codes.\n\n")
+    out.push("Usage: overgit [OPTIONS] <COMMAND>\n\n")
+    push_root_subcommands(mut out)
+    out.push("Options:\n")
+    out.push("  -C <WORKING_DIRECTORY>\n")
+    out.push("          Run from this directory\n\n")
+    out.push("          [default: .]\n\n")
+    out.push("  -q, --quiet\n")
+    out.push("          Suppress progress and report output\n\n")
+    out.push("      --color <COLOR>\n")
+    out.push("          Colorize diagnostic output (auto, always, never)\n\n")
+    out.push("          [default: auto]\n")
+    out.push("          [possible values: auto, always, never]\n\n")
+    out.push("  -h, --help\n")
+    out.push("          Print help (see a summary with '-h')\n\n")
+    out.push("  -V, --version\n")
+    out.push("          Print version\n")
+    out
+}
+
+priv fn root_help_short() -> str {
+    let out: str = ""
+    out.push("An independent Git overlay in a shared working tree\n\n")
+    out.push("Usage: overgit [OPTIONS] <COMMAND>\n\n")
+    push_root_subcommands(mut out)
+    out.push("Options:\n")
+    out.push("  -C <WORKING_DIRECTORY>  Run from this directory [default: .]\n")
+    out.push("  -q, --quiet             Suppress progress and report output\n")
+    out.push("      --color <COLOR>     Colorize diagnostic output (auto, always, never) [default: auto] [possible values: auto, always, never]\n")
+    out.push("  -h, --help              Print help (see more with '--help')\n")
+    out.push("  -V, --version           Print version\n")
+    out
+}
+
+priv fn help_init(long: bool) -> str {
+    let out: str = "Create an empty overlay in the current base repository\n\n"
+    if long {
+        out.push("Run inside an existing base Git worktree. The overlay lives in .overgit with\n")
+        out.push("Git metadata at .overgit/gitdir and is excluded from base Git.\n\n")
+        out.push("Example:\n")
+        out.push("  overgit init --remote <overlay-url>\n")
+        out.push("  overgit add config.toml personal.sh\n")
+        out.push("  overgit commit -m \"personal setup\"\n")
+        out.push("  overgit push -u origin main\n\n")
+        out.push("Overrides and single-file whiteouts include original base contents in overlay\n")
+        out.push("history; share only with permitted recipients. Keep important commits pushed:\n")
+        out.push("raw git clean -xfd/-Xfd and raw git stash -a/--all can delete .overgit.\n")
+        out.push("Use overgit base clean or overgit base stash -u instead.\n\n")
+    }
+    out.push("Usage: overgit init [OPTIONS]\n\n")
+    out.push("Options:\n")
+    out.push("      --remote <REMOTE>  Set the overlay origin URL\n")
+    out.push("      --branch <BRANCH>  Initial overlay branch [default: main]\n")
+    out.push("  -q, --quiet            Suppress progress and report output\n")
+    out.push("  -h, --help             Print help\n")
+    out
+}
+
+priv fn help_clone(long: bool) -> str {
+    let out: str = "Clone an overlay, optionally cloning its base first\n\n"
+    if long {
+        out.push("With --base, clone the base into DIRECTORY before installing the overlay.\n")
+        out.push("Without --base, run inside an existing base worktree. Repeating the same\n")
+        out.push("overlay remote and branch is safe.\n\n")
+        out.push("Examples:\n")
+        out.push("  overgit clone <overlay-url> --base <base-url> project\n")
+        out.push("  overgit clone <overlay-url>\n\n")
+    }
+    out.push("Usage: overgit clone [OPTIONS] <URL> [DIRECTORY]\n\n")
+    out.push("Arguments:\n")
+    out.push("  <URL>        Overlay repository URL\n")
+    out.push("  [DIRECTORY]  Destination for a newly cloned base\n\n")
+    out.push("Options:\n")
+    out.push("      --base <BASE>      Clone this base repository first\n")
+    out.push("      --branch <BRANCH>  Select the overlay branch\n")
+    out.push("  -q, --quiet            Suppress progress and report output\n")
+    out.push("  -h, --help             Print help\n")
+    out
+}
+
+priv fn help_status(_long: bool) -> str {
+    let out: str = "Show both repositories and local overlay health; porcelain is JSON\n\n"
+    out.push("Usage: overgit status [OPTIONS]\n\n")
+    out.push("Options:\n")
+    out.push("  -s, --short      Omit branch and summary lines\n")
+    out.push("      --all        Include unchanged owned paths, opaque dirs, and patterns\n")
+    out.push("      --porcelain  Emit versioned JSON for both repositories and diagnostics\n")
+    out.push("  -q, --quiet      Suppress report output\n")
+    out.push("  -h, --help       Print help\n")
+    out
+}
+
+priv fn help_add(long: bool) -> str {
+    let out: str = "Own files or recursive directories and stage their content\n\n"
+    if long {
+        out.push("Calling add on an already-owned path restages current working content\n")
+        out.push("idempotently. Base-tracked files default to override (three-way merged on sync),\n")
+        out.push("and untracked files become additions.\n\n")
+        out.push("Adding over a whiteout, inside an opaque directory, or matching a delete pattern\n")
+        out.push("records replace (ours-only, ignoring upstream changes on sync). Pass --replace\n")
+        out.push("or --override to choose or switch ownership mode explicitly.\n\n")
+    }
+    out.push("Usage: overgit add [OPTIONS] <PATHS>...\n\n")
+    out.push("Arguments:\n")
+    out.push("  <PATHS>...\n\n")
+    out.push("Options:\n")
+    out.push("  -f, --force     Accepted for compatibility (add is idempotent by default)\n")
+    out.push("      --replace   Own base-tracked files as full replacements that ignore upstream changes on sync\n")
+    out.push("      --override  Own base-tracked files as overrides that three-way merge upstream changes on sync\n")
+    out.push("  -q, --quiet     Suppress progress output\n")
+    out.push("  -h, --help      Print help\n")
+    out
+}
+
+priv fn help_rm(long: bool) -> str {
+    let out: str = "Hide base files, make directories opaque, add pattern masks, or remove additions\n\n"
+    if long {
+        out.push("A base file becomes a whiteout. Removing a directory makes it opaque. --pattern\n")
+        out.push("records a gitignore-style glob rule (e.g. SPEC.md or docs/**). Refuses to delete\n")
+        out.push("uncommitted working changes unless --force is given.\n\n")
+        out.push("Examples:\n")
+        out.push("  overgit rm .agents && overgit add .agents\n")
+        out.push("  overgit rm --pattern SPEC.md\n")
+        out.push("  overgit untrack .agents\n\n")
+    }
+    out.push("Usage: overgit rm [OPTIONS] [PATHS]...\n\n")
+    out.push("Arguments:\n")
+    out.push("  [PATHS]...\n\n")
+    out.push("Options:\n")
+    out.push("  -f, --force              Remove uncommitted changes or directory obstructions directly\n")
+    out.push("  -p, --pattern <PATTERN>  Hide tracked base files matching a gitignore-style glob pattern\n")
+    out.push("  -q, --quiet              Suppress progress output\n")
+    out.push("  -h, --help               Print help\n")
+    out
+}
+
+priv fn help_untrack(long: bool) -> str {
+    let out: str = "Return paths or pattern masks to the base repository\n\n"
+    if long {
+        out.push("Relinquishes ownership and restores base content. Overlay additions are removed\n")
+        out.push("unless --keep-file is given. Refuses to overwrite uncommitted changes unless\n")
+        out.push("--force is given.\n\n")
+        out.push("Examples:\n")
+        out.push("  overgit untrack config.toml\n")
+        out.push("  overgit untrack .agents\n")
+        out.push("  overgit untrack --pattern SPEC.md\n\n")
+    }
+    out.push("Usage: overgit untrack [OPTIONS] [PATHS]...\n\n")
+    out.push("Arguments:\n")
+    out.push("  [PATHS]...\n\n")
+    out.push("Options:\n")
+    out.push("  -f, --force              Overwrite uncommitted changes or directory obstructions directly\n")
+    out.push("      --all                Relinquish all overlay ownership\n")
+    out.push("      --keep-file          Keep overlay additions in the working tree unless a mask hides the base file\n")
+    out.push("  -p, --pattern <PATTERN>  Remove a pattern rule and restore matching base files\n")
+    out.push("  -q, --quiet              Suppress progress output\n")
+    out.push("  -h, --help               Print help\n")
+    out
+}
+
+priv fn help_commit(long: bool) -> str {
+    let out: str = "Record current owned content; missing files retain their saved content\n\n"
+    if long {
+        out.push("Stages current existing owned files before committing unless --no-all is given.\n")
+        out.push("Without -m, Git opens its configured editor. Finish pending sync before\n")
+        out.push("committing.\n\n")
+    }
+    out.push("Usage: overgit commit [OPTIONS]\n\n")
+    out.push("Options:\n")
+    out.push("  -m, --message <MESSAGE>  Commit message; omit to open the Git editor\n")
+    out.push("      --amend              Replace the last overlay commit\n")
+    out.push("      --no-all             Commit the existing index without staging working files\n")
+    out.push("  -q, --quiet              Suppress commit summary output\n")
+    out.push("  -h, --help               Print help\n")
+    out
+}
+
+priv fn help_base(long: bool) -> str {
+    let out: str = if long {
+        "Run Git against the base repository\n\n"
+    } else {
+        "Run Git against the base, detaching, reattaching, and syncing automatically\n\n"
+    }
+    if long {
+        out.push("Detaches for worktree-updating commands (pull, merge, rebase, checkout, switch,\n")
+        out.push("reset, cherry-pick, revert, stash, restore, bisect, am, apply, clean, mv, rm)\n")
+        out.push("and reattaches automatically when Git is idle. Integration commands (pull,\n")
+        out.push("merge, rebase, cherry-pick, revert, am) also auto-sync owned files after\n")
+        out.push("reattaching, preserving base Git stdout and exiting 3 on sync conflicts.\n\n")
+        out.push("  overgit base pull\n")
+        out.push("  overgit base rebase --continue\n")
+        out.push("  overgit base -- --help\n\n")
+        out.push("overgit base clean protects .overgit with a single -f and refuses -ff;\n")
+        out.push("overgit base stash refuses -a/--all (use overgit base stash -u).\n")
+        out.push("Raw git clean -xfd/-Xfd and raw git stash -a/--all can delete .overgit.\n\n")
+    }
+    out.push("Usage: overgit base [GIT_ARGS]...\n\n")
+    out.push("Arguments:\n")
+    out.push("  [GIT_ARGS]...  Git options, subcommand and arguments\n\n")
+    out.push("Options:\n")
+    out.push("  -h, --help  Print help\n")
+    out
+}
+
+priv fn help_sync(long: bool) -> str {
+    let out: str = "Three-way merge current base revisions into the overlay\n\n"
+    if long {
+        out.push("After updating the base (overgit base pull auto-syncs; manual detach -> update\n")
+        out.push("-> attach needs sync), sync three-way merges new upstream base HEAD changes into\n")
+        out.push("owned files (unlike attach, which only restores saved overlay files). Replace\n")
+        out.push("entries ignore upstream edits.\n\n")
+        out.push("  overgit sync --dry-run\n")
+        out.push("  overgit sync\n")
+        out.push("  overgit resolve <path>            Accept edited conflict markers\n")
+        out.push("  overgit resolve --keep <path>     Keep your version\n")
+        out.push("  overgit resolve --replace <path>  Keep your version and ignore future upstream edits\n\n")
+        out.push("Exit 3 means pending decisions; --abort restores pre-sync state.\n\n")
+    }
+    out.push("Usage: overgit sync [OPTIONS]\n\n")
+    out.push("Options:\n")
+    out.push("  -n, --dry-run            Preview merge decisions without writing\n")
+    out.push("      --abort              Restore pre-sync state\n")
+    out.push("  -f, --force              Overwrite uncommitted changes on masked or whiteout paths\n")
+    out.push("      --only <ONLY>        Sync one file or opaque directory; repeat for multiple paths\n")
+    out.push("      --inspect <INSPECT>  Print JSON snapshots for a pending path decision\n")
+    out.push("      --style <STYLE>      Conflict marker style [default: merge] [possible values: merge, diff3, zdiff3]\n")
+    out.push("  -q, --quiet              Suppress progress output\n")
+    out.push("  -h, --help               Print help\n")
+    out
+}
+
+priv fn help_resolve(long: bool) -> str {
+    let out: str = "Resolve sync conflicts or choose an ownership decision\n\n"
+    if long {
+        out.push("Without a flag, accept edited text after removing conflict markers. --adopt\n")
+        out.push("merges a newly base-tracked addition; --keep turns an upstream-deleted override\n")
+        out.push("into an addition; --replace keeps overlay content and ignores future upstream\n")
+        out.push("edits; --drop and --take-upstream relinquish ownership. Sync completes\n")
+        out.push("automatically once the last pending path is resolved. Exit 3 means other\n")
+        out.push("decisions remain pending.\n\n")
+    }
+    out.push("Usage: overgit resolve [OPTIONS] <PATHS>...\n\n")
+    out.push("Arguments:\n")
+    out.push("  <PATHS>...\n\n")
+    out.push("Options:\n")
+    out.push("      --keep           Keep overlay content\n")
+    out.push("      --replace        Keep overlay content and switch ownership to replace\n")
+    out.push("      --drop           Relinquish ownership\n")
+    out.push("      --adopt          Merge an addition collision against an empty fork\n")
+    out.push("      --take-upstream  Relinquish ownership and take the base version\n")
+    out.push("  -f, --force          Accept edited content even if conflict markers remain\n")
+    out.push("  -q, --quiet          Suppress progress output\n")
+    out.push("  -h, --help           Print help\n")
+    out
+}
+
+priv fn help_push(long: bool) -> str {
+    let out: str = "Push the overlay using Git options\n\n"
+    if long {
+        out.push("Arguments are forwarded to git push. Use -- before Git arguments to forward\n")
+        out.push("help, for example overgit push -- --help. Git exit status is preserved.\n\n")
+        out.push("Overrides and whiteouts include original base snapshots in overlay history;\n")
+        out.push("push only to recipients permitted to read those files.\n\n")
+    }
+    out.push("Usage: overgit push [ARGS]...\n\n")
+    out.push("Arguments:\n")
+    out.push("  [ARGS]...\n\n")
+    out.push("Options:\n")
+    out.push("  -h, --help  Print help\n")
+    out
+}
+
+priv fn help_pull(long: bool) -> str {
+    let out: str = "Fetch and integrate overlay changes directly into the working tree\n\n"
+    if long {
+        out.push("Commit overlay changes first. Fetches into .overgit/gitdir and applies\n")
+        out.push("fast-forward, merge, or --rebase directly to the working tree while keeping\n")
+        out.push("base git status clean.\n\n")
+        out.push("On conflicts, exits 3 with conflict markers written directly in the working\n")
+        out.push("tree:\n")
+        out.push("  # Edit conflicted files\n")
+        out.push("  overgit pull --continue\n")
+        out.push("  overgit pull --abort\n\n")
+    }
+    out.push("Usage: overgit pull [OPTIONS] [ARGS]...\n\n")
+    out.push("Arguments:\n")
+    out.push("  [ARGS]...  Optional fetch flags, repository, and refspecs\n\n")
+    out.push("Options:\n")
+    out.push("      --continue   Finish a conflicted pull after resolving conflict markers\n")
+    out.push("      --abort      Abort a conflicted pull and restore pre-pull state\n")
+    out.push("  -f, --force      Overwrite uncommitted working changes or continue despite conflict markers\n")
+    out.push("      --ff-only    Refuse to merge unless fast-forward is possible\n")
+    out.push("      --rebase     Rebase local overlay commits onto upstream\n")
+    out.push("      --no-rebase  Merge upstream changes instead of rebasing\n")
+    out.push("      --ff         Allow fast-forward when possible\n")
+    out.push("      --no-ff      Create a merge commit even when fast-forward is possible\n")
+    out.push("  -q, --quiet      Suppress progress output\n")
+    out.push("  -h, --help       Print help\n")
+    out
+}
+
+priv fn help_list(_long: bool) -> str {
+    let out: str = "List paths and rules owned by the overlay\n\n"
+    out.push("Usage: overgit list [OPTIONS]\n\n")
+    out.push("Options:\n")
+    out.push("      --kind <KIND>  Filter by ownership kind [possible values: add, override, replace, delete, opaque, pattern]\n")
+    out.push("      --porcelain    Emit tab-separated, NUL-terminated records with the path last\n")
+    out.push("  -q, --quiet        Suppress output\n")
+    out.push("  -h, --help         Print help\n")
+    out
+}
+
+priv fn help_which(_long: bool) -> str {
+    let out: str = "Report ownership; exit 1 if any path is outside the overlay\n\n"
+    out.push("Usage: overgit which [OPTIONS] <PATHS>...\n\n")
+    out.push("Arguments:\n")
+    out.push("  <PATHS>...\n\n")
+    out.push("Options:\n")
+    out.push("      --porcelain  Emit tab-separated, NUL-terminated records with the path last\n")
+    out.push("  -q, --quiet      Suppress output\n")
+    out.push("  -h, --help       Print help\n")
+    out
+}
+
+priv fn help_diff(long: bool) -> str {
+    let out: str = "Show an overlay diff using Git options\n\n"
+    if long {
+        out.push("Arguments are forwarded to git diff against the overlay. Use -- before Git\n")
+        out.push("arguments to forward help, for example overgit diff -- --help. Git exit status\n")
+        out.push("is preserved.\n\n")
+    }
+    out.push("Usage: overgit diff [ARGS]...\n\n")
+    out.push("Arguments:\n")
+    out.push("  [ARGS]...\n\n")
+    out.push("Options:\n")
+    out.push("  -h, --help  Print help\n")
+    out
+}
+
+priv fn help_log(long: bool) -> str {
+    let out: str = "Show overlay history using Git options\n\n"
+    if long {
+        out.push("Arguments are forwarded to git log against the overlay. Use -- before Git\n")
+        out.push("arguments to forward help, for example overgit log -- --help. Git exit status\n")
+        out.push("is preserved.\n\n")
+    }
+    out.push("Usage: overgit log [ARGS]...\n\n")
+    out.push("Arguments:\n")
+    out.push("  [ARGS]...\n\n")
+    out.push("Options:\n")
+    out.push("  -h, --help  Print help\n")
+    out
+}
+
+priv fn help_fetch(long: bool) -> str {
+    let out: str = "Fetch the overlay using Git options\n\n"
+    if long {
+        out.push("Arguments are forwarded to git fetch against the overlay. Use -- before Git\n")
+        out.push("arguments to forward help, for example overgit fetch -- --help. Git exit status\n")
+        out.push("is preserved.\n\n")
+    }
+    out.push("Usage: overgit fetch [ARGS]...\n\n")
+    out.push("Arguments:\n")
+    out.push("  [ARGS]...\n\n")
+    out.push("Options:\n")
+    out.push("  -h, --help  Print help\n")
+    out
+}
+
+priv fn help_attach(long: bool) -> str {
+    let out: str = "Restore saved overlay files and local Git state onto disk\n\n"
+    if long {
+        out.push("Restores saved overlay files and local Git state onto disk (and hides masked\n")
+        out.push("base files) without merging upstream base changes. Use overgit sync to merge\n")
+        out.push("upstream changes into your owned files. Refuses to overwrite uncommitted edits\n")
+        out.push("unless --force is given; clean base files are overwritten automatically.\n\n")
+        out.push("Everyday base update:\n")
+        out.push("  overgit base pull\n\n")
+        out.push("Manual base update workflow:\n")
+        out.push("  overgit detach && git pull && overgit attach && overgit sync\n\n")
+        out.push("Raw git clean -xfd/-Xfd and raw git stash -a/--all can delete .overgit.\n")
+        out.push("Use overgit base clean or overgit base stash -u instead.\n\n")
+    }
+    out.push("Usage: overgit attach [OPTIONS]\n\n")
+    out.push("Options:\n")
+    out.push("  -n, --dry-run  Preview without writing; exit 4 if changes are needed\n")
+    out.push("  -f, --force    Overwrite uncommitted changes or directory obstructions directly\n")
+    out.push("  -q, --quiet    Suppress progress output\n")
+    out.push("  -h, --help     Print help\n")
+    out
+}
+
+priv fn help_detach(long: bool) -> str {
+    let out: str = "Save current overlay content and restore pristine base files\n\n"
+    if long {
+        out.push("Saves current overlay edits, then restores base index content so base Git can\n")
+        out.push("update normally. overgit base <cmd> handles detach, reattach, and sync\n")
+        out.push("automatically. Refuses to remove uncommitted whiteout files or directory\n")
+        out.push("obstructions unless --force is given.\n\n")
+    }
+    out.push("Usage: overgit detach [OPTIONS]\n\n")
+    out.push("Options:\n")
+    out.push("  -f, --force  Overwrite unexpected whiteout content and directory obstructions directly\n")
+    out.push("  -q, --quiet  Suppress progress output\n")
+    out.push("  -h, --help   Print help\n")
+    out
+}
+
+priv fn help_doctor(long: bool) -> str {
+    let out: str = "Diagnose local state; fix repairs safe drift while retaining normal edits\n\n"
+    if long {
+        out.push("Use doctor --fix after an interrupted mutation or to repair safe local drift.\n")
+        out.push("Safe repairs preserve ordinary local edits and refuse to clobber dirty files.\n")
+        out.push("--rebuild reconstructs lost ownership from overlay index files and resets\n")
+        out.push("unknown fork points against the current base. Warnings exit 4.\n\n")
+    }
+    out.push("Usage: overgit doctor [OPTIONS]\n\n")
+    out.push("Options:\n")
+    out.push("      --fix        Repair safe drift and roll back interrupted mutations\n")
+    out.push("      --rebuild    Infer lost ownership from overlay files and reset unknown fork points against the current base\n")
+    out.push("      --porcelain  Emit a JSON array of diagnostics with severity and repair hints\n")
+    out.push("  -v, --verbose    Expand truncated path lists and routine info summaries\n")
+    out.push("  -q, --quiet      Suppress report output\n")
+    out.push("  -h, --help       Print help\n")
+    out
+}
+
+priv fn help_worktree(long: bool) -> str {
+    let out: str = "Manage paired linked worktrees for the base and overlay\n\n"
+    if long {
+        out.push("Paired worktrees share Git history with independent branches. Use overgit\n")
+        out.push("worktree add to create paired worktrees.\n\n")
+    }
+    out.push("Usage: overgit worktree <COMMAND>\n\n")
+    out.push("Commands:\n")
+    out.push("  add     Create a paired base and overlay worktree\n")
+    out.push("  list    List paired worktrees\n")
+    out.push("  remove  Remove a paired worktree\n")
+    out.push("  prune   Prune stale unlocked overlay worktree entries\n")
+    out.push("  help    Print this message or the help of the given subcommand(s)\n\n")
+    out.push("Options:\n")
+    out.push("  -h, --help  Print help\n")
+    out
+}
+
+priv fn help_worktree_add(_long: bool) -> str {
+    let out: str = "Create a paired base and overlay worktree\n\n"
+    out.push("Usage: overgit worktree add [OPTIONS] <PATH> [COMMIT]\n\n")
+    out.push("Arguments:\n")
+    out.push("  <PATH>\n")
+    out.push("  [COMMIT]\n\n")
+    out.push("Options:\n")
+    out.push("  -b, --branch <BRANCH>                  Create this base branch\n")
+    out.push("      --overlay-branch <OVERLAY_BRANCH>  Defaults to the base branch, or directory name for detached HEAD\n")
+    out.push("  -h, --help                             Print help\n")
+    out
+}
+
+priv fn help_worktree_list(_long: bool) -> str {
+    let out: str = "List paired worktrees\n\n"
+    out.push("Usage: overgit worktree list\n\n")
+    out.push("Options:\n")
+    out.push("  -h, --help  Print help\n")
+    out
+}
+
+priv fn help_worktree_remove(_long: bool) -> str {
+    let out: str = "Remove a paired worktree\n\n"
+    out.push("Usage: overgit worktree remove [OPTIONS] <PATH>\n\n")
+    out.push("Arguments:\n")
+    out.push("  <PATH>\n\n")
+    out.push("Options:\n")
+    out.push("  -f, --force  Allow removal with dirty files or pending operations; uncommitted data can be lost\n")
+    out.push("  -h, --help   Print help\n")
+    out
+}
+
+priv fn help_worktree_prune(_long: bool) -> str {
+    let out: str = "Prune stale unlocked overlay worktree entries\n\n"
+    out.push("Usage: overgit worktree prune [OPTIONS]\n\n")
+    out.push("Options:\n")
+    out.push("  -n, --dry-run  Preview stale worktrees without pruning; exit 4 if any would be pruned\n")
+    out.push("  -h, --help     Print help\n")
+    out
+}
+
+priv fn help_hooks(long: bool) -> str {
+    let out: str = "Manage opt-in base hooks that reapply the overlay\n\n"
+    if long {
+        out.push("Opt-in hooks reapply the overlay after base checkout, merge, and rewrite,\n")
+        out.push("before existing shell hook code. Foreign-language hooks are skipped.\n\n")
+    }
+    out.push("Usage: overgit hooks <COMMAND>\n\n")
+    out.push("Commands:\n")
+    out.push("  install    Install managed blocks without replacing existing shell hook code\n")
+    out.push("  uninstall  Remove only overgit-managed blocks\n")
+    out.push("  help       Print this message or the help of the given subcommand(s)\n\n")
+    out.push("Options:\n")
+    out.push("  -h, --help  Print help\n")
+    out
+}
+
+priv fn help_hooks_install(_long: bool) -> str {
+    let out: str = "Install managed blocks without replacing existing shell hook code\n\n"
+    out.push("Usage: overgit hooks install\n\n")
+    out.push("Options:\n")
+    out.push("  -h, --help  Print help\n")
+    out
+}
+
+priv fn help_hooks_uninstall(_long: bool) -> str {
+    let out: str = "Remove only overgit-managed blocks\n\n"
+    out.push("Usage: overgit hooks uninstall\n\n")
+    out.push("Options:\n")
+    out.push("  -h, --help  Print help\n")
+    out
+}
+
+priv fn help_git(long: bool) -> str {
+    let out: str = "Run arbitrary Git against the overlay, bypassing overgit safeguards\n\n"
+    if long {
+        out.push("Runs Git directly against the overlay and can modify its manifest, index, and\n")
+        out.push("working files outside overgit safeguards. Exit status is preserved.\n\n")
+    }
+    out.push("Usage: overgit git <ARGS>...\n\n")
+    out.push("Arguments:\n")
+    out.push("  <ARGS>...\n\n")
+    out.push("Options:\n")
+    out.push("  -h, --help  Print help\n")
+    out
+}
+
+priv fn help_update(long: bool) -> str {
+    let out: str = "Update overgit to the latest build on the configured update channel\n\n"
+    if long {
+        out.push("Downloads the latest verified release archive from GitHub, checks its SHA-256\n")
+        out.push("checksum and reported version, and atomically replaces the running executable.\n\n")
+        out.push("Channels:\n")
+        out.push("  main    Latest builds from the main branch (default)\n\n")
+        out.push("Examples:\n")
+        out.push("  overgit update                  Install the latest build on the saved channel\n")
+        out.push("  overgit update --check          Check for updates without installing\n")
+        out.push("  overgit update --channel main   Select the main channel and update\n")
+        out.push("  overgit update --force          Reinstall even if already up to date\n\n")
+        out.push("Requires curl and tar.\n\n")
+    }
+    out.push("Usage: overgit update [OPTIONS]\n\n")
+    out.push("Options:\n")
+    out.push("      --check              Check for updates without installing or changing settings\n")
+    out.push("      --channel <CHANNEL>  Select the update channel (saved unless --check is set) [possible values: main]\n")
+    out.push("  -f, --force              Reinstall even if already up to date\n")
+    out.push("  -h, --help               Print help\n")
+    out
+}
+
+// ============================================================================
+// Unit tests (porting `src/main.rs` help_tests + `tests/suite/help.rs` checks)
+// ============================================================================
+
+priv fn bytes_vec_to_strs(vs: Vec<std.bytes.Bytes>) -> Vec<str> {
+    let out: Vec<str> = Vec.with_capacity(vs.len())
+    for i in 0u64..vs.len() {
+        out.push(vs[i].to_str() ?? "")
+    }
+    out
+}
+
+test "cli_git_arguments_keep_help_and_option_meanings" {
+    let base_out: ParseOutcome = parse_strings(["base", "-C", "dir", "pull", "--help"], "0.1.0")
+    assert(base_out is .Run { cli: ParsedCli { command: .Base { git_args }, .. } }
+        && bytes_vec_to_strs(git_args) == ["-C", "dir", "pull", "--help"])
+
+    let cmds: [str; 5] = ["diff", "log", "push", "fetch", "git"]
+    for c_idx in 0u64..cmds.len {
+        let cmd: str = cmds[c_idx].clone()
+        let r1: ParseOutcome = parse_strings([cmd.clone(), "--", "--help"], "0.1.0")
+        let got1: Vec<str> = match r1 {
+            .Run { cli: ParsedCli { command: .Diff { args }, .. } } => bytes_vec_to_strs(args),
+            .Run { cli: ParsedCli { command: .Log { args }, .. } } => bytes_vec_to_strs(args),
+            .Run { cli: ParsedCli { command: .Push { args }, .. } } => bytes_vec_to_strs(args),
+            .Run { cli: ParsedCli { command: .Fetch { args }, .. } } => bytes_vec_to_strs(args),
+            .Run { cli: ParsedCli { command: .Git { args }, .. } } => bytes_vec_to_strs(args),
+            _ => [],
+        }
+        assert(got1 == ["--help"])
+
+        let r2: ParseOutcome = parse_strings([cmd.clone(), "status", "--help"], "0.1.0")
+        let got2: Vec<str> = match r2 {
+            .Run { cli: ParsedCli { command: .Diff { args }, .. } } => bytes_vec_to_strs(args),
+            .Run { cli: ParsedCli { command: .Log { args }, .. } } => bytes_vec_to_strs(args),
+            .Run { cli: ParsedCli { command: .Push { args }, .. } } => bytes_vec_to_strs(args),
+            .Run { cli: ParsedCli { command: .Fetch { args }, .. } } => bytes_vec_to_strs(args),
+            .Run { cli: ParsedCli { command: .Git { args }, .. } } => bytes_vec_to_strs(args),
+            _ => [],
+        }
+        assert(got2 == ["status", "--help"])
+
+        let r3: ParseOutcome = parse_strings([cmd, "--quiet", "--help"], "0.1.0")
+        let got3: Vec<str> = match r3 {
+            .Run { cli: ParsedCli { command: .Diff { args }, .. } } => bytes_vec_to_strs(args),
+            .Run { cli: ParsedCli { command: .Log { args }, .. } } => bytes_vec_to_strs(args),
+            .Run { cli: ParsedCli { command: .Push { args }, .. } } => bytes_vec_to_strs(args),
+            .Run { cli: ParsedCli { command: .Fetch { args }, .. } } => bytes_vec_to_strs(args),
+            .Run { cli: ParsedCli { command: .Git { args }, .. } } => bytes_vec_to_strs(args),
+            _ => [],
+        }
+        assert(got3 == ["--quiet", "--help"])
+    }
+}
+
+test "cli_subcommand_quiet_and_passthrough_preservation" {
+    let commit: ParseOutcome = parse_strings(["commit", "-qm", "msg"], "0.1.0")
+    assert(commit is .Run {
+        cli: ParsedCli {
+            quiet: true,
+            command: .Commit { quiet: true, message: .Some("msg"), amend: false, no_all: false },
+            ..
+        }
+    })
+
+    let diff: ParseOutcome = parse_strings(["diff", "--quiet"], "0.1.0")
+    assert(diff is .Run {
+        cli: ParsedCli {
+            quiet: false,
+            command: .Diff { args },
+            ..
+        }
+    } && bytes_vec_to_strs(args) == ["--quiet"])
+
+    let push: ParseOutcome = parse_strings(["push", "-q"], "0.1.0")
+    assert(push is .Run {
+        cli: ParsedCli {
+            quiet: false,
+            command: .Push { args },
+            ..
+        }
+    } && bytes_vec_to_strs(args) == ["-q"])
+
+    // Non-UTF-8 bytes pass through untouched on passthrough commands
+    let raw_non_utf8: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw_non_utf8.push_str("raw-")
+    raw_non_utf8.push_byte(0xFFu8)
+    let raw_cmd: std.bytes.Bytes = std.bytes.Bytes.new()
+    raw_cmd.push_str("base")
+    let raw_args: Vec<std.bytes.Bytes> = []
+    raw_args.push(move raw_cmd)
+    raw_args.push(clone_bytes(raw_non_utf8))
+    let raw_out: ParseOutcome = parse_raw(raw_args.view_of(), "0.1.0")
+    assert(raw_out is .Run { cli: ParsedCli { command: .Base { git_args }, .. } }
+        && git_args.len() == 1u64
+        && git_args[0u64].len() == 5u64
+        && git_args[0u64].view_of()[4u64] == 0xFFu8)
+}
+
+test "cli_global_flags_and_which_alias" {
+    let out: ParseOutcome = parse_strings(["-C", "/repo", "-q", "--color=always", "inspect", "a.txt", "b.txt"], "0.1.0")
+    assert(out is .Run {
+        cli: ParsedCli {
+            dir: "/repo",
+            quiet: true,
+            color: .Always,
+            command: .Which { porcelain: false, quiet: false, paths },
+        }
+    } && paths == ["a.txt", "b.txt"])
+
+    let ver: ParseOutcome = parse_strings(["--version"], "0.1.0")
+    assert(ver is .PrintStdout { text: "overgit 0.1.0\n", code: 0u8 })
+
+    let ver_short: ParseOutcome = parse_strings(["-V"], "0.2.0")
+    assert(ver_short is .PrintStdout { text: "overgit 0.2.0\n", code: 0u8 })
+}
+
+test "cli_help_layout_and_safety_warnings" {
+    let root: ParseOutcome = parse_strings(["--help"], "0.1.0")
+    let root_text: str = match root {
+        .PrintStdout { text, code: 0u8 } => text,
+        _ => {
+            assert(false)
+            return
+        },
+    }
+    assert(root_text.contains("Usage:"))
+    assert(root_text.contains("Everyday commands:"))
+    assert(root_text.contains("Inspection & plumbing:"))
+    assert(root_text.contains("attach"))
+    assert(root_text.contains("untrack"))
+    assert(!root_text.contains("recovery"))
+    assert(!root_text.contains("[alias: attach]"))
+    assert(root_text.contains("overgit base pull"))
+    assert(root_text.contains("overgit sync"))
+    assert(root_text.contains("only restores saved overlay files"))
+    assert(root_text.contains("sync merges new upstream base changes"))
+
+    let safety_cmds: [str; 3] = ["init", "base", "attach"]
+    for i in 0u64..safety_cmds.len {
+        let out: ParseOutcome = parse_strings([safety_cmds[i].clone(), "--help"], "0.1.0")
+        let help: str = match out {
+            .PrintStdout { text, code: 0u8 } => text,
+            _ => {
+                assert(false)
+                return
+            },
+        }
+        assert(help.contains("Usage:"))
+        assert(help.contains("git clean -xfd/-Xfd"))
+        assert(help.contains("git stash -a/--all"))
+        assert(help.contains("overgit base clean"))
+        assert(help.contains("overgit base stash -u"))
+    }
+
+    let sync_out: ParseOutcome = parse_strings(["sync", "--help"], "0.1.0")
+    assert(sync_out is .PrintStdout { text, code: 0u8 }
+        && text.contains("three-way merges new upstream base HEAD changes")
+        && text.contains("unlike attach, which only restores saved overlay files"))
+
+    let all_sub_helps: [str; 24] = [
+        "init", "clone", "add", "rm", "untrack", "list", "which", "status",
+        "commit", "diff", "log", "push", "fetch", "pull", "git", "base",
+        "attach", "detach", "sync", "resolve", "doctor", "hooks", "worktree", "update",
+    ]
+    for i in 0u64..all_sub_helps.len {
+        let out: ParseOutcome = parse_strings([all_sub_helps[i].clone(), "--help"], "0.1.0")
+        assert(out is .PrintStdout { text, code: 0u8 } && text.contains("Usage:"))
+    }
+    assert(parse_strings(["hooks", "install", "--help"], "0.1.0") is .PrintStdout { text, code: 0u8 } && text.contains("Usage:"))
+    assert(parse_strings(["hooks", "uninstall", "--help"], "0.1.0") is .PrintStdout { text, code: 0u8 } && text.contains("Usage:"))
+    assert(parse_strings(["worktree", "add", "--help"], "0.1.0") is .PrintStdout { text, code: 0u8 } && text.contains("Usage:"))
+    assert(parse_strings(["worktree", "list", "--help"], "0.1.0") is .PrintStdout { text, code: 0u8 } && text.contains("Usage:"))
+    assert(parse_strings(["worktree", "remove", "--help"], "0.1.0") is .PrintStdout { text, code: 0u8 } && text.contains("Usage:"))
+    assert(parse_strings(["worktree", "prune", "--help"], "0.1.0") is .PrintStdout { text, code: 0u8 } && text.contains("Usage:"))
+}
+
+test "cli_usage_errors_conflicts_and_requires" {
+    // Removed subcommands exit 2 with "unrecognized subcommand"
+    let removed: [str; 3] = ["apply", "restore", "recovery"]
+    for i in 0u64..removed.len {
+        let out: ParseOutcome = parse_strings([removed[i].clone()], "0.1.0")
+        assert(out is .PrintStderr { text, code: 2u8 } && text.contains("unrecognized subcommand"))
+    }
+    // Unknown flag exits 2
+    assert(parse_strings(["sync", "--continue"], "0.1.0") is .PrintStderr { code: 2u8, .. })
+    // Conflicts exit 2
+    assert(parse_strings(["add", "--replace", "--override", "a.txt"], "0.1.0") is .PrintStderr { code: 2u8, .. })
+    assert(parse_strings(["update", "--check", "--force"], "0.1.0") is .PrintStderr { code: 2u8, .. })
+    assert(parse_strings(["update", "--channel", "nightly"], "0.1.0") is .PrintStderr { code: 2u8, .. })
+    assert(parse_strings(["status", "--short", "--porcelain"], "0.1.0") is .PrintStderr { code: 2u8, .. })
+    assert(parse_strings(["resolve", "--keep", "--drop", "a.txt"], "0.1.0") is .PrintStderr { code: 2u8, .. })
+    assert(parse_strings(["pull", "--continue", "--abort"], "0.1.0") is .PrintStderr { code: 2u8, .. })
+    assert(parse_strings(["pull", "--ff-only", "--rebase"], "0.1.0") is .PrintStderr { code: 2u8, .. })
+    assert(parse_strings(["untrack", "--all", "a.txt"], "0.1.0") is .PrintStderr { code: 2u8, .. })
+    // Requires exit 2
+    assert(parse_strings(["doctor", "--rebuild"], "0.1.0") is .PrintStderr { code: 2u8, .. })
+    assert(parse_strings(["doctor", "--fix", "--rebuild"], "0.1.0") is .Run { .. })
+    assert(parse_strings(["git"], "0.1.0") is .PrintStderr { code: 2u8, .. })
+    assert(parse_strings(["rm"], "0.1.0") is .PrintStderr { code: 2u8, .. })
+    assert(parse_strings(["rm", "-p", "*.tmp"], "0.1.0") is .Run { .. })
+    assert(parse_strings(["untrack"], "0.1.0") is .PrintStderr { code: 2u8, .. })
+    assert(parse_strings(["untrack", "--all"], "0.1.0") is .Run { .. })
+    assert(parse_strings(["--color", "bogus", "status"], "0.1.0") is .PrintStderr { code: 2u8, .. })
+    // Pull captures unknown trailing flags verbatim
+    let pull_out: ParseOutcome = parse_strings(["pull", "--rebase", "--tags", "origin", "main"], "0.1.0")
+    assert(pull_out is .Run {
+        cli: ParsedCli {
+            command: .Pull { rebase: true, args, .. },
+            ..
+        }
+    } && bytes_vec_to_strs(args) == ["--tags", "origin", "main"])
+}

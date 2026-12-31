@@ -1,0 +1,1035 @@
+namespace overgit.commit
+
+// Overlay commit driver (`commit` / `initialize`) and self-symlink `core.hooksPath`
+// bridge (`maybe_run_hook_bridge`) that validates every `reference-transaction`
+// prepared commit tree while preserving user Git hooks and exit codes.
+
+priv const HOOK: str = "reference-transaction"
+priv const ORIGINAL: str = "OVERGIT_COMMIT_ORIGINAL_HOOKS"
+priv const ROOT: str = "OVERGIT_COMMIT_WORKTREE"
+priv const BRIDGE: str = "OVERGIT_COMMIT_HOOK_BRIDGE"
+priv const CALLER_CONFIG: str = "OVERGIT_COMMIT_CALLER_CONFIG"
+priv const VALIDATED_TREE: str = "OVERGIT_VALIDATED_TREE"
+priv const EXPECTED_GIT_DIR: str = "OVERGIT_EXPECTED_GIT_DIR"
+
+priv fn is_ascii_hexdigit(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+priv fn is_non_zero_hex(bytes: [u8]) -> bool {
+    if bytes.is_empty() {
+        return false
+    }
+    let has_non_zero: bool = false
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        if !is_ascii_hexdigit(b) {
+            return false
+        }
+        if b != '0' {
+            has_non_zero = true
+        }
+    }
+    has_non_zero
+}
+
+priv fn bytes_contains(haystack: [u8], needle: [u8]) -> bool {
+    if needle.is_empty() {
+        return true
+    }
+    if haystack.len() < needle.len() {
+        return false
+    }
+    let limit: u64 = haystack.len() - needle.len() + 1u64
+    for i in 0u64..limit {
+        if haystack[i..(i + needle.len())] == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn strip_trailing_slash(path: str) -> str {
+    let end: u64 = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    let trimmed: view str = path[0u64..end]
+    trimmed.to_owned()
+}
+
+priv fn split_non_empty_lines(input: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= input.len() {
+        if i == input.len() || input[i] == '\n' {
+            if i > start {
+                let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(i - start)
+                b.push_bytes(input[start..i])
+                out.push(std.bytes.Bytes.into_vec(move b))
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Splits a reference-transaction record into `(old, new, name)` on the first two spaces
+/// (matching Rust `record.splitn(3, |c| *c == b' ')`).
+priv fn split_ref_record(record: [u8]) -> Option<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+    let first: Option<u64> = .None
+    let second: Option<u64> = .None
+    for i in 0u64..record.len() {
+        if record[i] == ' ' {
+            if first.is_none() {
+                first = .Some(i)
+            } else {
+                second = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(p1) = first else {
+        return .None
+    }
+    let .Some(p2) = second else {
+        return .None
+    }
+    let b0: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p1)
+    b0.push_bytes(record[0u64..p1])
+    let b1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(p2 - (p1 + 1u64))
+    b1.push_bytes(record[(p1 + 1u64)..p2])
+    let b2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(record.len() - (p2 + 1u64))
+    b2.push_bytes(record[(p2 + 1u64)..record.len()])
+    .Some((
+        std.bytes.Bytes.into_vec(move b0),
+        std.bytes.Bytes.into_vec(move b1),
+        std.bytes.Bytes.into_vec(move b2),
+    ))
+}
+
+priv fn is_executable(path: str) -> bool needs { std.sys.Fs } {
+    overgit.sys.is_executable(path)
+}
+
+priv fn run_ambient_git_once(
+    args: [str],
+) -> overgit.git.GitOutput needs { std.sys.Process } fails { overgit.sys.OvergitError } {
+    let argv: Vec<std.bytes.Bytes> = Vec.with_capacity(args.len() + 1u64)
+    let prog: std.bytes.Bytes = std.bytes.Bytes.new()
+    prog.push_str("git")
+    argv.push(move prog)
+    for i in 0u64..args.len() {
+        let ab: std.bytes.Bytes = std.bytes.Bytes.new()
+        ab.push_str(args[i])
+        argv.push(move ab)
+    }
+    let raw_cmd: std.sys.RawCommand = std.sys.RawCommand {
+        argv,
+        cwd: "",
+        env: .None,
+    }
+    let batch: Vec<std.sys.RawCommand> = Vec.with_capacity(1u64)
+    batch.push(move raw_cmd)
+    let results: Vec<std.sys.BytesOutput> = try {
+        std.sys.run_bytes_batch(batch, 1u64)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot start Git", e),
+    }
+    let res: std.sys.BytesOutput = try {
+        results.pop()?
+    } catch {
+        NotFound => fail overgit.sys.err("missing Git process result"),
+    }
+    if res.spawn is .Some(e) {
+        fail overgit.sys.io_err("cannot start Git", e)
+    }
+    if res.truncated {
+        fail overgit.sys.err("Git output exceeded capture limit")
+    }
+    overgit.git.GitOutput {
+        status: res.status,
+        stdout: res.stdout,
+        stderr: res.stderr,
+    }
+}
+
+/// Runs `git` inheriting the ambient process environment (preserving `GIT_DIR` when called
+/// inside a Git hook), capturing raw stdout/stderr bytes with index.lock retry backoff.
+priv fn run_ambient_git_output(
+    args: [str],
+) -> overgit.git.GitOutput needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let out: overgit.git.GitOutput = run_ambient_git_once(args)?
+    if !overgit.git.is_index_lock_contention(out) {
+        return out
+    }
+    let override_val: Option<str> = std.sys.Env.var("OVERGIT_TEST_LOCK_BACKOFF_MS")
+    let delays: [u64; 5] = overgit.git.index_lock_backoff_ms(override_val)
+    let i: u64 = 0u64
+    while i < delays.len {
+        if !overgit.git.is_index_lock_contention(out) {
+            break
+        }
+        let delay_ms: u64 = delays[i]
+        if delay_ms > 0u64 {
+            std.sys.Clock.sleep(std.time.Duration { ns: (delay_ms * 1_000_000u64).to_i64() })
+        }
+        out = run_ambient_git_once(args)?
+        i += 1u64
+    }
+    out
+}
+
+/// Stages owned files (unless `no_all` is set), validates the staged overlay tree,
+/// installs the self-symlink hook bridge, and runs interactive `git commit`.
+pub fn commit(
+    mut repo: overgit.repo.Repo,
+    message: Option<str>,
+    amend: bool,
+    no_all: bool,
+    quiet: bool,
+) -> u8 needs { overgit.format.ColorConfig, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty } fails { overgit.sys.OvergitError } {
+    repo.require_mounted()?
+    if !no_all {
+        overgit.mutation.run(mut repo, [], { mut r =>
+            try {
+                overgit.ops.stage_owned(mut r)?
+                ()
+            }
+        })?
+    }
+    let git: overgit.git.GitCmd = repo.interactive_cmd()
+    with_hooks(mut repo, mut git, { mut cmd =>
+        try {
+            if message is .Some(msg) {
+                cmd.args(["-m", msg.clone()])
+            }
+            if amend {
+                cmd.arg("--amend")
+            }
+            if quiet {
+                cmd.arg("--quiet")
+            }
+            cmd.run_status()?
+        }
+    })?
+}
+
+/// Alias matching Rust `commit::run` signature.
+pub fn run(
+    mut repo: overgit.repo.Repo,
+    message: Option<str>,
+    amend: bool,
+    no_all: bool,
+    quiet: bool,
+) -> u8 needs { overgit.format.ColorConfig, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty } fails { overgit.sys.OvergitError } {
+    commit(mut repo, message, amend, no_all, quiet)?
+}
+
+/// Creates the initial overlay commit (`overgit: initialise overlay`) through the hook bridge.
+pub fn initialize(
+    mut repo: overgit.repo.Repo,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let git: overgit.git.GitCmd = repo.overlay_cmd()
+    with_hooks(mut repo, mut git, { mut cmd =>
+        try {
+            cmd.args(["-m", "overgit: initialise overlay"])
+            let _ = cmd.run_checked()?
+            ()
+        }
+    })?
+}
+
+priv fn with_hooks<T>(
+    mut repo: overgit.repo.Repo,
+    mut git: overgit.git.GitCmd,
+    invoke: (mut overgit.git.GitCmd) -> Result<T, overgit.sys.OvergitError>,
+) -> T needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let tree: str = overgit.git.text(repo.overlay(["write-tree"])?)?
+    overgit.ops.validate_commit_tree(mut repo, tree)?
+    // Let Git own the real index, including edits staged by a rejecting hook.
+    // Its prepared reference transaction supplies the final immutable commit.
+    let original: str = repo.git_path(true, "hooks")?
+    let hooks: overgit.repo.ScratchDir = overgit.repo.ScratchDir.new("overgit-hooks-")?
+    defer overgit.repo.ScratchDir.close_quiet(move hooks)
+    let executable: str = try {
+        std.sys.Process.self_path()?
+    } catch {
+        e => fail overgit.sys.io_err("cannot resolve current executable path", e),
+    }
+    let orig_meta: Option<std.sys.Stat> = try {
+        overgit.sys.stat_follow_opt(original)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if orig_meta is .Some(st) && (st.kind is .Dir) {
+        let listing: std.os.DirListing = try {
+            std.sys.Fs.list_lossless(original)?
+        } catch {
+            e => fail overgit.sys.io_err("cannot read hooks directory $original", e),
+        }
+        for i in 0u64..listing.entries.len() {
+            let name: str = listing.entries[i].name.clone()
+            if name != HOOK {
+                let item_path: str = overgit.repo.path_join(original, name)
+                if is_executable(item_path) {
+                    let link_path: str = overgit.repo.path_join(hooks.path, name)
+                    try {
+                        std.sys.Fs.symlink(executable, link_path)?
+                    } catch {
+                        e => fail overgit.sys.io_err("cannot create hook symlink $link_path", e),
+                    }
+                }
+            }
+        }
+    }
+    let ref_hook_link: str = overgit.repo.path_join(hooks.path, HOOK)
+    try {
+        std.sys.Fs.symlink(executable, ref_hook_link)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot create hook symlink $ref_hook_link", e),
+    }
+    let expected_git_dir: str = overgit.sys.canonicalize_existing(repo.overlay_git_dir()?)?
+    match std.sys.Env.var("GIT_CONFIG_PARAMETERS") {
+        .Some(val) => git.env(CALLER_CONFIG, val),
+        .None => git.env_remove(CALLER_CONFIG),
+    }
+    git.env(ORIGINAL, original)
+    git.env(ROOT, repo.root)
+    git.env(BRIDGE, hooks.path)
+    git.env(VALIDATED_TREE, tree)
+    git.env(EXPECTED_GIT_DIR, expected_git_dir)
+    git.arg("-c")
+    git.arg("core.hooksPath=${hooks.path}")
+    git.arg("commit")
+    repo.invalidate_all()
+    match invoke(mut git) {
+        .Ok(val) => val,
+        .Err(e) => fail e,
+    }
+}
+
+priv fn build_user_hook_env() -> std.sys.EnvMap needs { std.sys.Env } fails { overgit.sys.OvergitError } {
+    let entries: Vec<std.sys.EnvEntryBytes> = std.sys.Env.vars_bytes()
+    let map: std.sys.EnvMap = try {
+        std.sys.EnvMap.from_entries_in(.Exact, move entries)?
+    } catch {
+        std.Malformed { .. } => fail overgit.sys.err("malformed host environment"),
+    }
+    let caller_cfg: Option<std.bytes.Bytes> = map.get_bytes(CALLER_CONFIG)
+    map = std.sys.EnvMap.unset(move map, BRIDGE)
+    map = std.sys.EnvMap.unset(move map, ORIGINAL)
+    map = std.sys.EnvMap.unset(move map, ROOT)
+    map = std.sys.EnvMap.unset(move map, CALLER_CONFIG)
+    map = std.sys.EnvMap.unset(move map, VALIDATED_TREE)
+    map = std.sys.EnvMap.unset(move map, EXPECTED_GIT_DIR)
+    match caller_cfg {
+        .Some(cfg_bytes) => {
+            let key_bytes: Vec<u8> = std.bytes.of_str("GIT_CONFIG_PARAMETERS")
+            map = try {
+                std.sys.EnvMap.set_bytes(move map, key_bytes.view_of(), cfg_bytes.view_of())?
+            } catch {
+                std.Malformed { .. } => fail overgit.sys.err("invalid GIT_CONFIG_PARAMETERS value"),
+            }
+        },
+        .None => {
+            map = std.sys.EnvMap.unset(move map, "GIT_CONFIG_PARAMETERS")
+        },
+    }
+    map
+}
+
+/// Detects when Overgit was invoked through the temporary `core.hooksPath` symlink bridge.
+/// Returns `.None` for ordinary CLI invocations, or `.Some(exit_code)` when handling a hook.
+pub fn maybe_run_hook_bridge() -> Option<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    let .Some(original) = std.sys.Env.var(ORIGINAL) else {
+        return .None
+    }
+    let .Some(bridge) = std.sys.Env.var(BRIDGE) else {
+        return .None
+    }
+    let .Some(arg0_bytes) = std.sys.Env.arg0_bytes() else {
+        return .None
+    }
+    let inv_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(arg0_bytes.view_of())
+    let .Ok(invocation) = inv_res else {
+        return .None
+    }
+    let .Some(parent) = overgit.repo.path_parent(invocation) else {
+        return .None
+    }
+    if strip_trailing_slash(parent) != strip_trailing_slash(bridge) {
+        return .None
+    }
+    let .Some(name) = overgit.repo.path_file_name(invocation) else {
+        return .None
+    }
+    let hook_path: str = overgit.repo.path_join(original, name)
+    let env_map: std.sys.EnvMap = build_user_hook_env()?
+    let raw_args: Vec<std.bytes.Bytes> = std.os.args_bytes()
+    if name == HOOK {
+        if raw_args.is_empty() {
+            return .None
+        }
+        let phase_bytes: std.bytes.Bytes = raw_args[0u64].clone()
+        return .Some(reference_hook(hook_path, move env_map, phase_bytes.view_of())?)
+    }
+    let argv: Vec<std.bytes.Bytes> = Vec.with_capacity(raw_args.len() + 1u64)
+    let prog_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    prog_b.push_str(hook_path)
+    argv.push(move prog_b)
+    for i in 0u64..raw_args.len() {
+        let ab: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw_args[i].len())
+        ab.push_bytes(raw_args[i].view_of())
+        argv.push(move ab)
+    }
+    let code: u8 = overgit.sys.run_passthrough_raw(move argv, "", .Some(env_map))?
+    .Some(code)
+}
+
+priv fn collect_non_zero_new_oids(input: [u8]) -> Option<std.BTreeSet<str>> {
+    let oids: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let records: Vec<Vec<u8>> = split_non_empty_lines(input)
+    for i in 0u64..records.len() {
+        let .Some((_, new_oid, _)) = split_ref_record(records[i].view_of()) else {
+            return .None
+        }
+        if is_non_zero_hex(new_oid.view_of()) {
+            let s_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(new_oid.view_of())
+            let .Ok(s) = s_res else {
+                return .None
+            }
+            let _ = oids.insert(move s)
+        }
+    }
+    .Some(oids)
+}
+
+priv fn common_dir_may_have_replace_refs(git_dir: str) -> bool needs { std.sys.Fs } {
+    let commondir_path: str = overgit.repo.path_join(git_dir, "commondir")
+    let common: str = match (try overgit.sys.lstat_opt(commondir_path)) {
+        .Ok(.None) => git_dir.clone(),
+        .Ok(.Some(meta)) if meta.kind is .File => {
+            let bytes_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(commondir_path)
+            let .Ok(bytes) = bytes_res else {
+                return true
+            }
+            let s1: [u8] = bytes.view_of()
+            let s2: [u8] = if !s1.is_empty() && s1[s1.len() - 1u64] == '\n' {
+                s1[0u64..(s1.len() - 1u64)]
+            } else {
+                s1
+            }
+            let raw: [u8] = if !s2.is_empty() && s2[s2.len() - 1u64] == '\r' {
+                s2[0u64..(s2.len() - 1u64)]
+            } else {
+                s2
+            }
+            if raw.is_empty() {
+                return true
+            }
+            let target_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(raw)
+            let .Ok(target) = target_res else {
+                return true
+            }
+            if target.starts_with("/") {
+                target
+            } else {
+                overgit.repo.path_join(git_dir, target)
+            }
+        },
+        _ => return true,
+    }
+    let dirs: [str; 2] = [common.clone(), git_dir.clone()]
+    for i in 0u64..dirs.len {
+        let reftable_path: str = overgit.repo.path_join(dirs[i], "reftable")
+        let rt: Result<Option<std.sys.Stat>, std.sys.IoError> = try overgit.sys.lstat_opt(reftable_path)
+        if !(rt is .Ok(.None)) {
+            return true
+        }
+    }
+    let replace_dir: str = overgit.repo.path_join(common, "refs/replace")
+    match (try overgit.sys.lstat_opt(replace_dir)) {
+        .Ok(.None) => {},
+        .Ok(.Some(meta)) if meta.kind is .Dir => {
+            let list_res: Result<std.os.DirListing, std.sys.IoError> = try std.sys.Fs.list_lossless(replace_dir)
+            let .Ok(listing) = list_res else {
+                return true
+            }
+            if !listing.entries.is_empty() || !listing.invalid.is_empty() {
+                return true
+            }
+        },
+        _ => return true,
+    }
+    let packed_refs: str = overgit.repo.path_join(common, "packed-refs")
+    match (try overgit.sys.lstat_opt(packed_refs)) {
+        .Ok(.None) => {},
+        .Ok(.Some(meta)) if meta.kind is .File => {
+            let bytes_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(packed_refs)
+            let .Ok(bytes) = bytes_res else {
+                return true
+            }
+            let needle: Vec<u8> = std.bytes.of_str("refs/replace/")
+            if bytes_contains(bytes.view_of(), needle.view_of()) {
+                return true
+            }
+        },
+        _ => return true,
+    }
+    false
+}
+
+priv fn validated_tree_matches(
+    non_zero_oids: std.BTreeSet<str>,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    validated_tree_matches_with(
+        non_zero_oids,
+        std.sys.Env.var("GIT_REPLACE_REF_BASE"),
+        std.sys.Env.var("GIT_DIR"),
+        std.sys.Env.var(EXPECTED_GIT_DIR),
+        std.sys.Env.var(VALIDATED_TREE),
+    )
+}
+
+priv fn validated_tree_matches_with(
+    non_zero_oids: std.BTreeSet<str>,
+    replace_ref_base: Option<str>,
+    git_dir_opt: Option<str>,
+    expected_dir_opt: Option<str>,
+    validated_tree_opt: Option<str>,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if replace_ref_base.is_some() {
+        return false
+    }
+    let .Some(git_dir) = git_dir_opt else {
+        return false
+    }
+    let .Some(expected_dir) = expected_dir_opt else {
+        return false
+    }
+    let .Some(validated_tree) = validated_tree_opt else {
+        return false
+    }
+    let vt_bytes: Vec<u8> = std.bytes.of_str(validated_tree)
+    if !overgit.repo.is_valid_oid(vt_bytes.view_of()) {
+        return false
+    }
+    let actual_res: Result<str, overgit.sys.OvergitError> = try overgit.sys.canonicalize_existing(git_dir)
+    let expected_res: Result<str, overgit.sys.OvergitError> = try overgit.sys.canonicalize_existing(expected_dir)
+    let (.Ok(actual_canon), .Ok(expected_canon)) = (actual_res, expected_res) else {
+        return false
+    }
+    if actual_canon != expected_canon {
+        return false
+    }
+    if common_dir_may_have_replace_refs(actual_canon) {
+        return false
+    }
+    let args: Vec<str> = [
+        "--git-dir",
+        git_dir.clone(),
+        "rev-parse",
+        "--revs-only",
+        "--end-of-options",
+    ]
+    let oid_list: Vec<str> = non_zero_oids.to_vec_cloned()
+    for i in 0u64..oid_list.len() {
+        args.push("${oid_list[i]}^{tree}")
+    }
+    let out_res: Result<overgit.git.GitOutput, overgit.sys.OvergitError> = try run_ambient_git_output(args.view_of())
+    let .Ok(output) = out_res else {
+        return false
+    }
+    if !output.success() {
+        return false
+    }
+    let text_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(output.stdout.view_of())
+    let .Ok(text) = text_res else {
+        return false
+    }
+    let lines: Vec<str> = text.lines()
+    if lines.len() != non_zero_oids.len() {
+        return false
+    }
+    for i in 0u64..lines.len() {
+        if lines[i] != validated_tree {
+            return false
+        }
+    }
+    true
+}
+
+priv fn fallback_commit_oids(
+    input: [u8],
+    branch: str,
+) -> std.BTreeSet<str> fails { overgit.sys.OvergitError } {
+    let commits: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let head_bytes: Vec<u8> = std.bytes.of_str("HEAD")
+    let branch_bytes: Vec<u8> = std.bytes.of_str(branch)
+    let records: Vec<Vec<u8>> = split_non_empty_lines(input)
+    for i in 0u64..records.len() {
+        let rec: [u8] = records[i].view_of()
+        let first: Option<u64> = .None
+        let second: Option<u64> = .None
+        for j in 0u64..rec.len() {
+            if rec[j] == ' ' {
+                if first.is_none() {
+                    first = .Some(j)
+                } else {
+                    second = .Some(j)
+                    break
+                }
+            }
+        }
+        let .Some(p1) = first else {
+            fail overgit.sys.err("missing new reference value")
+        }
+        let .Some(p2) = second else {
+            fail overgit.sys.err("missing reference name")
+        }
+        let new_slice: [u8] = rec[(p1 + 1u64)..p2]
+        let name_slice: [u8] = rec[(p2 + 1u64)..rec.len()]
+        if (name_slice == head_bytes.view_of() || name_slice == branch_bytes.view_of())
+            && is_non_zero_hex(new_slice)
+        {
+            let oid_str: str = try {
+                std.text.from_utf8_slice(new_slice)?
+            } catch {
+                std.Malformed { .. } => fail overgit.sys.err("invalid UTF-8 commit oid"),
+            }
+            let _ = commits.insert(move oid_str)
+        }
+    }
+    commits
+}
+
+priv fn reference_hook(
+    original: str,
+    move user_env: std.sys.EnvMap,
+    phase: [u8],
+) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    let input_buf: std.bytes.Bytes = try {
+        std.sys.Stdio.read_all_bytes(std.u64.MAX)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot read reference-transaction stdin", e),
+    }
+    let input: Vec<u8> = std.bytes.Bytes.into_vec(move input_buf)
+    let prepared_bytes: Vec<u8> = std.bytes.of_str("prepared")
+    if phase == prepared_bytes.view_of() {
+        let fast_oids: Option<std.BTreeSet<str>> = collect_non_zero_new_oids(input.view_of())
+        let skip_full_validation: bool = match fast_oids {
+            .Some(oids) => if oids.is_empty() {
+                true
+            } else {
+                validated_tree_matches(oids)
+            },
+            .None => false,
+        }
+        if !skip_full_validation {
+            let .Some(root) = std.sys.Env.var(ROOT) else {
+                fail overgit.sys.err("commit worktree missing")
+            }
+            let repo: overgit.repo.Repo = overgit.repo.Repo.discover(root)?
+            // A user hook can run Git in another repository.
+            let out: overgit.git.GitOutput = run_ambient_git_output(["rev-parse", "--absolute-git-dir"])?
+            overgit.git.check(out)?
+            let actual: str = overgit.git.text(out.stdout)?
+            let actual_canon: str = overgit.sys.canonicalize_existing(actual)?
+            let expected_canon: str = overgit.sys.canonicalize_existing(repo.overlay_git_dir()?)?
+            if actual_canon == expected_canon {
+                let branch: str = repo.overlay_head_ref()?
+                let commits: Vec<str> = fallback_commit_oids(input.view_of(), branch)?.to_vec_cloned()
+                for i in 0u64..commits.len() {
+                    overgit.ops.validate_commit_tree(mut repo, commits[i])?
+                }
+            }
+        }
+    }
+    if !is_executable(original) {
+        return 0u8
+    }
+    let argv: Vec<std.bytes.Bytes> = Vec.with_capacity(2u64)
+    let prog_b: std.bytes.Bytes = std.bytes.Bytes.new()
+    prog_b.push_str(original)
+    argv.push(move prog_b)
+    let phase_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(phase.len())
+    phase_b.push_bytes(phase)
+    argv.push(move phase_b)
+    let cmd: std.sys.RawCommand = std.sys.RawCommand {
+        argv,
+        cwd: "",
+        env: .Some(user_env),
+    }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Inherit,
+        stderr: .Inherit,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.PipeChild = try {
+        std.sys.spawn_stdin_raw(cmd, opts)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot run user hook $original", e),
+    }
+    let write_res: Result<(), std.sys.IoError> = try {
+        child.write_all(input.view_of())?
+        .Ok(())
+    } catch {
+        std.sys.IoError { kind: .BrokenPipe, .. } => .Ok(()),
+        e => .Err(e),
+    }
+    match write_res {
+        .Ok(()) => {},
+        .Err(e) => {
+            std.sys.PipeChild.abort(move child)
+            fail overgit.sys.io_err("cannot write to user hook $original", e)
+        },
+    }
+    child.close_stdin()
+    let exit: std.sys.Exit = try {
+        std.sys.PipeChild.close_exit(move child)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot wait for user hook $original", e),
+    }
+    overgit.sys.exit_code_u8(exit)
+}
+
+// --- Unit tests ported from src/commit.rs ---
+
+priv fn repeat_str(s: str, count: u64) -> str {
+    let out: str = ""
+    for _i in 0u64..count {
+        out.push(s)
+    }
+    out
+}
+
+priv fn make_set(items: [str]) -> std.BTreeSet<str> {
+    let s: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for i in 0u64..items.len() {
+        let _ = s.insert(items[i].clone())
+    }
+    s
+}
+
+test "commit: is_executable_requires_regular_file_with_execute_bit" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("overgit-commit-exec-")?
+        defer dir.close_quiet()
+
+        let mode_755: str = dir.join("exec-755")?
+        std.sys.Fs.write_atomic(mode_755, b"#!/bin/sh\n")?
+        overgit.sys.chmod_mode(mode_755, 0o755u32)?
+        assert(is_executable(mode_755))
+
+        let mode_111: str = dir.join("exec-111")?
+        std.sys.Fs.write_atomic(mode_111, b"")?
+        overgit.sys.chmod_mode(mode_111, 0o111u32)?
+        assert(is_executable(mode_111))
+
+        let mode_644: str = dir.join("non-exec-644")?
+        std.sys.Fs.write_atomic(mode_644, b"#!/bin/sh\n")?
+        overgit.sys.chmod_mode(mode_644, 0o644u32)?
+        assert(!is_executable(mode_644))
+
+        let exec_dir: str = dir.join("exec-dir")?
+        std.sys.Fs.create_dir(exec_dir)?
+        overgit.sys.chmod_mode(exec_dir, 0o755u32)?
+        assert(!is_executable(exec_dir))
+
+        assert(!is_executable(dir.join("missing")?))
+    }
+}
+
+test "commit: collect_non_zero_new_oids_filters_deletions_non_hex_and_malformed_lines" {
+    assert(collect_non_zero_new_oids(b"") == .Some(make_set([])))
+    assert(collect_non_zero_new_oids(b"\n\n") == .Some(make_set([])))
+    assert(collect_non_zero_new_oids(b"malformed line\n") == .None)
+    assert(collect_non_zero_new_oids(b"only-two fields\n") == .None)
+
+    let zero: str = repeat_str("0", 40u64)
+    let all_ones: str = repeat_str("1", 40u64)
+    let other: str = "a1b2c3d4e5f6a1b2c3d4e5f6a1b2c3d4e5f6a1b2"
+
+    let deletion: Vec<u8> = std.bytes.of_str("$all_ones $zero refs/heads/main\n")
+    assert(collect_non_zero_new_oids(deletion.view_of()) == .Some(make_set([])))
+
+    let symbolic: Vec<u8> = std.bytes.of_str("$zero ref:refs/heads/main HEAD\n")
+    assert(collect_non_zero_new_oids(symbolic.view_of()) == .Some(make_set([])))
+
+    let mixed: Vec<u8> = std.bytes.of_str(
+        "\n$zero $all_ones HEAD\n$all_ones $zero refs/heads/old\n$zero $other refs/heads/main\n$zero $all_ones refs/tags/v1\n"
+    )
+    assert(collect_non_zero_new_oids(mixed.view_of()) == .Some(make_set([all_ones, other])))
+}
+
+test "commit: common_dir_may_have_replace_refs_checks_commondir_reftable_loose_and_packed" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("overgit-commit-replace-")?
+        defer dir.close_quiet()
+
+        // Clean main gitdir -> false.
+        let main_git: str = dir.join("main-git")?
+        std.sys.Fs.make_dir_all(overgit.repo.path_join(main_git, "refs/heads"))?
+        assert(!common_dir_may_have_replace_refs(main_git))
+
+        // Linked gitdir with relative and absolute commondir -> false.
+        let linked_rel: str = overgit.repo.path_join(main_git, "worktrees/rel")
+        std.sys.Fs.make_dir_all(linked_rel)?
+        std.sys.Fs.write_atomic(overgit.repo.path_join(linked_rel, "commondir"), b"../..\n")?
+        assert(!common_dir_may_have_replace_refs(linked_rel))
+
+        let linked_abs: str = dir.join("linked-abs")?
+        std.sys.Fs.make_dir_all(linked_abs)?
+        let abs_bytes: Vec<u8> = std.bytes.of_str("$main_git\r\n")
+        std.sys.Fs.write_atomic(overgit.repo.path_join(linked_abs, "commondir"), abs_bytes.view_of())?
+        assert(!common_dir_may_have_replace_refs(linked_abs))
+
+        // Non-NotFound error on commondir (git_dir is a regular file -> NotADirectory) -> true.
+        let file_git: str = dir.join("file-git")?
+        std.sys.Fs.write_atomic(file_git, b"not a dir\n")?
+        assert(common_dir_may_have_replace_refs(file_git))
+
+        // Symlinked, directory, and empty commondir -> true.
+        let bad_sym: str = dir.join("bad-sym")?
+        std.sys.Fs.create_dir(bad_sym)?
+        std.sys.Fs.symlink(overgit.repo.path_join(linked_rel, "commondir"), overgit.repo.path_join(bad_sym, "commondir"))?
+        assert(common_dir_may_have_replace_refs(bad_sym))
+
+        let bad_dir: str = dir.join("bad-dir")?
+        std.sys.Fs.make_dir_all(overgit.repo.path_join(bad_dir, "commondir"))?
+        assert(common_dir_may_have_replace_refs(bad_dir))
+
+        let bad_empty: str = dir.join("bad-empty")?
+        std.sys.Fs.create_dir(bad_empty)?
+        std.sys.Fs.write_atomic(overgit.repo.path_join(bad_empty, "commondir"), b"\n")?
+        assert(common_dir_may_have_replace_refs(bad_empty))
+
+        // reftable in common, in git_dir, or non-NotFound error on common/reftable -> true.
+        let main_reftable: str = overgit.repo.path_join(main_git, "reftable")
+        std.sys.Fs.create_dir(main_reftable)?
+        assert(common_dir_may_have_replace_refs(linked_rel))
+        std.sys.Fs.remove(main_reftable)?
+
+        let linked_reftable: str = overgit.repo.path_join(linked_rel, "reftable")
+        std.sys.Fs.create_dir(linked_reftable)?
+        assert(common_dir_may_have_replace_refs(linked_rel))
+        std.sys.Fs.remove(linked_reftable)?
+
+        let bad_common_target: str = dir.join("bad-common-target")?
+        std.sys.Fs.create_dir(bad_common_target)?
+        let bad_target_bytes: Vec<u8> = std.bytes.of_str("$file_git\n")
+        std.sys.Fs.write_atomic(overgit.repo.path_join(bad_common_target, "commondir"), bad_target_bytes.view_of())?
+        assert(common_dir_may_have_replace_refs(bad_common_target))
+
+        // Empty refs/replace dir -> false; non-empty -> true.
+        let main_replace: str = overgit.repo.path_join(main_git, "refs/replace")
+        std.sys.Fs.make_dir_all(main_replace)?
+        assert(!common_dir_may_have_replace_refs(main_git))
+        std.sys.Fs.write_atomic(overgit.repo.path_join(main_replace, "abc"), b"def\n")?
+        assert(common_dir_may_have_replace_refs(main_git))
+        std.sys.Fs.remove_tree(main_replace)?
+
+        // Symlinked refs/replace, regular file refs/replace, and non-dir refs/ -> true.
+        let outside_replace: str = dir.join("outside-replace")?
+        std.sys.Fs.create_dir(outside_replace)?
+        std.sys.Fs.symlink(outside_replace, main_replace)?
+        assert(common_dir_may_have_replace_refs(main_git))
+        std.sys.Fs.remove(main_replace)?
+
+        std.sys.Fs.write_atomic(main_replace, b"file\n")?
+        assert(common_dir_may_have_replace_refs(main_git))
+        std.sys.Fs.remove(main_replace)?
+
+        let file_refs_git: str = dir.join("file-refs-git")?
+        std.sys.Fs.create_dir(file_refs_git)?
+        std.sys.Fs.write_atomic(overgit.repo.path_join(file_refs_git, "refs"), b"not a dir\n")?
+        assert(common_dir_may_have_replace_refs(file_refs_git))
+
+        // packed-refs without refs/replace/ -> false; with refs/replace/ -> true.
+        let main_packed: str = overgit.repo.path_join(main_git, "packed-refs")
+        std.sys.Fs.write_atomic(
+            main_packed,
+            b"# pack-refs\n1111111111111111111111111111111111111111 refs/heads/main\n",
+        )?
+        assert(!common_dir_may_have_replace_refs(main_git))
+
+        std.sys.Fs.write_atomic(
+            main_packed,
+            b"# pack-refs\n1111111111111111111111111111111111111111 refs/replace/2222222222222222222222222222222222222222\n",
+        )?
+        assert(common_dir_may_have_replace_refs(main_git))
+        std.sys.Fs.remove(main_packed)?
+
+        // Symlinked packed-refs and directory packed-refs -> true.
+        let outside_packed: str = dir.join("outside-packed")?
+        std.sys.Fs.write_atomic(outside_packed, b"# pack-refs\n")?
+        std.sys.Fs.symlink(outside_packed, main_packed)?
+        assert(common_dir_may_have_replace_refs(main_git))
+        std.sys.Fs.remove(main_packed)?
+
+        std.sys.Fs.create_dir(main_packed)?
+        assert(common_dir_may_have_replace_refs(main_git))
+        std.sys.Fs.remove(main_packed)?
+    }
+}
+
+test "commit: validated_tree_matches_with_checks_env_dirs_replace_refs_and_multiple_oids" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("overgit-commit-vtree-")?
+        defer dir.close_quiet()
+        let root: str = dir.join("repo")?
+        std.sys.Fs.create_dir(root)?
+        let _ = overgit.git.run(root, ["init", "-b", "main"])?
+        let _ = overgit.git.run(root, ["config", "user.name", "Test"])?
+        let _ = overgit.git.run(root, ["config", "user.email", "test@example.com"])?
+        std.sys.Fs.write_atomic(overgit.repo.path_join(root, "file.txt"), b"v1\n")?
+        let _ = overgit.git.run(root, ["add", "file.txt"])?
+        let _ = overgit.git.run(root, ["commit", "-m", "first"])?
+        let commit1: str = overgit.git.text(overgit.git.run(root, ["rev-parse", "HEAD"])?)?
+        let tree1: str = overgit.git.text(overgit.git.run(root, ["rev-parse", "HEAD^{tree}"])?)?
+
+        // Second commit with identical tree so multi-OID fast path can be exercised.
+        let _ = overgit.git.run(root, ["commit", "--allow-empty", "-m", "same-tree"])?
+        let commit2: str = overgit.git.text(overgit.git.run(root, ["rev-parse", "HEAD"])?)?
+
+        // Third commit with a different tree.
+        std.sys.Fs.write_atomic(overgit.repo.path_join(root, "file.txt"), b"v2\n")?
+        let _ = overgit.git.run(root, ["add", "file.txt"])?
+        let _ = overgit.git.run(root, ["commit", "-m", "different-tree"])?
+        let commit3: str = overgit.git.text(overgit.git.run(root, ["rev-parse", "HEAD"])?)?
+        let tree3: str = overgit.git.text(overgit.git.run(root, ["rev-parse", "HEAD^{tree}"])?)?
+        assert(tree1 != tree3)
+
+        let git_dir: str = overgit.repo.path_join(root, ".git")
+        let other_dir: str = dir.join("other")?
+        std.sys.Fs.create_dir(other_dir)?
+
+        let one: std.BTreeSet<str> = make_set([commit1.clone()])
+        let two_same: std.BTreeSet<str> = make_set([commit1.clone(), commit2.clone()])
+        let two_mixed: std.BTreeSet<str> = make_set([commit1.clone(), commit3.clone()])
+        let missing: str = repeat_str("f", 40u64)
+        let nonexistent: std.BTreeSet<str> = make_set([missing])
+
+        // Single matching OID -> true.
+        assert(validated_tree_matches_with(
+            one,
+            .None,
+            .Some(git_dir.clone()),
+            .Some(git_dir.clone()),
+            .Some(tree1.clone()),
+        ))
+
+        // Single mismatching OID -> false.
+        assert(!validated_tree_matches_with(
+            one,
+            .None,
+            .Some(git_dir.clone()),
+            .Some(git_dir.clone()),
+            .Some(tree3.clone()),
+        ))
+
+        // Multiple matching OIDs -> true (omits --verify).
+        assert(validated_tree_matches_with(
+            two_same,
+            .None,
+            .Some(git_dir.clone()),
+            .Some(git_dir.clone()),
+            .Some(tree1.clone()),
+        ))
+
+        // Multiple OIDs where one mismatches -> false.
+        assert(!validated_tree_matches_with(
+            two_mixed,
+            .None,
+            .Some(git_dir.clone()),
+            .Some(git_dir.clone()),
+            .Some(tree1.clone()),
+        ))
+
+        // Non-existent OID -> git rev-parse fails -> false.
+        assert(!validated_tree_matches_with(
+            nonexistent,
+            .None,
+            .Some(git_dir.clone()),
+            .Some(git_dir.clone()),
+            .Some(tree1.clone()),
+        ))
+
+        // Invalid VALIDATED_TREE -> false.
+        assert(!validated_tree_matches_with(
+            one,
+            .None,
+            .Some(git_dir.clone()),
+            .Some(git_dir.clone()),
+            .Some("not-a-valid-oid"),
+        ))
+
+        // Mismatched GIT_DIR vs EXPECTED_GIT_DIR -> false.
+        assert(!validated_tree_matches_with(
+            one,
+            .None,
+            .Some(git_dir.clone()),
+            .Some(other_dir.clone()),
+            .Some(tree1.clone()),
+        ))
+
+        // GIT_REPLACE_REF_BASE set -> false.
+        assert(!validated_tree_matches_with(
+            one,
+            .Some("refs/custom-replace/"),
+            .Some(git_dir.clone()),
+            .Some(git_dir.clone()),
+            .Some(tree1.clone()),
+        ))
+
+        // Missing required arguments -> false.
+        assert(!validated_tree_matches_with(
+            one,
+            .None,
+            .None,
+            .Some(git_dir.clone()),
+            .Some(tree1.clone()),
+        ))
+
+        // Replace ref present in repository -> false.
+        let _ = overgit.git.run(root, ["replace", commit1, commit3])?
+        assert(!validated_tree_matches_with(
+            one,
+            .None,
+            .Some(git_dir.clone()),
+            .Some(git_dir.clone()),
+            .Some(tree1.clone()),
+        ))
+    }
+}
+
+test "commit: fallback_commit_oids_selects_only_head_and_branch_non_zero_hex_oids" {
+    let zero: str = repeat_str("0", 40u64)
+    let head_oid: str = repeat_str("1", 40u64)
+    let branch_oid: str = repeat_str("2", 40u64)
+    let tag_oid: str = repeat_str("3", 40u64)
+
+    let input: Vec<u8> = std.bytes.of_str(
+        "\n$zero $head_oid HEAD\n$zero $branch_oid refs/heads/main\n$zero $tag_oid refs/tags/v1\n$head_oid $zero HEAD\n$branch_oid $zero refs/heads/main\n$zero ref:refs/heads/main HEAD\n"
+    )
+    assert(fallback_commit_oids(input.view_of(), "refs/heads/main")? == make_set([head_oid.clone(), branch_oid.clone()]))
+
+    let only_unrelated: Vec<u8> = std.bytes.of_str("$zero $tag_oid refs/tags/v1\n")
+    assert(fallback_commit_oids(only_unrelated.view_of(), "refs/heads/main")?.is_empty())
+
+    let only_head: Vec<u8> = std.bytes.of_str("$zero $head_oid HEAD\n")
+    assert(fallback_commit_oids(only_head.view_of(), "refs/heads/main")? == make_set([head_oid]))
+
+    let only_branch: Vec<u8> = std.bytes.of_str("$zero $branch_oid refs/heads/main\n")
+    assert(fallback_commit_oids(only_branch.view_of(), "refs/heads/main")? == make_set([branch_oid]))
+
+    let bad1: Result<std.BTreeSet<str>, overgit.sys.OvergitError> = try fallback_commit_oids(b"malformed\n", "refs/heads/main")
+    assert(bad1.is_err())
+    let bad2: Result<std.BTreeSet<str>, overgit.sys.OvergitError> = try fallback_commit_oids(b"old-only new-only\n", "refs/heads/main")
+    assert(bad2.is_err())
+}

@@ -1,0 +1,793 @@
+namespace overgit.git
+
+// Isolated Git subprocess runner, index.lock retry backoff, deadlock-free full-duplex
+// stdin/stdout piping via `std.sys.IoChild`, and linear `RefTransaction` guard.
+
+priv const STRIPPED_GIT_ENV: [str; 14] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_PREFIX",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_INDEX_VERSION",
+    "GIT_QUARANTINE_PATH",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+]
+
+pub const INDEX_LOCK_BACKOFF_MS: [u64; 5] = [15u64, 30u64, 60u64, 120u64, 200u64]
+
+@derive(std.Eq)
+priv enum EnvOp {
+    Set { key: str, value: str },
+    Remove { key: str },
+}
+
+pub struct GitOutput {
+    pub status: std.sys.Exit,
+    pub stdout: Vec<u8>,
+    pub stderr: Vec<u8>,
+}
+
+pub fn GitOutput.success(out: GitOutput) -> bool {
+    out.status is .Code { code: 0u8 }
+}
+
+pub fn GitOutput.exit_code(out: GitOutput) -> Option<u8> {
+    match out.status {
+        .Code { code } => .Some(code),
+        _ => .None,
+    }
+}
+
+pub fn GitOutput.status_u8(out: GitOutput) -> u8 {
+    overgit.sys.exit_code_u8(out.status)
+}
+
+pub struct GitCmd {
+    pub program: str,
+    pub args: Vec<std.bytes.Bytes>,
+    pub cwd: str,
+    priv env_ops: Vec<EnvOp>,
+    pub stdin_data: Option<Vec<u8>>,
+    pub inherit_stdio: bool,
+}
+
+/// Builds a Git command with `cwd` and the 14 inherited `GIT_*` repository/pathspec
+/// context variables stripped so ambient Git invocations cannot retarget Overgit.
+pub fn scoped_command(cwd: str) -> GitCmd {
+    let ops: Vec<EnvOp> = Vec.with_capacity(STRIPPED_GIT_ENV.len + 6u64)
+    let i: u64 = 0u64
+    while i < STRIPPED_GIT_ENV.len {
+        ops.push(EnvOp.Remove { key: STRIPPED_GIT_ENV[i].clone() })
+        i += 1u64
+    }
+    GitCmd {
+        program: "git",
+        args: Vec.new(),
+        cwd: cwd.clone(),
+        env_ops: ops,
+        stdin_data: .None,
+        inherit_stdio: false,
+    }
+}
+
+/// Builds an isolated non-interactive Git plumbing command matching Rust `git::command`.
+pub fn command(cwd: str) -> GitCmd {
+    let c: GitCmd = scoped_command(cwd)
+    c.env("GIT_LITERAL_PATHSPECS", "1")
+    c.env("GIT_TERMINAL_PROMPT", "0")
+    c.env("GIT_OPTIONAL_LOCKS", "0")
+    c.env("LC_ALL", "C")
+    c.env_remove("GIT_EXTERNAL_DIFF")
+    c.env_remove("GIT_DIFF_OPTS")
+    c.args([
+        "-c",
+        "core.quotePath=false",
+        "-c",
+        "status.showUntrackedFiles=no",
+        "-c",
+        "core.precomposeunicode=false",
+    ])
+    c
+}
+
+pub fn GitCmd.arg(mut c: GitCmd, a: str) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_str(a)
+    c.args.push(move b)
+}
+
+pub fn GitCmd.args(mut c: GitCmd, items: [str]) {
+    let i: u64 = 0u64
+    while i < items.len {
+        c.arg(items[i])
+        i += 1u64
+    }
+}
+
+pub fn GitCmd.arg_bytes(mut c: GitCmd, a: [u8]) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.new()
+    b.push_bytes(a)
+    c.args.push(move b)
+}
+
+pub fn GitCmd.cwd(mut c: GitCmd, dir: str) {
+    c.cwd = dir.clone()
+}
+
+pub fn GitCmd.env(mut c: GitCmd, key: str, value: str) {
+    c.env_ops.push(EnvOp.Set { key: key.clone(), value: value.clone() })
+}
+
+pub fn GitCmd.env_remove(mut c: GitCmd, key: str) {
+    c.env_ops.push(EnvOp.Remove { key: key.clone() })
+}
+
+pub fn GitCmd.git_dir(mut c: GitCmd, path: str) {
+    c.env("GIT_DIR", path)
+}
+
+pub fn GitCmd.work_tree(mut c: GitCmd, path: str) {
+    c.env("GIT_WORK_TREE", path)
+}
+
+pub fn GitCmd.index_file(mut c: GitCmd, path: str) {
+    c.env("GIT_INDEX_FILE", path)
+}
+
+pub fn GitCmd.stdin_bytes(mut c: GitCmd, data: [u8]) {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(data.len)
+    b.push_bytes(data)
+    c.stdin_data = .Some(std.bytes.Bytes.into_vec(move b))
+}
+
+pub fn GitCmd.inherit_stdio(mut c: GitCmd, inherit: bool) {
+    c.inherit_stdio = inherit
+}
+
+priv fn build_env_map(ops: Vec<EnvOp>) -> std.sys.EnvMap needs { std.sys.Env } fails { overgit.sys.OvergitError } {
+    let entries: Vec<std.sys.EnvEntryBytes> = std.sys.Env.vars_bytes()
+    let map: std.sys.EnvMap = try {
+        std.sys.EnvMap.from_entries_in(.Exact, move entries)?
+    } catch {
+        std.Malformed { .. } => fail overgit.sys.err("malformed host environment"),
+    }
+    for op in ops {
+        match op {
+            .Set { key, value } => {
+                map = try {
+                    std.sys.EnvMap.set(move map, key, value)?
+                } catch {
+                    std.Malformed { .. } => fail overgit.sys.err("invalid environment variable: $key"),
+                }
+            },
+            .Remove { key } => {
+                map = std.sys.EnvMap.unset(move map, key)
+            },
+        }
+    }
+    map
+}
+
+priv fn env_map_to_strings(m: std.sys.EnvMap) -> Vec<str> {
+    let entries: Vec<std.sys.EnvEntryBytes> = m.entries_bytes()
+    let out: Vec<str> = Vec.with_capacity(entries.len())
+    for entry in entries {
+        let k_res: Option<str> = try {
+            .Some(std.text.from_utf8_slice(entry.key.view_of())?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        let v_res: Option<str> = try {
+            .Some(std.text.from_utf8_slice(entry.value.view_of())?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        if k_res is .Some(k) && v_res is .Some(v) {
+            if !k.is_empty() && !k.contains("=") && !k.contains("\0") && !v.contains("\0") {
+                out.push("$k=$v")
+            }
+        }
+    }
+    out
+}
+
+priv fn build_raw_argv(program: str, args: Vec<std.bytes.Bytes>) -> Vec<std.bytes.Bytes> {
+    let argv: Vec<std.bytes.Bytes> = Vec.with_capacity(args.len() + 1u64)
+    let p: std.bytes.Bytes = std.bytes.Bytes.new()
+    p.push_str(program)
+    argv.push(move p)
+    for a in args {
+        let copy_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(a.len())
+        copy_b.push_bytes(a.view_of())
+        argv.push(move copy_b)
+    }
+    argv
+}
+
+priv fn build_std_command(c: GitCmd) -> std.sys.Command needs { std.sys.Env } fails { overgit.sys.OvergitError } {
+    let env_map: std.sys.EnvMap = build_env_map(c.env_ops)?
+    let env_strs: Vec<str> = env_map_to_strings(env_map)
+    let str_args: Vec<str> = Vec.with_capacity(c.args.len())
+    for a in c.args {
+        let s: str = try {
+            std.text.from_utf8_slice(a.view_of())?
+        } catch {
+            std.Malformed { .. } => fail overgit.sys.err("non-UTF-8 argument in piped Git command"),
+        }
+        str_args.push(move s)
+    }
+    let std_cmd: std.sys.Command = std.sys.command(c.program)
+    std_cmd.args = str_args
+    std_cmd.cwd = c.cwd.clone()
+    std_cmd.env = .Some(env_strs)
+    std_cmd
+}
+
+pub fn index_lock_backoff_ms(override_val: Option<str>) -> [u64; 5] {
+    match override_val {
+        .Some(raw) => {
+            let parsed: Option<u64> = try {
+                .Some(std.text.parse_u64(raw)?)
+            } catch {
+                std.Malformed { .. } => .None,
+                std.Overflow { .. } => .None,
+            }
+            match parsed {
+                .Some(ms) => [ms, ms, ms, ms, ms],
+                .None => INDEX_LOCK_BACKOFF_MS,
+            }
+        },
+        .None => INDEX_LOCK_BACKOFF_MS,
+    }
+}
+
+pub fn is_index_lock_contention(out: GitOutput) -> bool {
+    if !(out.status is .Code { code: 128u8 }) {
+        return false
+    }
+    let stderr: str = std.text.from_utf8_lossy(out.stderr.view_of())
+    stderr.contains("Unable to create")
+        && stderr.contains("index.lock")
+        && stderr.contains("File exists")
+}
+
+priv fn run_output_once_piped(c: GitCmd, input: [u8]) -> GitOutput needs { std.sys.Process, std.sys.Env } fails { overgit.sys.OvergitError } {
+    let std_cmd: std.sys.Command = build_std_command(c)?
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(std_cmd, opts)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot start Git", e),
+    }
+    // `IoChild.write_all` interleaves non-blocking drains of stdout/stderr so large
+    // bidirectional pipes never deadlock. Record any write error without aborting early,
+    // because a failing Git command may exit before reading all of stdin.
+    let write_err: Option<std.sys.IoError> = try {
+        child.write_all(input)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    child.close_stdin()
+    let out_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let err_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    let drain_res: Result<(), std.sys.IoError> = try {
+        loop {
+            let n: u64 = child.read_stdout_some(mut out_buf)?
+            if n == 0u64 {
+                break
+            }
+        }
+        loop {
+            let n: u64 = child.read_stderr_some(mut err_buf)?
+            if n == 0u64 {
+                break
+            }
+        }
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match drain_res {
+        .Ok(()) => {},
+        .Err(e) => {
+            std.sys.IoChild.abort(move child)
+            fail overgit.sys.io_err("cannot read Git output", e)
+        },
+    }
+    let status: std.sys.Exit = try {
+        std.sys.IoChild.close_exit(move child)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot wait for Git", e),
+    }
+    if status is .Code { code: 0u8 } {
+        if write_err is .Some(e) {
+            fail overgit.sys.io_err("cannot write to Git stdin", e)
+        }
+    }
+    GitOutput {
+        status,
+        stdout: std.bytes.Bytes.into_vec(move out_buf),
+        stderr: std.bytes.Bytes.into_vec(move err_buf),
+    }
+}
+
+priv fn run_output_once_no_stdin(c: GitCmd) -> GitOutput needs { std.sys.Process, std.sys.Env } fails { overgit.sys.OvergitError } {
+    let env_map: std.sys.EnvMap = build_env_map(c.env_ops)?
+    let argv: Vec<std.bytes.Bytes> = build_raw_argv(c.program, c.args)
+    let raw_cmd: std.sys.RawCommand = std.sys.RawCommand {
+        argv,
+        cwd: c.cwd.clone(),
+        env: .Some(env_map),
+    }
+    let batch: Vec<std.sys.RawCommand> = Vec.with_capacity(1u64)
+    batch.push(move raw_cmd)
+    let results: Vec<std.sys.BytesOutput> = try {
+        std.sys.run_bytes_batch(batch, 1u64)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot start Git", e),
+    }
+    let res: std.sys.BytesOutput = try {
+        results.pop()?
+    } catch {
+        NotFound => fail overgit.sys.err("missing Git process result"),
+    }
+    if res.spawn is .Some(e) {
+        fail overgit.sys.io_err("cannot start Git", e)
+    }
+    if res.truncated {
+        fail overgit.sys.err("Git output exceeded capture limit")
+    }
+    GitOutput {
+        status: res.status,
+        stdout: res.stdout,
+        stderr: res.stderr,
+    }
+}
+
+priv fn run_output_once(c: GitCmd) -> GitOutput needs { std.sys.Process, std.sys.Env } fails { overgit.sys.OvergitError } {
+    match c.stdin_data {
+        .Some(data) => run_output_once_piped(c, data.view_of())?,
+        .None => run_output_once_no_stdin(c)?,
+    }
+}
+
+/// Runs `c` capturing raw stdout/stderr bytes, retrying up to 5 times with backoff on
+/// Git `index.lock` contention (matching Rust `git::output`).
+pub fn GitCmd.run_output(c: GitCmd) -> GitOutput needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let out: GitOutput = run_output_once(c)?
+    if !is_index_lock_contention(out) {
+        return out
+    }
+    let override_val: Option<str> = std.sys.Env.var("OVERGIT_TEST_LOCK_BACKOFF_MS")
+    let delays: [u64; 5] = index_lock_backoff_ms(override_val)
+    let i: u64 = 0u64
+    while i < delays.len {
+        if !is_index_lock_contention(out) {
+            break
+        }
+        let delay_ms: u64 = delays[i]
+        if delay_ms > 0u64 {
+            std.sys.Clock.sleep(std.time.Duration { ns: (delay_ms * 1_000_000u64).to_i64() })
+        }
+        out = run_output_once(c)?
+        i += 1u64
+    }
+    out
+}
+
+pub fn check(out: GitOutput) fails { overgit.sys.OvergitError } {
+    if !out.success() {
+        let status_label: str = match out.status {
+            .Code { code } => "exit status: $code",
+            .Signal { number } => "signal: $number",
+            .Unknown => "unknown exit status",
+        }
+        let stderr_lossy: str = std.text.from_utf8_lossy(out.stderr.view_of())
+        let trimmed: str = stderr_lossy.trim_end()
+        fail overgit.sys.err("Git exited with $status_label\n$trimmed")
+    }
+}
+
+pub fn GitCmd.run_checked(c: GitCmd) -> Vec<u8> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let out: GitOutput = c.run_output()?
+    check(out)?
+    out.stdout
+}
+
+pub fn GitCmd.run_bytes(c: GitCmd) -> Vec<u8> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    c.run_checked()?
+}
+
+/// Runs `c` with inherited stdin/stdout/stderr, returning its exact exit status (`128 + signal` on signal).
+pub fn GitCmd.run_status(c: GitCmd) -> u8 needs { std.sys.Process, std.sys.Env } fails { overgit.sys.OvergitError } {
+    let env_map: std.sys.EnvMap = build_env_map(c.env_ops)?
+    let argv: Vec<std.bytes.Bytes> = build_raw_argv(c.program, c.args)
+    overgit.sys.run_passthrough_raw(move argv, c.cwd, .Some(env_map))?
+}
+
+pub fn run_output(c: GitCmd) -> GitOutput needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    c.run_output()?
+}
+
+pub fn run_checked(c: GitCmd) -> Vec<u8> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    c.run_checked()?
+}
+
+pub fn run(cwd: str, args: [str]) -> Vec<u8> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let c: GitCmd = command(cwd)
+    c.args(args)
+    c.run_checked()?
+}
+
+/// Decodes Git stdout bytes as strict UTF-8 and strips at most one trailing `'\n'`,
+/// preserving any preceding newlines (e.g. repository paths ending in newlines).
+pub fn text(data: Vec<u8>) -> str fails { overgit.sys.OvergitError } {
+    let s: str = try {
+        std.text.from_utf8_slice(data.view_of())?
+    } catch {
+        std.Malformed { .. } => fail overgit.sys.err("invalid UTF-8 in Git output"),
+    }
+    if s.ends_with("\n") {
+        let trimmed: view str = s[0u64..(s.len() - 1u64)]
+        trimmed.to_owned()
+    } else {
+        s
+    }
+}
+
+/// Splits NUL-delimited Git output into non-empty byte records.
+pub fn records(bytes: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = Vec.new()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i < bytes.len {
+        if bytes[i] == 0u8 {
+            if i > start {
+                let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(i - start)
+                b.push_bytes(bytes[start..i])
+                out.push(std.bytes.Bytes.into_vec(move b))
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    if bytes.len > start {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len - start)
+        b.push_bytes(bytes[start..bytes.len])
+        out.push(std.bytes.Bytes.into_vec(move b))
+    }
+    out
+}
+
+/// Splits a Git record on its first TAB (`0x09`) byte.
+pub fn fields(record: [u8], invalid: str) -> (Vec<u8>, Vec<u8>) fails { overgit.sys.OvergitError } {
+    let i: u64 = 0u64
+    while i < record.len {
+        if record[i] == 9u8 {
+            let left: std.bytes.Bytes = std.bytes.Bytes.with_capacity(i)
+            left.push_bytes(record[0u64..i])
+            let right_len: u64 = record.len - (i + 1u64)
+            let right: std.bytes.Bytes = std.bytes.Bytes.with_capacity(right_len)
+            right.push_bytes(record[(i + 1u64)..record.len])
+            return (std.bytes.Bytes.into_vec(move left), std.bytes.Bytes.into_vec(move right))
+        }
+        i += 1u64
+    }
+    fail overgit.sys.err(invalid)
+}
+
+/// Flags encoded by the tag byte in `git ls-files -v` output.
+@derive(std.Eq, Copy, std.Show)
+pub struct IndexFlags {
+    pub skip: bool,
+    pub assume: bool,
+}
+
+pub fn IndexFlags.from_tag(tag: u8) -> IndexFlags {
+    IndexFlags {
+        skip: tag == 83u8 || tag == 115u8,
+        assume: tag >= 97u8 && tag <= 122u8,
+    }
+}
+
+pub fn IndexFlags.assume_flag(assume: bool) -> str {
+    if assume { "--assume-unchanged" } else { "--no-assume-unchanged" }
+}
+
+pub fn IndexFlags.skip_flag(skip: bool) -> str {
+    if skip { "--skip-worktree" } else { "--no-skip-worktree" }
+}
+
+@derive(std.Eq, std.Show)
+pub struct FlagRecord {
+    pub path: str,
+    pub tag: u8,
+}
+
+/// Parses NUL-delimited `git ls-files -v -z` output into `(path, tag)` entries.
+pub fn flag_records(bytes: [u8]) -> Vec<FlagRecord> {
+    let recs: Vec<Vec<u8>> = records(bytes)
+    let out: Vec<FlagRecord> = Vec.with_capacity(recs.len())
+    for rec in recs {
+        if rec.len() >= 2u64 {
+            let slice: [u8] = rec.view_of()
+            let path_opt: Option<str> = try {
+                .Some(std.text.from_utf8_slice(slice[2u64..slice.len])?)
+            } catch {
+                std.Malformed { .. } => .None,
+            }
+            if path_opt is .Some(path) {
+                out.push(FlagRecord { path, tag: slice[0u64] })
+            }
+        }
+    }
+    out
+}
+
+/// Linear prepared `git update-ref --stdin` transaction.
+/// Holds Git's ref locks until consumed by `RefTransaction.commit(move tx)` or
+/// `RefTransaction.abort(move tx)`, guaranteeing the child process is always reaped.
+pub linear struct RefTransaction {
+    priv child: std.sys.IoChild,
+}
+
+priv fn read_expected_line(
+    mut child: std.sys.IoChild,
+    mut buf: std.bytes.Bytes,
+    mut pos: u64,
+    expected: str,
+) -> bool fails { std.sys.IoError } {
+    loop {
+        let view: [u8] = buf.view_of()
+        let scan: u64 = pos
+        while scan < view.len {
+            if view[scan] == 10u8 {
+                let line_end: u64 = scan + 1u64
+                let line_opt: Option<str> = try {
+                    .Some(std.text.from_utf8_slice(view[pos..line_end])?)
+                } catch {
+                    std.Malformed { .. } => .None,
+                }
+                pos = line_end
+                return match line_opt {
+                    .Some(line) => line == expected,
+                    .None => false,
+                }
+            }
+            scan += 1u64
+        }
+        let n: u64 = child.read_stdout_some(mut buf)?
+        if n == 0u64 {
+            return false
+        }
+    }
+}
+
+pub fn RefTransaction.prepare(c: GitCmd, operations: str) -> RefTransaction needs { std.sys.Process, std.sys.Env } fails { overgit.sys.OvergitError } {
+    let std_cmd: std.sys.Command = build_std_command(c)?
+    std_cmd.args.push("update-ref")
+    std_cmd.args.push("--stdin")
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .Capture,
+        stderr: .Capture,
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.IoChild = try {
+        std.sys.spawn_io(std_cmd, opts)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot start Git update-ref", e),
+    }
+    let payload: str = "start\n${operations}prepare\n"
+    let payload_bytes: Vec<u8> = std.bytes.of_str(payload)
+    let prep_ok: Result<bool, std.sys.IoError> = try {
+        child.write_all(payload_bytes.view_of())?
+        let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let pos: u64 = 0u64
+        let ok1: bool = read_expected_line(mut child, mut buf, mut pos, "start: ok\n")?
+        if !ok1 {
+            .Ok(false)
+        } else {
+            let ok2: bool = read_expected_line(mut child, mut buf, mut pos, "prepare: ok\n")?
+            .Ok(ok2)
+        }
+    } catch {
+        e => .Err(e),
+    }
+    match prep_ok {
+        .Ok(true) => RefTransaction { child },
+        .Ok(false) => {
+            let _ = try std.sys.IoChild.close_exit(move child)
+            fail overgit.sys.err("Git could not prepare the reference transaction")
+        },
+        .Err(_) => {
+            let _ = try std.sys.IoChild.close_exit(move child)
+            fail overgit.sys.err("Git could not prepare the reference transaction")
+        },
+    }
+}
+
+priv fn RefTransaction.pid(tx: RefTransaction) -> u32 {
+    tx.child.pid()
+}
+
+pub fn RefTransaction.commit(move tx: RefTransaction) needs { std.sys.Process } fails { overgit.sys.OvergitError } {
+    let RefTransaction { child } = move tx
+    let commit_bytes: Vec<u8> = std.bytes.of_str("commit\n")
+    let wrote: Result<(), std.sys.IoError> = try {
+        child.write_all(commit_bytes.view_of())?
+        .Ok(())
+    } catch {
+        e => .Err(e),
+    }
+    match wrote {
+        .Ok(()) => {},
+        .Err(_) => {
+            let _ = try std.sys.IoChild.close_exit(move child)
+            fail overgit.sys.err("Git could not commit the reference transaction")
+        },
+    }
+    let exit: std.sys.Exit = try {
+        std.sys.IoChild.close_exit(move child)?
+    } catch {
+        e => fail overgit.sys.io_err("Git could not commit the reference transaction", e),
+    }
+    if !(exit is .Code { code: 0u8 }) {
+        fail overgit.sys.err("Git could not commit the reference transaction")
+    }
+}
+
+/// Cleanly aborts the prepared transaction by closing stdin (so Git releases its ref locks)
+/// and reaping the child process.
+pub fn RefTransaction.abort(move tx: RefTransaction) needs { std.sys.Process } {
+    let RefTransaction { child } = move tx
+    let _ = try std.sys.IoChild.close_exit(move child)
+}
+
+test "git_index_lock_backoff_uses_default_or_valid_override" {
+    assert(index_lock_backoff_ms(.None) == INDEX_LOCK_BACKOFF_MS)
+    assert(index_lock_backoff_ms(.None) == [15u64, 30u64, 60u64, 120u64, 200u64])
+    assert(index_lock_backoff_ms(.Some("1")) == [1u64, 1u64, 1u64, 1u64, 1u64])
+    assert(index_lock_backoff_ms(.Some("0")) == [0u64, 0u64, 0u64, 0u64, 0u64])
+    assert(index_lock_backoff_ms(.Some("")) == INDEX_LOCK_BACKOFF_MS)
+    assert(index_lock_backoff_ms(.Some("abc")) == INDEX_LOCK_BACKOFF_MS)
+}
+
+test "git_index_lock_contention_requires_exit_128_and_all_phrases" {
+    let ok_err: Vec<u8> = std.bytes.of_str("fatal: Unable to create '/repo/.git/index.lock': File exists.\n")
+    assert(is_index_lock_contention(GitOutput { status: .Code { code: 128u8 }, stdout: [], stderr: ok_err }))
+    let wrong_code: Vec<u8> = std.bytes.of_str("fatal: Unable to create '/repo/.git/index.lock': File exists.\n")
+    assert(!is_index_lock_contention(GitOutput { status: .Code { code: 1u8 }, stdout: [], stderr: wrong_code }))
+    let wrong_msg1: Vec<u8> = std.bytes.of_str("fatal: cannot open '/repo/.git/index.lock': File exists.\n")
+    assert(!is_index_lock_contention(GitOutput { status: .Code { code: 128u8 }, stdout: [], stderr: wrong_msg1 }))
+    let wrong_msg2: Vec<u8> = std.bytes.of_str("fatal: Unable to create '/repo/.git/HEAD.lock': File exists.\n")
+    assert(!is_index_lock_contention(GitOutput { status: .Code { code: 128u8 }, stdout: [], stderr: wrong_msg2 }))
+    let wrong_msg3: Vec<u8> = std.bytes.of_str("fatal: Unable to create '/repo/.git/index.lock': Permission denied.\n")
+    assert(!is_index_lock_contention(GitOutput { status: .Code { code: 128u8 }, stdout: [], stderr: wrong_msg3 }))
+}
+
+test "git_text_and_record_parsers" {
+    let one: str = text(std.bytes.of_str("hello\n"))?
+    assert(one == "hello")
+    let two: str = text(std.bytes.of_str("repo\n\n"))?
+    assert(two == "repo\n")
+    let none: str = text(std.bytes.of_str("plain"))?
+    assert(none == "plain")
+
+    let flag_bytes: Vec<u8> = std.bytes.of_str("H tracked\0S hidden\0s both\0")
+    let parsed: Vec<FlagRecord> = flag_records(flag_bytes.view_of())
+    assert(parsed.len() == 3u64)
+    assert(parsed[0u64].path == "tracked" && parsed[0u64].tag == 72u8)
+    assert(parsed[1u64].path == "hidden" && IndexFlags.from_tag(parsed[1u64].tag).skip)
+    assert(!IndexFlags.from_tag(parsed[1u64].tag).assume)
+    assert(IndexFlags.from_tag(parsed[2u64].tag).skip && IndexFlags.from_tag(parsed[2u64].tag).assume)
+}
+
+test "git_large_pipe_does_not_deadlock" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("overgit-git-pipe-")?
+        defer dir.close_quiet()
+        let root: str = dir.path()
+        let _ = run(root, ["init", "-q"])?
+        let ignore_path: str = dir.join(".gitignore")?
+        let ignore_bytes: Vec<u8> = std.bytes.of_str("draft\n")
+        std.sys.Fs.write_atomic(ignore_path, ignore_bytes.view_of())?
+        // 131,072 * 8 bytes = 1 MiB, well above OS pipe buffers (64 KiB)
+        let paths: std.bytes.Bytes = std.bytes.Bytes.with_capacity(131072u64 * 8u64)
+        let chunk: Vec<u8> = std.bytes.of_str("./draft\0")
+        let chunk_slice: [u8] = chunk.view_of()
+        let i: u64 = 0u64
+        while i < 131072u64 {
+            paths.push_bytes(chunk_slice)
+            i += 1u64
+        }
+        let c: GitCmd = command(root)
+        c.env_remove("GIT_LITERAL_PATHSPECS")
+        c.args(["check-ignore", "--no-index", "-z", "--stdin"])
+        c.stdin_bytes(paths.view_of())
+        let resp: GitOutput = c.run_output()?
+        assert(resp.success())
+        assert(resp.stdout.len() == paths.len())
+        assert(resp.stdout.view_of() == paths.view_of())
+    }
+}
+
+test "git_ref_transaction_abort_reaps_child_and_releases_ref_lock" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("overgit-git-reftx-")?
+        defer dir.close_quiet()
+        let root: str = dir.path()
+        let _ = run(root, ["init", "-q"])?
+        let _ = run(root, ["config", "user.name", "Test"])?
+        let _ = run(root, ["config", "user.email", "test@example.com"])?
+        let _ = run(root, ["commit", "--allow-empty", "-m", "init"])?
+        let head: str = text(run(root, ["rev-parse", "HEAD"])?)?
+
+        let tx: RefTransaction = RefTransaction.prepare(command(root), "verify HEAD $head\n")?
+        let child_pid: u32 = tx.pid()
+        RefTransaction.abort(move tx)
+
+        // Verify child process is reaped (kill(pid, 0) fails or ps no longer shows our child).
+        let ps_cmd: std.sys.Command = std.sys.command("ps")
+        ps_cmd.args = ["-o", "ppid=", "-p", "$child_pid"]
+        let ps_out: std.sys.Output = std.sys.Process.run_status(ps_cmd)?
+        let my_pid: u32 = std.sys.Process.pid()
+        let still_owned: bool = if ps_out.status is .Code { code: 0u8 } {
+            ps_out.stdout.trim() == "$my_pid"
+        } else {
+            false
+        }
+        assert(!still_owned)
+
+        // Follow-up transaction must immediately succeed and create the branch ref.
+        let followup: RefTransaction = RefTransaction.prepare(
+            command(root),
+            "create refs/heads/followup $head\n",
+        )?
+        RefTransaction.commit(move followup)?
+        let created: str = text(run(root, ["rev-parse", "refs/heads/followup"])?)?
+        assert(created == head)
+    }
+}
+
+test "git_fields_and_passthrough_exit_status" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess } {
+        let rec: Vec<u8> = std.bytes.of_str("100644 deadbeef 0\tdir/file.txt")
+        let pair: (Vec<u8>, Vec<u8>) = fields(rec.view_of(), "bad")?
+        assert(std.text.from_utf8_slice(pair.0.view_of())? == "100644 deadbeef 0")
+        assert(std.text.from_utf8_slice(pair.1.view_of())? == "dir/file.txt")
+        let bad: Vec<u8> = std.bytes.of_str("no-tab-here")
+        let bad_res: Result<(Vec<u8>, Vec<u8>), overgit.sys.OvergitError> = try {
+            .Ok(fields(bad.view_of(), "invalid record")?)
+        } catch {
+            e => .Err(e),
+        }
+        assert(bad_res.is_err())
+
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("overgit-git-status-")?
+        defer dir.close_quiet()
+        let ok_cmd: GitCmd = scoped_command(dir.path())
+        ok_cmd.arg("--version")
+        let ok_code: u8 = ok_cmd.run_status()?
+        assert(ok_code == 0u8)
+        let bad_cmd: GitCmd = scoped_command(dir.path())
+        bad_cmd.args(["rev-parse", "--git-dir"])
+        let bad_code: u8 = bad_cmd.run_status()?
+        assert(bad_code != 0u8)
+    }
+}

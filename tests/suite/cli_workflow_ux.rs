@@ -307,7 +307,7 @@ fn failed_base_command_never_emits_sync_hint() {
 #[test]
 fn doctor_fix_upgrades_managed_hook_with_removed_apply_command() {
     let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
-    let exe = support::OVERGIT;
+    let exe = support::overgit_bin();
     let outdated_hook = format!(
         "#!/bin/sh\n# BEGIN overgit managed hook\n(\n  if [ \"${{OVERGIT_SKIP_HOOKS:-}}\" != 1 ] && overgit_hook_root=$(git rev-parse --show-toplevel 2>/dev/null && printf .); then\n    overgit_hook_root=${{overgit_hook_root%.}}\n    overgit_hook_root=${{overgit_hook_root%?}}\n    if [ -n \"$overgit_hook_root\" ] && {{ [ -e \"$overgit_hook_root/.overgit/gitdir\" ] || [ -e \"$overgit_hook_root/.overgit/.git\" ]; }}; then\n      '{exe}' -C \"$overgit_hook_root\" apply >/dev/null\n    fi\n  fi\n) </dev/null || true\n# END overgit managed hook\necho user-body\n"
     );

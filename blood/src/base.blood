@@ -1,0 +1,1472 @@
+namespace overgit.base
+
+// Base Git passthrough wrapper (`overgit base ...`): global Git option parsing,
+// recursive Git alias expansion, `clean` / `stash -a` safety enforcement,
+// automatic detach/reattach around worktree-mutating commands, and automatic
+// post-integration sync — full behavioral port of `src/base.rs`.
+
+@derive(Copy, Eq)
+priv enum Hooks {
+    ReadOnly,
+    None,
+    Commit,
+    DetachAttach,
+    IndexedPatch,
+}
+
+priv const TRACK_STAT: str = "core.ignoreStat=false"
+priv const RM_OPTIONS: str = "n,dry-run q,quiet cached f,force r ignore-unmatch sparse pathspec-from-file= pathspec-file-nul"
+priv const APPLY_OPTIONS: str = "exclude= include= p= no-add stat numstat summary check index N,intent-to-add cached unsafe-paths apply 3,3way ours theirs union build-fake-ancestor= z C= whitespace= ignore-space-change ignore-whitespace R,reverse unidiff-zero reject allow-overlap v,verbose q,quiet inaccurate-eof recount directory= allow-empty binary allow-binary-replacement"
+priv const STASH_OPTIONS: str = "p,patch S,staged k,keep-index q,quiet u,include-untracked a,all m,message= U,unified= inter-hunk-context= auto-advance pathspec-from-file= pathspec-file-nul"
+
+priv fn bytes_eq_str(bytes: [u8], s: str) -> bool {
+    if bytes.len() != s.len() {
+        return false
+    }
+    for i in 0u64..bytes.len() {
+        if bytes[i] != s.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_starts_with(bytes: [u8], prefix: [u8]) -> bool {
+    if bytes.len() < prefix.len() {
+        return false
+    }
+    for i in 0u64..prefix.len() {
+        if bytes[i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_starts_with_str(bytes: [u8], prefix: str) -> bool {
+    if bytes.len() < prefix.len() {
+        return false
+    }
+    for i in 0u64..prefix.len() {
+        if bytes[i] != prefix.byte(i) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0u64..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_clone(slice: [u8]) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(slice.len())
+    b.push_bytes(slice)
+    b
+}
+
+priv fn bytes_from_str(s: str) -> std.bytes.Bytes {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    b.push_str(s)
+    b
+}
+
+priv fn clone_bytes_slice(items: [std.bytes.Bytes]) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() {
+        out.push(bytes_clone(items[i].view_of()))
+    }
+    out
+}
+
+priv fn bytes_to_str_opt(bytes: [u8]) -> Option<str> {
+    try {
+        .Some(std.text.from_utf8_slice(bytes)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn is_ascii_whitespace(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 0x0Cu8
+}
+
+priv fn to_ascii_lowercase_bytes(bytes: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(bytes.len())
+    for i in 0u64..bytes.len() {
+        let c: u8 = bytes[i]
+        if c >= 'A' && c <= 'Z' {
+            b.push_byte(c + 32u8)
+        } else {
+            b.push_byte(c)
+        }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn exists_follow_bool(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        overgit.sys.exists_follow(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn exists_follow_checked(path: str) -> bool needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    try {
+        overgit.sys.exists_follow(path)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot inspect $path", e),
+    }
+}
+
+priv fn build_env_removing(key: str) -> std.sys.EnvMap needs { std.sys.Env } fails { overgit.sys.OvergitError } {
+    let entries: Vec<std.sys.EnvEntryBytes> = std.sys.Env.vars_bytes()
+    let map: std.sys.EnvMap = try {
+        std.sys.EnvMap.from_entries_in(.Exact, move entries)?
+    } catch {
+        std.Malformed { .. } => fail overgit.sys.err("malformed host environment"),
+    }
+    std.sys.EnvMap.unset(move map, key)
+}
+
+priv fn build_env_setting(key: str, value: str) -> std.sys.EnvMap needs { std.sys.Env } fails { overgit.sys.OvergitError } {
+    let entries: Vec<std.sys.EnvEntryBytes> = std.sys.Env.vars_bytes()
+    let map: std.sys.EnvMap = try {
+        std.sys.EnvMap.from_entries_in(.Exact, move entries)?
+    } catch {
+        std.Malformed { .. } => fail overgit.sys.err("malformed host environment"),
+    }
+    try {
+        std.sys.EnvMap.set(move map, key, value)?
+    } catch {
+        std.Malformed { .. } => fail overgit.sys.err("invalid environment variable: $key"),
+    }
+}
+
+priv fn env_map_to_strings(m: std.sys.EnvMap) -> Vec<str> {
+    let entries: Vec<std.sys.EnvEntryBytes> = m.entries_bytes()
+    let out: Vec<str> = Vec.with_capacity(entries.len())
+    for entry in entries {
+        let k_opt: Option<str> = bytes_to_str_opt(entry.key.view_of())
+        let v_opt: Option<str> = bytes_to_str_opt(entry.value.view_of())
+        if k_opt is .Some(k) && v_opt is .Some(v) {
+            if !k.is_empty() && !k.contains("=") && !k.contains("\0") && !v.contains("\0") {
+                out.push("$k=$v")
+            }
+        }
+    }
+    out
+}
+
+/// Runs ambient `git <globals...> --no-pager <extra...>` with `GIT_CONFIG` unset,
+/// preserving all other Git environment variables and supporting raw non-UTF-8 arguments.
+priv fn run_git_raw(
+    cwd: str,
+    globals: [std.bytes.Bytes],
+    extra: [std.bytes.Bytes],
+) -> overgit.git.GitOutput needs { std.sys.Process, std.sys.Env } fails { overgit.sys.OvergitError } {
+    let env_map: std.sys.EnvMap = build_env_removing("GIT_CONFIG")?
+    let argv: Vec<std.bytes.Bytes> = Vec.with_capacity(globals.len() + extra.len() + 2u64)
+    argv.push(bytes_from_str("git"))
+    for i in 0u64..globals.len() {
+        argv.push(bytes_clone(globals[i].view_of()))
+    }
+    argv.push(bytes_from_str("--no-pager"))
+    for i in 0u64..extra.len() {
+        argv.push(bytes_clone(extra[i].view_of()))
+    }
+    let raw_cmd: std.sys.RawCommand = std.sys.RawCommand {
+        argv,
+        cwd: cwd.clone(),
+        env: .Some(env_map),
+    }
+    let batch: Vec<std.sys.RawCommand> = Vec.with_capacity(1u64)
+    batch.push(move raw_cmd)
+    let results: Vec<std.sys.BytesOutput> = try {
+        std.sys.run_bytes_batch(batch, 1u64)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot start Git", e),
+    }
+    let res: std.sys.BytesOutput = try {
+        results.pop()?
+    } catch {
+        NotFound => fail overgit.sys.err("missing Git process result"),
+    }
+    if res.spawn is .Some(e) {
+        fail overgit.sys.io_err("cannot start Git", e)
+    }
+    if res.truncated {
+        fail overgit.sys.err("Git output exceeded capture limit")
+    }
+    overgit.git.GitOutput {
+        status: res.status,
+        stdout: res.stdout,
+        stderr: res.stderr,
+    }
+}
+
+priv fn run_git_str(
+    cwd: str,
+    globals: [std.bytes.Bytes],
+    extra_strs: [str],
+) -> overgit.git.GitOutput needs { std.sys.Process, std.sys.Env } fails { overgit.sys.OvergitError } {
+    let extra: Vec<std.bytes.Bytes> = Vec.with_capacity(extra_strs.len())
+    for i in 0u64..extra_strs.len() {
+        extra.push(bytes_from_str(extra_strs[i]))
+    }
+    run_git_raw(cwd, globals, extra.view_of())?
+}
+
+/// Runs ambient `git <globals...> --no-pager <extra...>` with `stdin_data` fed on stdin.
+/// Uses direct `spawn_io` when all arguments are valid UTF-8, and falls back to
+/// `spawn_stdin_raw` with scratch capture files when any argument contains non-UTF-8 bytes.
+priv fn run_git_raw_stdin(
+    cwd: str,
+    globals: [std.bytes.Bytes],
+    extra: [std.bytes.Bytes],
+    stdin_data: [u8],
+) -> overgit.git.GitOutput needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { overgit.sys.OvergitError } {
+    let env_map: std.sys.EnvMap = build_env_removing("GIT_CONFIG")?
+    let all_utf8: bool = true
+    let str_args: Vec<str> = Vec.with_capacity(globals.len() + extra.len() + 1u64)
+    for i in 0u64..globals.len() {
+        match bytes_to_str_opt(globals[i].view_of()) {
+            .Some(s) => str_args.push(move s),
+            .None => {
+                all_utf8 = false
+                break
+            },
+        }
+    }
+    if all_utf8 {
+        str_args.push("--no-pager")
+        for i in 0u64..extra.len() {
+            match bytes_to_str_opt(extra[i].view_of()) {
+                .Some(s) => str_args.push(move s),
+                .None => {
+                    all_utf8 = false
+                    break
+                },
+            }
+        }
+    }
+    if all_utf8 {
+        let env_strs: Vec<str> = env_map_to_strings(env_map)
+        let std_cmd: std.sys.Command = std.sys.command("git")
+        std_cmd.args = str_args
+        std_cmd.cwd = cwd.clone()
+        std_cmd.env = .Some(env_strs)
+        let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+            stdin: .Pipe,
+            stdout: .Capture,
+            stderr: .Capture,
+            own_group: false,
+            reset_sigpipe: true,
+        }
+        let child: std.sys.IoChild = try {
+            std.sys.spawn_io(std_cmd, opts)?
+        } catch {
+            e => fail overgit.sys.io_err("cannot start Git", e),
+        }
+        let write_err: Option<std.sys.IoError> = try {
+            child.write_all(stdin_data)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        child.close_stdin()
+        let out_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let err_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+        let drain_res: Result<(), std.sys.IoError> = try {
+            loop {
+                let n: u64 = child.read_stdout_some(mut out_buf)?
+                if n == 0u64 {
+                    break
+                }
+            }
+            loop {
+                let n: u64 = child.read_stderr_some(mut err_buf)?
+                if n == 0u64 {
+                    break
+                }
+            }
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match drain_res {
+            .Ok(()) => {},
+            .Err(e) => {
+                std.sys.IoChild.abort(move child)
+                fail overgit.sys.io_err("cannot read Git output", e)
+            },
+        }
+        let status: std.sys.Exit = try {
+            std.sys.IoChild.close_exit(move child)?
+        } catch {
+            e => fail overgit.sys.io_err("cannot wait for Git", e),
+        }
+        if status is .Code { code: 0u8 } {
+            if write_err is .Some(e) {
+                fail overgit.sys.io_err("cannot write to Git stdin", e)
+            }
+        }
+        return overgit.git.GitOutput {
+            status,
+            stdout: std.bytes.Bytes.into_vec(move out_buf),
+            stderr: std.bytes.Bytes.into_vec(move err_buf),
+        }
+    }
+
+    // Raw-byte fallback when any argument is non-UTF-8.
+    let scratch: overgit.repo.ScratchDir = overgit.repo.ScratchDir.new("overgit-parseopt-")?
+    defer overgit.repo.ScratchDir.close_quiet(move scratch)
+    let out_path: str = overgit.repo.path_join(scratch.path, "stdout")
+    let err_path: str = overgit.repo.path_join(scratch.path, "stderr")
+    let argv: Vec<std.bytes.Bytes> = Vec.with_capacity(globals.len() + extra.len() + 2u64)
+    argv.push(bytes_from_str("git"))
+    for i in 0u64..globals.len() {
+        argv.push(bytes_clone(globals[i].view_of()))
+    }
+    argv.push(bytes_from_str("--no-pager"))
+    for i in 0u64..extra.len() {
+        argv.push(bytes_clone(extra[i].view_of()))
+    }
+    let raw_cmd: std.sys.RawCommand = std.sys.RawCommand {
+        argv,
+        cwd: cwd.clone(),
+        env: .Some(env_map),
+    }
+    let opts: std.sys.SpawnOptions = std.sys.SpawnOptions {
+        stdin: .Pipe,
+        stdout: .File { path: out_path.clone(), append: false },
+        stderr: .File { path: err_path.clone(), append: false },
+        own_group: false,
+        reset_sigpipe: true,
+    }
+    let child: std.sys.PipeChild = try {
+        std.sys.spawn_stdin_raw(raw_cmd, opts)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot start Git", e),
+    }
+    let write_err: Option<std.sys.IoError> = try {
+        child.write_all(stdin_data)?
+        .None
+    } catch {
+        e => .Some(e),
+    }
+    child.close_stdin()
+    let status: std.sys.Exit = try {
+        std.sys.PipeChild.close_exit(move child)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot wait for Git", e),
+    }
+    if status is .Code { code: 0u8 } {
+        if write_err is .Some(e) {
+            fail overgit.sys.io_err("cannot write to Git stdin", e)
+        }
+    }
+    let stdout: Vec<u8> = try {
+        std.sys.Fs.read(out_path)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot read Git stdout", e),
+    }
+    let stderr: Vec<u8> = try {
+        std.sys.Fs.read(err_path)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot read Git stderr", e),
+    }
+    overgit.git.GitOutput {
+        status,
+        stdout,
+        stderr,
+    }
+}
+
+priv fn run_passthrough(
+    cwd: str,
+    args: [std.bytes.Bytes],
+    skip_hooks: bool,
+) -> u8 needs { std.sys.Process, std.sys.Env } fails { overgit.sys.OvergitError } {
+    let argv: Vec<std.bytes.Bytes> = Vec.with_capacity(args.len() + 1u64)
+    argv.push(bytes_from_str("git"))
+    for i in 0u64..args.len() {
+        argv.push(bytes_clone(args[i].view_of()))
+    }
+    let env_opt: Option<std.sys.EnvMap> = if skip_hooks {
+        .Some(build_env_setting("OVERGIT_SKIP_HOOKS", "1")?)
+    } else {
+        .None
+    }
+    overgit.sys.run_passthrough_raw(move argv, cwd, move env_opt)?
+}
+
+priv fn raw_stash_has_all(args: [std.bytes.Bytes]) -> bool {
+    let all: bool = false
+    let i: u64 = 0u64
+    while i < args.len() {
+        let bytes: [u8] = args[i].view_of()
+        if bytes_eq_str(bytes, "--") {
+            break
+        }
+        if bytes_eq_str(bytes, "-m")
+            || bytes_eq_str(bytes, "--message")
+            || bytes_eq_str(bytes, "-U")
+            || bytes_eq_str(bytes, "--unified")
+            || bytes_eq_str(bytes, "--inter-hunk-context")
+            || bytes_eq_str(bytes, "--pathspec-from-file")
+        {
+            i += 2u64
+            continue
+        }
+        if bytes_eq_str(bytes, "--all") {
+            all = true
+        } else if bytes_eq_str(bytes, "--no-all") {
+            all = false
+        } else if bytes.len() > 1u64 && bytes[0u64] == '-' && !bytes_starts_with_str(bytes, "--") {
+            let short: [u8] = bytes[1u64..bytes.len()]
+            for pos in 0u64..short.len() {
+                let b: u8 = short[pos]
+                if b == 'a' {
+                    all = true
+                } else if b == 'm' || b == 'U' {
+                    if pos + 1u64 == short.len() {
+                        i += 1u64
+                    }
+                    break
+                }
+            }
+        }
+        i += 1u64
+    }
+    all
+}
+
+priv fn clean_insert_index(args: [std.bytes.Bytes]) -> u64 {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let bytes: [u8] = args[i].view_of()
+        if bytes_eq_str(bytes, "--") {
+            return i
+        }
+        if bytes_eq_str(bytes, "--exclude") {
+            i += 2u64
+            continue
+        }
+        if bytes.len() > 1u64 && bytes[0u64] == '-' && !bytes_starts_with_str(bytes, "--") {
+            let short: [u8] = bytes[1u64..bytes.len()]
+            let e_pos: Option<u64> = .None
+            for pos in 0u64..short.len() {
+                if short[pos] == 'e' {
+                    e_pos = .Some(pos)
+                    break
+                }
+            }
+            if e_pos is .Some(pos) && pos + 1u64 == short.len() {
+                i += 2u64
+                continue
+            }
+        }
+        i += 1u64
+    }
+    args.len()
+}
+
+priv fn clean_rule(
+    cwd: str,
+    globals: [std.bytes.Bytes],
+    root: str,
+    args: [std.bytes.Bytes],
+    flags: [std.bytes.Bytes],
+    parsed: bool,
+) -> Option<[str; 3]> needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { overgit.sys.OvergitError } {
+    let refusal: str = "refusing clean flags that could delete .overgit. Use a single -f with overgit base -c clean.requireForce=true clean -f and your other options and paths."
+    if exists_follow_bool(overgit.repo.path_join(root, overgit.repo.LEGACY_OVERLAY_GIT_DIR)) {
+        let clean_args: Vec<std.bytes.Bytes> = []
+        clean_args.push(bytes_from_str("clean"))
+        clean_args.push(bytes_from_str("-ndx"))
+        for i in 0u64..flags.len() {
+            let w: [u8] = flags[i].view_of()
+            if bytes_eq_str(w, "--force") || bytes_eq_str(w, "--no-force") {
+                clean_args.push(bytes_clone(w))
+            }
+        }
+        if !parsed {
+            // Unknown options may consume operands. Overestimate force on this error path.
+            let f_count: u64 = 0u64
+            for i in 0u64..args.len() {
+                let w: [u8] = args[i].view_of()
+                for j in 0u64..w.len() {
+                    if w[j] == 'f' && f_count < 2u64 {
+                        clean_args.push(bytes_from_str("-f"))
+                        f_count += 1u64
+                    }
+                }
+                if f_count >= 2u64 {
+                    break
+                }
+            }
+        }
+        clean_args.push(bytes_from_str("--"))
+        clean_args.push(bytes_from_str(overgit.repo.path_join(root, ".overgit")))
+        let probe: overgit.git.GitOutput = run_git_raw(cwd, globals, clean_args.view_of())?
+        overgit.git.check(probe)?
+        if !probe.stdout.is_empty() {
+            fail overgit.sys.err(refusal)
+        }
+        return .None
+    }
+    if !parsed {
+        fail overgit.sys.err(refusal)
+    }
+    let force_level: u64 = 0u64
+    for i in 0u64..flags.len() {
+        let f: [u8] = flags[i].view_of()
+        if bytes_eq_str(f, "--force") {
+            force_level += 1u64
+        } else if bytes_eq_str(f, "--no-force") {
+            force_level = 0u64
+        }
+    }
+    let rf_out: overgit.git.GitOutput = run_git_str(
+        cwd,
+        globals,
+        ["config", "--type=bool", "--default=true", "--get", "clean.requireForce"],
+    )?
+    overgit.git.check(rf_out)?
+    let require_force: bool = overgit.git.text(rf_out.stdout)? == "true"
+    if !(force_level < 2u64 && require_force) {
+        fail overgit.sys.err(refusal)
+    }
+    let ignore_only: bool = false
+    for i in 0u64..flags.len() {
+        if bytes_eq_str(flags[i].view_of(), "-X") {
+            ignore_only = true
+            break
+        }
+    }
+    if ignore_only {
+        .Some(["!/.overgit", "!/.overgit/", "!/.overgit/**"])
+    } else {
+        .Some(["/.overgit", "/.overgit/", "/.overgit/**"])
+    }
+}
+
+priv fn last_flag_pos(flags: [std.bytes.Bytes], name: str) -> Option<u64> {
+    let found: Option<u64> = .None
+    for i in 0u64..flags.len() {
+        if bytes_eq_str(flags[i].view_of(), name) {
+            found = .Some(i)
+        }
+    }
+    found
+}
+
+priv fn flag_on(flags: [std.bytes.Bytes], name: str) -> bool {
+    let pos: Option<u64> = last_flag_pos(flags, "--$name")
+    let neg: Option<u64> = last_flag_pos(flags, "--no-$name")
+    match (pos, neg) {
+        (.Some(p), .Some(n)) => p > n,
+        (.Some(_), .None) => true,
+        (.None, _) => false,
+    }
+}
+
+priv fn rule(
+    cwd: str,
+    globals: [std.bytes.Bytes],
+    root: str,
+    args: [std.bytes.Bytes],
+) -> (Hooks, Option<[str; 3]>, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { overgit.sys.OvergitError } {
+    let option: Option<str> = if args.len() > 1u64 {
+        bytes_to_str_opt(args[1u64].view_of())
+    } else {
+        .None
+    }
+    let parse_offset: u64 = 1u64
+    let cmd_name: str = bytes_to_str_opt(args[0u64].view_of()) ?? ""
+    if option is .Some(opt) && opt == "-h" {
+        return (.ReadOnly, .None, false)
+    }
+    let spec_raw: str = if cmd_name == "mv" {
+        "v,verbose f,force n,dry-run k sparse"
+    } else if cmd_name == "rm" {
+        RM_OPTIONS
+    } else if cmd_name == "clean" {
+        "q,quiet n,dry-run f,force i,interactive d e,exclude= x X"
+    } else if cmd_name == "apply" {
+        APPLY_OPTIONS
+    } else if cmd_name == "commit" {
+        return (.Commit, .None, false)
+    } else if cmd_name == "stash" {
+        let is_readonly_stash: bool = match option {
+            .Some(opt) => opt == "list" || opt == "show",
+            .None => false,
+        }
+        if is_readonly_stash {
+            return (.ReadOnly, .None, false)
+        }
+        let is_push_like: bool = match option {
+            .None => true,
+            .Some(opt) => opt == "push" || opt == "save" || opt.starts_with("-"),
+        }
+        if is_push_like {
+            if option is .Some(opt) && (opt == "push" || opt == "save") {
+                parse_offset = 2u64
+            }
+            STASH_OPTIONS
+        } else {
+            return (.DetachAttach, .None, false)
+        }
+    } else if cmd_name == "status"
+        || cmd_name == "diff"
+        || cmd_name == "log"
+        || cmd_name == "show"
+        || cmd_name == "blame"
+        || cmd_name == "grep"
+        || cmd_name == "rev-parse"
+        || cmd_name == "ls-files"
+        || cmd_name == "help"
+    {
+        return (.ReadOnly, .None, false)
+    } else if cmd_name == "pull"
+        || cmd_name == "merge"
+        || cmd_name == "rebase"
+        || cmd_name == "cherry-pick"
+        || cmd_name == "revert"
+        || cmd_name == "am"
+    {
+        let is_abort: bool = false
+        for i in 1u64..args.len() {
+            if bytes_eq_str(args[i].view_of(), "--abort") {
+                is_abort = true
+                break
+            }
+        }
+        return (.DetachAttach, .None, !is_abort)
+    } else if cmd_name == "checkout"
+        || cmd_name == "switch"
+        || cmd_name == "reset"
+        || cmd_name == "restore"
+        || cmd_name == "bisect"
+    {
+        return (.DetachAttach, .None, false)
+    } else {
+        return (.None, .None, false)
+    }
+
+    let parse_args: [std.bytes.Bytes] = if parse_offset <= args.len() {
+        args[parse_offset..args.len()]
+    } else {
+        args[args.len()..args.len()]
+    }
+    let spec: str = "options\n--\n${spec_raw.replace(" ", " \n")} \n"
+    let parse_extra: Vec<std.bytes.Bytes> = Vec.with_capacity(parse_args.len() + 4u64)
+    parse_extra.push(bytes_from_str("rev-parse"))
+    parse_extra.push(bytes_from_str("--parseopt"))
+    parse_extra.push(bytes_from_str("--stuck-long"))
+    parse_extra.push(bytes_from_str("--"))
+    for i in 0u64..parse_args.len() {
+        parse_extra.push(bytes_clone(parse_args[i].view_of()))
+    }
+    let spec_bytes: Vec<u8> = std.bytes.of_str(spec)
+    let out: overgit.git.GitOutput = run_git_raw_stdin(cwd, globals, parse_extra.view_of(), spec_bytes.view_of())?
+    let stdout_view: [u8] = out.stdout.view_of()
+    let is_parsed: bool = bytes_starts_with_str(stdout_view, "set -- ")
+    if !is_parsed && !stdout_view.is_empty() {
+        // Git printed help or completion.
+        return (.ReadOnly, .None, false)
+    }
+    let parsed_slice: [u8] = if is_parsed {
+        stdout_view[7u64..stdout_view.len()]
+    } else {
+        stdout_view[0u64..0u64]
+    }
+    let .Some(words) = alias_words(parsed_slice) else {
+        fail overgit.sys.err("invalid Git option list")
+    }
+    let sep_idx: u64 = words.len()
+    for i in 0u64..words.len() {
+        if bytes_eq_str(words[i].view_of(), "--") {
+            sep_idx = i
+            break
+        }
+    }
+    let flags: [std.bytes.Bytes] = words.view_of()[0u64..sep_idx]
+    let ancestor: bool = false
+    for i in 0u64..flags.len() {
+        if bytes_starts_with_str(flags[i].view_of(), "--build-fake-ancestor=") {
+            ancestor = true
+            break
+        }
+    }
+    let report: bool = flag_on(flags, "stat")
+        || flag_on(flags, "numstat")
+        || flag_on(flags, "check")
+        || flag_on(flags, "summary")
+    if flag_on(flags, "dry-run") || (report && !flag_on(flags, "apply") && !ancestor) {
+        return (.ReadOnly, .None, false)
+    }
+    if bytes_eq_str(args[0u64].view_of(), "stash")
+        && !exists_follow_bool(overgit.repo.path_join(root, overgit.repo.LEGACY_OVERLAY_GIT_DIR))
+    {
+        let stash_all: bool = if is_parsed {
+            flag_on(flags, "all")
+        } else {
+            raw_stash_has_all(parse_args)
+        }
+        if stash_all {
+            fail overgit.sys.err("refusing stash -a or --all: stashing ignored files would sweep .overgit/ into the base stash; use -u or --include-untracked instead")
+        }
+    }
+    let clean_excludes: Option<[str; 3]> = if bytes_eq_str(args[0u64].view_of(), "clean") {
+        clean_rule(cwd, globals, root, args, flags, is_parsed)?
+    } else {
+        .None
+    }
+    let index: bool = flag_on(flags, "index") || flag_on(flags, "3way")
+    let kind: Hooks = if index { .IndexedPatch } else { .DetachAttach }
+    (kind, clean_excludes, false)
+}
+
+priv fn subcommand(args: [std.bytes.Bytes]) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let arg: [u8] = args[i].view_of()
+        if bytes_eq_str(arg, "-C")
+            || bytes_eq_str(arg, "-c")
+            || bytes_eq_str(arg, "--git-dir")
+            || bytes_eq_str(arg, "--work-tree")
+            || bytes_eq_str(arg, "--namespace")
+            || bytes_eq_str(arg, "--config-env")
+            || bytes_eq_str(arg, "--super-prefix")
+            || bytes_eq_str(arg, "--shallow-file")
+            || bytes_eq_str(arg, "--attr-source")
+        {
+            if i + 1u64 >= args.len() {
+                return .None
+            }
+            i += 2u64
+            continue
+        }
+        if bytes_eq_str(arg, "-h")
+            || bytes_eq_str(arg, "--help")
+            || bytes_eq_str(arg, "-v")
+            || bytes_eq_str(arg, "--version")
+            || bytes_eq_str(arg, "--list-cmds")
+            || bytes_eq_str(arg, "--info-path")
+            || bytes_eq_str(arg, "--man-path")
+            || bytes_eq_str(arg, "--html-path")
+            || bytes_eq_str(arg, "--exec-path")
+            || bytes_starts_with_str(arg, "--list-cmds=")
+        {
+            return .None
+        }
+        if !arg.is_empty() && arg[0u64] == '-' {
+            i += 1u64
+            continue
+        }
+        if i + 1u64 < args.len() && bytes_eq_str(args[i + 1u64].view_of(), "--help") {
+            return .None
+        }
+        return .Some(i)
+    }
+    .None
+}
+
+priv fn listed(
+    cwd: str,
+    globals: [std.bytes.Bytes],
+    args: [str],
+    name: [u8],
+) -> bool needs { std.sys.Process, std.sys.Env } fails { overgit.sys.OvergitError } {
+    let out: overgit.git.GitOutput = run_git_str(cwd, globals, args)?
+    overgit.git.check(out)?
+    let buf: [u8] = out.stdout.view_of()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= buf.len() {
+        if i == buf.len() || buf[i] == '\n' {
+            if bytes_eq(buf[start..i], name) {
+                return true
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn git_path(
+    cwd: str,
+    globals: [std.bytes.Bytes],
+    option: str,
+) -> Option<str> needs { std.sys.Process, std.sys.Env } fails { overgit.sys.OvergitError } {
+    let out: overgit.git.GitOutput = run_git_str(cwd, globals, ["rev-parse", option.clone()])?
+    if !out.success() {
+        return .None
+    }
+    let slice: [u8] = out.stdout.view_of()
+    let trimmed: [u8] = if !slice.is_empty() && slice[slice.len() - 1u64] == '\n' {
+        slice[0u64..(slice.len() - 1u64)]
+    } else {
+        slice
+    }
+    let path: str = try {
+        std.text.from_utf8_slice(trimmed)?
+    } catch {
+        std.Malformed { .. } => fail overgit.sys.err("non-UTF-8 Git path"),
+    }
+    .Some(path)
+}
+
+/// Git alias quoting allows a backslash escape anywhere outside single quotes.
+priv fn alias_words(value: [u8]) -> Option<Vec<std.bytes.Bytes>> {
+    let words: Vec<std.bytes.Bytes> = []
+    let cur: std.bytes.Bytes = std.bytes.Bytes.new()
+    let quote: u8 = 0u8
+    let i: u64 = 0u64
+    while i < value.len() {
+        let c: u8 = value[i]
+        i += 1u64
+        if c == '\\' && quote != '\'' {
+            if i >= value.len() {
+                return .None
+            }
+            cur.push_byte(value[i])
+            i += 1u64
+        } else if (c == '\'' || c == '"') && quote == 0u8 {
+            quote = c
+        } else if quote != 0u8 && quote == c {
+            quote = 0u8
+        } else if quote == 0u8 && is_ascii_whitespace(c) {
+            while i < value.len() && is_ascii_whitespace(value[i]) {
+                i += 1u64
+            }
+            words.push(move cur)
+            cur = std.bytes.Bytes.new()
+        } else {
+            cur.push_byte(c)
+        }
+    }
+    words.push(move cur)
+    if quote == 0u8 {
+        .Some(words)
+    } else {
+        .None
+    }
+}
+
+priv fn split_nul_slices(bytes: [u8]) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    while i <= bytes.len() {
+        if i == bytes.len() || bytes[i] == 0u8 {
+            out.push((start, i))
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Config order decides between `alias.NAME` and Git's newer `[alias "NAME"] command`.
+priv fn alias(
+    cwd: str,
+    globals: [std.bytes.Bytes],
+    name: [u8],
+) -> Option<Vec<std.bytes.Bytes>> needs { std.sys.Process, std.sys.Env } fails { overgit.sys.OvergitError } {
+    let out: overgit.git.GitOutput = run_git_str(cwd, globals, ["config", "-z", "--get-regexp", "^alias\\."])?
+    let buf: [u8] = out.stdout.view_of()
+    let row_spans: Vec<(u64, u64)> = split_nul_slices(buf)
+
+    let dotted: bool = false
+    for i in 0u64..name.len() {
+        if name[i] == '.' {
+            dotted = true
+            break
+        }
+    }
+    let classic_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name.len() + 7u64)
+    classic_b.push_str("alias.")
+    let lower_name: Vec<u8> = to_ascii_lowercase_bytes(name)
+    classic_b.push_bytes(lower_name.view_of())
+    classic_b.push_byte('\n')
+    let classic: Vec<u8> = std.bytes.Bytes.into_vec(move classic_b)
+
+    let group_b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(name.len() + 15u64)
+    group_b.push_str("alias.")
+    group_b.push_bytes(name)
+    group_b.push_str(".command\n")
+    let group: Vec<u8> = std.bytes.Bytes.into_vec(move group_b)
+
+    let has_group_row: bool = false
+    for i in 0u64..row_spans.len() {
+        let (s, e): (u64, u64) = row_spans[i]
+        if bytes_starts_with(buf[s..e], group.view_of()) {
+            has_group_row = true
+            break
+        }
+    }
+    let sections: bool = if dotted || has_group_row {
+        let needle: Vec<u8> = std.bytes.of_str("alias.*.command")
+        listed(cwd, globals, ["help", "--config"], needle.view_of())?
+    } else {
+        false
+    }
+    let use_classic: bool = !sections || !dotted
+
+    let matched_val: Option<Vec<u8>> = .None
+    let idx: u64 = row_spans.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let (s, e): (u64, u64) = row_spans[idx]
+        let row: [u8] = buf[s..e]
+        if sections && bytes_starts_with(row, group.view_of()) {
+            let v: std.bytes.Bytes = bytes_clone(row[group.len()..row.len()])
+            matched_val = .Some(std.bytes.Bytes.into_vec(move v))
+            break
+        }
+        if use_classic && bytes_starts_with(row, classic.view_of()) {
+            let v: std.bytes.Bytes = bytes_clone(row[classic.len()..row.len()])
+            matched_val = .Some(std.bytes.Bytes.into_vec(move v))
+            break
+        }
+    }
+    let .Some(val_vec) = matched_val else {
+        return .None
+    }
+    let val_slice: [u8] = val_vec.view_of()
+    if !val_slice.is_empty() && val_slice[0u64] == '!' {
+        return .None
+    }
+    let expansion: Option<Vec<std.bytes.Bytes>> = alias_words(val_slice)
+    if expansion.is_some() && listed(cwd, globals, ["--list-cmds=builtins,main,others"], name)? {
+        return .None
+    }
+    expansion
+}
+
+priv fn seen_contains(seen: [std.bytes.Bytes], target: [u8]) -> bool {
+    for i in 0u64..seen.len() {
+        if bytes_eq(seen[i].view_of(), target) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn splice_replace_one(
+    items: [std.bytes.Bytes],
+    at: u64,
+    replacement: [std.bytes.Bytes],
+) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = Vec.with_capacity(items.len() - 1u64 + replacement.len())
+    for i in 0u64..at {
+        out.push(bytes_clone(items[i].view_of()))
+    }
+    for i in 0u64..replacement.len() {
+        out.push(bytes_clone(replacement[i].view_of()))
+    }
+    for i in (at + 1u64)..items.len() {
+        out.push(bytes_clone(items[i].view_of()))
+    }
+    out
+}
+
+priv fn splice_insert_excludes(
+    items: [std.bytes.Bytes],
+    at: u64,
+    excludes: [str; 3],
+) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = Vec.with_capacity(items.len() + 6u64)
+    for i in 0u64..at {
+        out.push(bytes_clone(items[i].view_of()))
+    }
+    for i in 0u64..excludes.len {
+        out.push(bytes_from_str("-e"))
+        out.push(bytes_from_str(excludes[i]))
+    }
+    for i in at..items.len() {
+        out.push(bytes_clone(items[i].view_of()))
+    }
+    out
+}
+
+priv fn hooks(
+    cwd: str,
+    mut args: Vec<std.bytes.Bytes>,
+    root: str,
+) -> (Hooks, bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { overgit.sys.OvergitError } {
+    let expanded: Vec<std.bytes.Bytes> = clone_bytes_slice(args.view_of())
+    let seen: Vec<std.bytes.Bytes> = []
+    for _step in 0u64..16u64 {
+        let .Some(i) = subcommand(expanded.view_of()) else {
+            return (.None, false)
+        }
+        if seen_contains(seen.view_of(), expanded[i].view_of()) {
+            // Git handles invalid invocations and alias cycles.
+            return (.None, false)
+        }
+        seen.push(bytes_clone(expanded[i].view_of()))
+        let globals: [std.bytes.Bytes] = expanded.view_of()[0u64..i]
+        let alias_res: Option<Vec<std.bytes.Bytes>> = alias(cwd, globals, expanded[i].view_of())?
+        match alias_res {
+            .Some(words) => {
+                expanded = splice_replace_one(expanded.view_of(), i, words.view_of())
+            },
+            .None => {
+                let cmd_slice: [std.bytes.Bytes] = expanded.view_of()[i..expanded.len()]
+                let (hook_kind, clean_excludes, integration): (Hooks, Option<[str; 3]>, bool) = rule(cwd, globals, root, cmd_slice)?
+                if clean_excludes is .Some(excludes) {
+                    let after: [std.bytes.Bytes] = expanded.view_of()[(i + 1u64)..expanded.len()]
+                    let insert_at: u64 = i + 1u64 + clean_insert_index(after)
+                    args = splice_insert_excludes(expanded.view_of(), insert_at, excludes)
+                }
+                return (hook_kind, integration)
+            },
+        }
+    }
+    fail overgit.sys.err("Git alias chain is too deep; run overgit base with the expanded command")
+}
+
+priv fn auto_attach(
+    repo: overgit.repo.Repo,
+) -> bool needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let .Some(state) = overgit.ops.detached_state(repo)? else {
+        fail overgit.sys.err("cannot read detached state")
+    }
+    if !state.complete {
+        fail overgit.sys.err("incomplete detach; run overgit attach to restore saved overlay content")
+    }
+    state.auto_attach
+}
+
+priv fn changed_base_path(
+    mut repo: overgit.repo.Repo,
+) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let manifest: overgit.model.Manifest = repo.manifest()?
+    let staged: Vec<u8> = repo.base([
+        "diff",
+        "--cached",
+        "--ita-visible-in-index",
+        "--no-renames",
+        "--name-only",
+        "-z",
+    ])?
+    let staged_view: [u8] = staged.view_of()
+    let spans: Vec<(u64, u64)> = split_nul_slices(staged_view)
+    for i in 0u64..spans.len() {
+        let (s, e): (u64, u64) = spans[i]
+        if s < e {
+            if bytes_to_str_opt(staged_view[s..e]) is .Some(path) {
+                if manifest.manages_tracked(path) {
+                    return .Some(path)
+                }
+            }
+        }
+    }
+    let managed: std.BTreeMap<str, overgit.model.Kind> = repo.managed_files(manifest)?
+    let keys: Vec<str> = []
+    managed.for_each { k, _v =>
+        keys.push(k.clone())
+    }
+    let layout_repo: overgit.repo.Repo = repo.with_layout(keys.view_of())
+    for i in 0u64..keys.len() {
+        let path: str = keys[i].clone()
+        if layout_repo.work(path)? != layout_repo.indexed(path, false)? {
+            return .Some(path)
+        }
+    }
+    .None
+}
+
+priv fn count_sync_needed(
+    mut repo: overgit.repo.Repo,
+) -> u64 needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    let manifest: overgit.model.Manifest = match try repo.manifest() {
+        .Ok(m) => m,
+        .Err(_) => return 0u64,
+    }
+    if manifest.entries.is_empty() {
+        return 0u64
+    }
+    let inspected: overgit.repo.Repo = repo.clone_shallow()
+    let managed: std.BTreeMap<str, overgit.model.Kind> = match try inspected.managed_files(manifest) {
+        .Ok(m) => m,
+        .Err(_) => return 0u64,
+    }
+    let keys: Vec<str> = []
+    managed.for_each { k, _v =>
+        keys.push(k.clone())
+    }
+    let layout_repo: overgit.repo.Repo = inspected.with_layout(keys.view_of())
+    let entry_paths: Vec<str> = []
+    manifest.entries.for_each { path, _entry =>
+        entry_paths.push(path.clone())
+    }
+    let count: u64 = 0u64
+    for i in 0u64..entry_paths.len() {
+        let path: str = entry_paths[i].clone()
+        let .Some(entry) = manifest.entries.get_cloned(path) else {
+            continue
+        }
+        let current_res: Result<Option<overgit.model.Snapshot>, overgit.sys.OvergitError> = try layout_repo.tree_snapshot(path, false)
+        let needed: bool = match current_res {
+            .Err(_) => false,
+            .Ok(current) => match entry.kind {
+                .Add => current.is_some(),
+                .Replace => current.is_none(),
+                .Override => current != entry.base,
+                .Delete => current != entry.base,
+            },
+        }
+        if needed {
+            count += 1u64
+        }
+    }
+    count
+}
+
+priv fn finish(
+    root: str,
+    notify: bool,
+) -> Option<overgit.repo.Repo> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    // Rediscover after Git changes the index. Repo caches path spellings and gitlinks.
+    let repo: overgit.repo.Repo = overgit.repo.Repo.discover(root)?
+    if repo.base_operation()? is .Some(operation) {
+        if notify {
+            std.sys.Stdio.eprintln("overgit: overlay remains detached ($operation).")
+            std.sys.Stdio.eprintln("Finish or abort with overgit base, or run overgit attach once Git is idle.")
+        }
+        return .None
+    }
+    if changed_base_path(mut repo)? is .Some(path) {
+        if notify {
+            let quoted: str = overgit.format.debug_quote(path)
+            std.sys.Stdio.eprintln("overgit: overlay remains detached because $quoted has base changes.")
+            std.sys.Stdio.eprintln("Review with overgit base status, then commit or discard with overgit base.")
+        }
+        return .None
+    }
+    repo.assert_no_sync()?
+    repo.assert_no_pull()?
+    let _ = overgit.ops.reconcile(mut repo, false, false, true)?
+    .Some(repo)
+}
+
+priv fn post_reattach(
+    mut reattached_repo: overgit.repo.Repo,
+    before_head: Option<str>,
+    had_base_op: bool,
+    integration: bool,
+    user_quiet: bool,
+) -> u8 needs { overgit.format.ColorConfig, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty } fails { overgit.sys.OvergitError } {
+    let after_head: Option<str> = match try reattached_repo.head(false) {
+        .Ok(h) => h,
+        .Err(_) => .None,
+    }
+    let head_moved: bool = after_head != before_head
+    if head_moved || had_base_op {
+        if integration {
+            return overgit.sync.run_auto(mut reattached_repo, user_quiet)?
+        }
+        if !user_quiet {
+            let changed: u64 = count_sync_needed(mut reattached_repo)
+            if changed == 1u64 {
+                overgit.format.eprintln_labeled(
+                    "",
+                    "overgit:",
+                    .Info,
+                    "upstream changed 1 owned path; run overgit sync to merge it.",
+                )
+            } else if changed > 1u64 {
+                overgit.format.eprintln_labeled(
+                    "",
+                    "overgit:",
+                    .Info,
+                    "upstream changed $changed owned paths; run overgit sync to merge them.",
+                )
+            }
+        }
+    }
+    0u8
+}
+
+/// Runs a base Git command with Overgit safety guards, automatic detach/reattach,
+/// and post-integration auto-sync. Preserves raw non-UTF-8 arguments and exact exit codes.
+pub fn run(
+    cwd: str,
+    args: [std.bytes.Bytes],
+    user_quiet: bool,
+) -> u8 needs { overgit.format.ColorConfig, std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio, std.sys.Tty } fails { overgit.sys.OvergitError } {
+    let .Some(i) = subcommand(args) else {
+        return run_passthrough(cwd, args, false)?
+    }
+    let globals: [std.bytes.Bytes] = args[0u64..i]
+    let root: str = match git_path(cwd, globals, "--show-toplevel")? {
+        .Some(r) => if overgit.repo.Repo.has_overlay_at(r)? {
+            r
+        } else {
+            return run_passthrough(cwd, args, false)?
+        },
+        .None => return run_passthrough(cwd, args, false)?,
+    }
+    let child_args: Vec<std.bytes.Bytes> = clone_bytes_slice(args)
+    let (hook_kind, integration): (Hooks, bool) = hooks(cwd, mut child_args, root)?
+    let writes: bool = (hook_kind is .DetachAttach) || (hook_kind is .IndexedPatch)
+    let detached_marker: str = overgit.repo.path_join(root, ".overgit/local/detached.json")
+    if !writes && !exists_follow_checked(detached_marker)? {
+        return run_passthrough(cwd, child_args.view_of(), false)?
+    }
+    let repo: overgit.repo.Repo = overgit.repo.Repo.discover(root)?
+    let same: bool = match git_path(cwd, globals, "--absolute-git-dir")? {
+        .Some(p) => p == repo.git_dir,
+        .None => false,
+    }
+    if !same {
+        fail overgit.sys.err("Git directory does not match the base worktree")
+    }
+    // Reads can run inside a hook. Older hooks must see the repository lock during writes.
+    let read_result: Option<Result<u8, overgit.sys.OvergitError>> = if hook_kind is .ReadOnly {
+        .Some(try run_passthrough(cwd, child_args.view_of(), true))
+    } else {
+        .None
+    }
+    repo.metadata_safe()?
+    let lock_path: str = overgit.repo.path_join(repo.common, "overgit.lock")
+    let lock_opt: Option<overgit.sys.FileLock> = overgit.sys.FileLock.try_acquire(lock_path)?
+    let lock: overgit.sys.FileLock = match move lock_opt {
+        .Some(l) => l,
+        .None => {
+            if read_result is .Some(res) {
+                return match res {
+                    .Ok(code) => code,
+                    .Err(e) => fail e,
+                }
+            }
+            fail overgit.sys.err("another overgit command holds the repository lock")
+        },
+    }
+    defer overgit.sys.FileLock.release(move lock)
+    overgit.mutation.assert_clear(repo)?
+    if writes && !repo.detached() {
+        repo.assert_idle()?
+        repo.assert_no_pull()?
+        let _ = overgit.ops.detach(mut repo, false, true, true)?
+    }
+    if hook_kind is .IndexedPatch {
+        // Replacing an owned file during detach invalidates Git's cached stat data.
+        let _ = repo.base(["-c", TRACK_STAT, "update-index", "-q", "--refresh"])?
+    }
+    let owned: bool = repo.detached() && auto_attach(repo)?
+    let notify: bool = writes || (hook_kind is .Commit)
+    let (before_head, had_base_op): (Option<str>, bool) = if owned && notify {
+        let h: Option<str> = match try repo.head(false) {
+            .Ok(val) => val,
+            .Err(_) => .None,
+        }
+        let op: bool = match try repo.base_operation() {
+            .Ok(.Some(_)) => true,
+            _ => false,
+        }
+        (h, op)
+    } else {
+        (.None, false)
+    }
+    let result: Result<u8, overgit.sys.OvergitError> = match read_result {
+        .Some(r) => r,
+        .None => try run_passthrough(cwd, child_args.view_of(), true),
+    }
+    if owned {
+        let finish_res: Result<Option<overgit.repo.Repo>, overgit.sys.OvergitError> = try finish(repo.root, notify)
+        match finish_res {
+            .Err(error) => {
+                let success: bool = result is .Ok(0u8)
+                let outcome: str = if success { "succeeded" } else { "finished" }
+                std.sys.Stdio.eprintln("overgit: base Git command $outcome, but re-attaching failed: ${error.msg}")
+                std.sys.Stdio.eprintln("overgit: overlay remains detached. Fix the problem and run overgit attach.")
+                return match result {
+                    .Ok(code) => if code > 1u8 { code } else { 1u8 },
+                    .Err(e) => fail e,
+                }
+            },
+            .Ok(reattached) => {
+                if (result is .Ok(0u8)) && notify {
+                    if reattached is .Some(reattached_repo) {
+                        return post_reattach(
+                            mut reattached_repo,
+                            before_head,
+                            had_base_op,
+                            integration,
+                            user_quiet,
+                        )?
+                    }
+                }
+            },
+        }
+    }
+    match result {
+        .Ok(code) => code,
+        .Err(e) => fail e,
+    }
+}
+
+// --- Unit & Real-Git Tests ---
+
+priv fn make_raw_args(items: [str]) -> Vec<std.bytes.Bytes> {
+    let out: Vec<std.bytes.Bytes> = Vec.with_capacity(items.len())
+    for i in 0u64..items.len() {
+        out.push(bytes_from_str(items[i]))
+    }
+    out
+}
+
+test "base: subcommand global option parsing" {
+    assert(subcommand(make_raw_args(["status"]).view_of()) == .Some(0u64))
+    assert(subcommand(make_raw_args(["-C", "/tmp", "-c", "user.name=a", "--no-pager", "pull"]).view_of()) == .Some(5u64))
+    assert(subcommand(make_raw_args(["--git-dir", ".git", "--work-tree", ".", "checkout", "main"]).view_of()) == .Some(4u64))
+    assert(subcommand(make_raw_args(["--namespace", "ns", "--super-prefix", "sub/", "--bare", "-p", "--no-replace-objects", "log"]).view_of()) == .Some(7u64))
+    assert(subcommand(make_raw_args(["--exec-path=/usr/bin", "diff"]).view_of()) == .Some(1u64))
+    assert(subcommand(make_raw_args(["--exec-path"]).view_of()).is_none())
+    assert(subcommand(make_raw_args(["--help"]).view_of()).is_none())
+    assert(subcommand(make_raw_args(["-v"]).view_of()).is_none())
+    assert(subcommand(make_raw_args(["--list-cmds=main"]).view_of()).is_none())
+    assert(subcommand(make_raw_args(["pull", "--help"]).view_of()).is_none())
+    assert(subcommand(make_raw_args(["-C"]).view_of()).is_none())
+}
+
+test "base: alias_words quoting and escaping" {
+    let w1: Option<Vec<std.bytes.Bytes>> = alias_words(std.bytes.of_str("checkout -b 'my branch'").view_of())
+    assert(w1 is .Some(ws) && ws.len() == 3u64 && bytes_eq_str(ws[0u64].view_of(), "checkout") && bytes_eq_str(ws[1u64].view_of(), "-b") && bytes_eq_str(ws[2u64].view_of(), "my branch"))
+
+    let w2: Option<Vec<std.bytes.Bytes>> = alias_words(std.bytes.of_str("commit -m \"a\\\"b\" c\\ d").view_of())
+    assert(w2 is .Some(ws) && ws.len() == 4u64 && bytes_eq_str(ws[2u64].view_of(), "a\"b") && bytes_eq_str(ws[3u64].view_of(), "c d"))
+
+    // Backslash inside single quotes is literal in Git aliases.
+    let w3: Option<Vec<std.bytes.Bytes>> = alias_words(std.bytes.of_str("'a\\b'").view_of())
+    assert(w3 is .Some(ws) && ws.len() == 1u64 && bytes_eq_str(ws[0u64].view_of(), "a\\b"))
+
+    // Unclosed quote and trailing backslash are rejected.
+    assert(alias_words(std.bytes.of_str("'unclosed").view_of()).is_none())
+    assert(alias_words(std.bytes.of_str("trailing\\").view_of()).is_none())
+}
+
+test "base: raw_stash_has_all and clean_insert_index" {
+    assert(raw_stash_has_all(make_raw_args(["-a"]).view_of()))
+    assert(raw_stash_has_all(make_raw_args(["-ka"]).view_of()))
+    assert(raw_stash_has_all(make_raw_args(["--all"]).view_of()))
+    assert(!raw_stash_has_all(make_raw_args(["--all", "--no-all"]).view_of()))
+    assert(!raw_stash_has_all(make_raw_args(["-m", "-a"]).view_of()))
+    assert(!raw_stash_has_all(make_raw_args(["-ma"]).view_of()))
+    assert(!raw_stash_has_all(make_raw_args(["--", "-a"]).view_of()))
+    assert(!raw_stash_has_all(make_raw_args(["-u"]).view_of()))
+
+    assert(clean_insert_index(make_raw_args(["-fd", "--", "dir"]).view_of()) == 1u64)
+    assert(clean_insert_index(make_raw_args(["-f", "-e", "--", "dir"]).view_of()) == 4u64)
+    assert(clean_insert_index(make_raw_args(["-f", "--exclude", "--", "--", "dir"]).view_of()) == 3u64)
+    assert(clean_insert_index(make_raw_args(["-fe", "--", "dir"]).view_of()) == 3u64)
+}
+
+test "base: real git alias expansion and clean/stash safety" {
+    provide { overgit.format.ColorConfig.Auto, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv, std.sys.Clock.Live, std.sys.SystemStdio, std.sys.Tty.Live } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("overgit-base-test-")?
+        defer dir.close_quiet()
+        let root: str = overgit.sys.canonicalize_existing(dir.path())?
+        let _ = overgit.git.run(root, ["init", "-q", "--initial-branch=main"])?
+        let _ = overgit.git.run(root, ["config", "user.name", "Test"])?
+        let _ = overgit.git.run(root, ["config", "user.email", "t@example.com"])?
+        overgit.repo.atomic_write(overgit.repo.path_join(root, "a.txt"), std.bytes.of_str("hi\n").view_of())?
+        let _ = overgit.git.run(root, ["add", "a.txt"])?
+        let _ = overgit.git.run(root, ["commit", "-q", "-m", "init"])?
+        let repo: overgit.repo.Repo = overgit.repo.Repo.discover(root)?
+        std.sys.Fs.create_dir(overgit.repo.path_join(root, ".overgit"))?
+        let protection: Vec<u8> = overgit.ops.exclude_bytes(mut repo, .Some(overgit.model.Manifest.default()), true)?
+        repo.protect(protection.view_of())?
+        let init_cmd: overgit.git.GitCmd = repo.overlay_cmd()
+        init_cmd.args(["init", "--initial-branch", "main"])
+        let _ = init_cmd.run_checked()?
+        overgit.bootstrap.configure(mut repo)?
+        let _ = repo.overlay(["config", "user.name", "Test"])?
+        let _ = repo.overlay(["config", "user.email", "t@example.com"])?
+        repo.save_manifest(overgit.model.Manifest.default())?
+        let _ = repo.overlay(["commit", "-q", "-m", "overgit: initialise overlay"])?
+
+        // Configure alias chain and shell alias.
+        let _ = overgit.git.run(root, ["config", "alias.cl", "clean -fd"])?
+        let _ = overgit.git.run(root, ["config", "alias.cl2", "cl"])?
+        let _ = overgit.git.run(root, ["config", "alias.sh-alias", "!echo hi"])?
+
+        // Expanding `cl2` injects -e excludes for .overgit.
+        let args_cl2: Vec<std.bytes.Bytes> = make_raw_args(["cl2"])
+        let (h_cl2, int_cl2): (Hooks, bool) = hooks(root, mut args_cl2, root)?
+        assert(h_cl2 is .DetachAttach)
+        assert(!int_cl2)
+        let has_overgit_exclude: bool = false
+        for i in 0u64..args_cl2.len() {
+            if bytes_eq_str(args_cl2[i].view_of(), "/.overgit/**") {
+                has_overgit_exclude = true
+                break
+            }
+        }
+        assert(has_overgit_exclude)
+
+        // Shell alias `!` is not expanded into a subcommand hook.
+        let args_sh: Vec<std.bytes.Bytes> = make_raw_args(["sh-alias"])
+        let (h_sh, _): (Hooks, bool) = hooks(root, mut args_sh, root)?
+        assert(h_sh is .None)
+
+        // `clean -ff` is refused.
+        let args_ff: Vec<std.bytes.Bytes> = make_raw_args(["clean", "-ff", "-d"])
+        let ff_res: Result<(Hooks, bool), overgit.sys.OvergitError> = try hooks(root, mut args_ff, root)
+        assert(ff_res.is_err())
+
+        // `clean -f` with `-c clean.requireForce=false` is refused.
+        let args_rf: Vec<std.bytes.Bytes> = make_raw_args(["-c", "clean.requireForce=false", "clean", "-f"])
+        let rf_res: Result<(Hooks, bool), overgit.sys.OvergitError> = try hooks(root, mut args_rf, root)
+        assert(rf_res.is_err())
+
+        // `stash -a` and `stash push --all` are refused; `stash -u` is allowed.
+        let args_sa: Vec<std.bytes.Bytes> = make_raw_args(["stash", "-a"])
+        let sa_res: Result<(Hooks, bool), overgit.sys.OvergitError> = try hooks(root, mut args_sa, root)
+        assert(sa_res.is_err())
+        let args_su: Vec<std.bytes.Bytes> = make_raw_args(["stash", "-u"])
+        let (h_su, _): (Hooks, bool) = hooks(root, mut args_su, root)?
+        assert(h_su is .DetachAttach)
+
+        // `pull` sets integration=true; `pull --abort` sets integration=false.
+        let args_pull: Vec<std.bytes.Bytes> = make_raw_args(["pull"])
+        let (h_pull, int_pull): (Hooks, bool) = hooks(root, mut args_pull, root)?
+        assert((h_pull is .DetachAttach) && int_pull)
+        let args_abort: Vec<std.bytes.Bytes> = make_raw_args(["rebase", "--abort"])
+        let (h_abort, int_abort): (Hooks, bool) = hooks(root, mut args_abort, root)?
+        assert((h_abort is .DetachAttach) && !int_abort)
+
+        // End-to-end `base.run`: `clean -fd` removes untracked junk while preserving `.overgit` and owned files,
+        // and re-attaches automatically.
+        let owned_file: str = overgit.repo.path_join(root, "personal.txt")
+        overgit.repo.atomic_write(owned_file, std.bytes.of_str("secret\n").view_of())?
+        let mut_repo: overgit.repo.Repo = overgit.repo.Repo.discover(root)?
+        assert(overgit.ops.add(mut mut_repo, ["personal.txt"], false, .Auto, true)? == 0u8)
+        let _ = mut_repo.overlay(["commit", "-q", "-m", "add personal"])?
+        let junk_file: str = overgit.repo.path_join(root, "junk.tmp")
+        overgit.repo.atomic_write(junk_file, std.bytes.of_str("junk\n").view_of())?
+        let clean_code: u8 = run(root, make_raw_args(["clean", "-fd"]).view_of(), true)?
+        assert(clean_code == 0u8)
+        assert(!exists_follow_bool(junk_file))
+        assert(exists_follow_bool(overgit.repo.path_join(root, overgit.repo.OVERLAY_GIT_DIR)))
+        assert(std.sys.Fs.read_text(owned_file)? == "secret\n")
+        let after_repo: overgit.repo.Repo = overgit.repo.Repo.discover(root)?
+        assert(!after_repo.detached())
+    }
+}

@@ -1,0 +1,575 @@
+namespace overgit.doctor_findings
+
+@derive(Copy, Eq)
+pub enum Severity {
+    Info,
+    Warning,
+}
+
+pub fn Severity.name(s: Severity) -> str {
+    match s {
+        .Info => "info",
+        .Warning => "warning",
+    }
+}
+
+impl std.Show for Severity {
+    fn show(x: Self, mut s: str) {
+        s.push(x.name())
+    }
+}
+
+@derive(Eq)
+pub struct Problem {
+    pub severity: Severity,
+    pub code: str,
+    pub path: Option<str>,
+    pub fixable: bool,
+    pub message: str,
+    pub hint: str,
+}
+
+pub fn Problem.location(p: Problem) -> str {
+    match p.path {
+        .None => "",
+        .Some(path) => " ${overgit.format.debug_quote(path)}",
+    }
+}
+
+pub fn Problem.because(move p: Problem, move message: str) -> Problem {
+    Problem { message, ..p }
+}
+
+pub fn Problem.at(move p: Problem, path: str) -> Problem {
+    Problem { path: .Some(path.clone()), ..p }
+}
+
+pub fn Problem.with_fixable(move p: Problem, fixable: bool) -> Problem {
+    Problem { fixable, ..p }
+}
+
+pub fn Problem.with_hint(move p: Problem, move hint: str) -> Problem {
+    Problem { hint, ..p }
+}
+
+pub fn Problem.to_json_into(p: Problem, mut out: std.bytes.Bytes) {
+    out.push_str("{\"severity\":")
+    std.json.push_str(mut out, p.severity.name())
+    out.push_str(",\"code\":")
+    std.json.push_str(mut out, p.code)
+    out.push_str(",\"path\":")
+    match p.path {
+        .None => out.push_str("null"),
+        .Some(path) => std.json.push_str(mut out, path),
+    }
+    out.push_str(",\"fixable\":")
+    out.push_str(if p.fixable { "true" } else { "false" })
+    out.push_str(",\"message\":")
+    std.json.push_str(mut out, p.message)
+    out.push_str(",\"hint\":")
+    std.json.push_str(mut out, p.hint)
+    out.push_byte('}')
+}
+
+priv fn Problem.to_json(p: Problem) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    p.to_json_into(mut out)
+    out.to_str() ?? ""
+}
+
+pub fn problems_to_json_into(problems: [Problem], mut out: std.bytes.Bytes) {
+    out.push_byte('[')
+    for i in 0..problems.len() {
+        if i > 0 {
+            out.push_byte(',')
+        }
+        problems[i].to_json_into(mut out)
+    }
+    out.push_byte(']')
+}
+
+pub fn problems_to_json_pretty(problems: [Problem]) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.new()
+    problems_to_json_into(problems, mut buf)
+    let compact: str = buf.to_str() ?? "[]"
+    std.json.format_pretty(compact) ?? compact
+}
+
+priv const FIX_HINT: str = "run overgit doctor --fix"
+
+priv fn info_problem(code: str, message: str, hint: str) -> Problem {
+    Problem {
+        severity: .Info,
+        code: code.clone(),
+        path: .None,
+        fixable: false,
+        message: message.clone(),
+        hint: hint.clone(),
+    }
+}
+
+priv fn warning_problem(code: str, message: str, hint: str) -> Problem {
+    Problem {
+        severity: .Warning,
+        code: code.clone(),
+        path: .None,
+        fixable: false,
+        message: message.clone(),
+        hint: hint.clone(),
+    }
+}
+
+priv fn repair_problem(code: str, message: str, hint: str) -> Problem {
+    Problem {
+        severity: .Warning,
+        code: code.clone(),
+        path: .None,
+        fixable: true,
+        message: message.clone(),
+        hint: hint.clone(),
+    }
+}
+
+pub fn add_collision() -> Problem {
+    warning_problem(
+        "add-collision",
+        "base started tracking an overlay addition",
+        "run overgit sync and choose an explicit ownership decision",
+    )
+}
+
+pub fn assume_unchanged() -> Problem {
+    warning_problem(
+        "assume-unchanged",
+        "base has an assume-unchanged flag",
+        "left under your control; clear it with git update-index --no-assume-unchanged <path> if unwanted",
+    )
+}
+
+pub fn base_detached() -> Problem {
+    info_problem(
+        "base-detached",
+        "base HEAD is detached",
+        "this is supported; select a branch before relying on upstream tracking",
+    )
+}
+
+pub fn base_exclude_drift() -> Problem {
+    repair_problem(
+        "base-exclude-drift",
+        "managed base exclude block needs repair",
+        FIX_HINT,
+    )
+}
+
+pub fn base_exclude_unavailable() -> Problem {
+    warning_problem(
+        "base-exclude-unavailable",
+        "",
+        "repair the exclude file or sibling worktree before changing ownership",
+    )
+}
+
+pub fn base_index_divergence() -> Problem {
+    warning_problem(
+        "base-index-divergence",
+        "base index differs from HEAD at an owned path",
+        "review and commit or unstage base changes explicitly; doctor preserves them",
+    )
+}
+
+pub fn base_operation_in_progress() -> Problem {
+    warning_problem(
+        "base-operation-in-progress",
+        "",
+        "finish or abort the base operation, or disable sparse checkout, before mutating the overlay",
+    )
+}
+
+pub fn base_pull_owned() -> Problem {
+    warning_problem(
+        "base-pull-owned",
+        "fetched upstream changes an owned path",
+        "run overgit base pull",
+    )
+}
+
+pub fn base_sparse_checkout() -> Problem {
+    warning_problem(
+        "base-sparse-checkout",
+        "",
+        "finish or abort the base operation, or disable sparse checkout, before mutating the overlay",
+    )
+}
+
+pub fn clean_unprotected() -> Problem {
+    warning_problem(
+        "clean-unprotected",
+        "overlay metadata may be removed by base git clean",
+        "avoid git clean until the nested overlay repository is restored",
+    )
+}
+
+pub fn delete_pattern() -> Problem {
+    info_problem(
+        "delete-pattern",
+        "base files matching this pattern are hidden while attached",
+        "use overgit untrack --pattern <pattern> to expose matching base files",
+    )
+}
+
+pub fn detach_interrupted() -> Problem {
+    warning_problem(
+        "detach-interrupted",
+        "detach is incomplete",
+        "run overgit attach to restore saved overlay content; doctor does not silently remount it",
+    )
+}
+
+pub fn detach_marker_invalid() -> Problem {
+    warning_problem(
+        "detach-marker-invalid",
+        "detach marker is unreadable",
+        "inspect saved overlay content and run overgit attach when ready",
+    )
+}
+
+pub fn detach_marker_stale() -> Problem {
+    warning_problem(
+        "detach-marker-stale",
+        "detach marker remains although worktree, flags and excludes are mounted",
+        "inspect the marker, then run overgit attach to confirm and clear it",
+    )
+}
+
+pub fn external_overlay_worktree() -> Problem {
+    warning_problem(
+        "external-overlay-worktree",
+        "external Git worktree checked out .overgit/ directly instead of mounting onto the base worktree",
+        "remove the misplaced .overgit/ checkout or recreate the worktree with overgit worktree add or overgit clone",
+    )
+}
+
+pub fn legacy_overlay_gitdir() -> Problem {
+    repair_problem(
+        "legacy-overlay-gitdir",
+        "overlay uses legacy .overgit/.git layout that external multi-repo tools may treat as a nested repository",
+        FIX_HINT,
+    )
+}
+
+pub fn manifest_invalid() -> Problem {
+    repair_problem(
+        "manifest-invalid",
+        "working manifest is missing or invalid",
+        "run overgit doctor --fix to try valid index and HEAD copies; add --rebuild to infer ownership if no copy survives",
+    )
+}
+
+pub fn manifest_untracked() -> Problem {
+    repair_problem(
+        "manifest-untracked",
+        "manifest is missing from the overlay index",
+        FIX_HINT,
+    )
+}
+
+pub fn mutation_interrupted() -> Problem {
+    repair_problem(
+        "mutation-interrupted",
+        "a local mutation has a durable rollback journal",
+        "run overgit doctor --fix to roll back to the pre-mutation state",
+    )
+}
+
+pub fn opaque_directory() -> Problem {
+    info_problem(
+        "opaque-directory",
+        "base files in this directory are hidden while attached",
+        "use overgit untrack <dir> to expose its base files",
+    )
+}
+
+pub fn opaque_file_visible() -> Problem {
+    repair_problem(
+        "opaque-file-visible",
+        "base file is visible inside an opaque directory",
+        "run overgit sync or overgit doctor --fix to hide it",
+    )
+}
+
+pub fn orphan_overlay_file() -> Problem {
+    repair_problem(
+        "orphan-overlay-file",
+        "overlay index has undeclared content",
+        "run overgit doctor --fix --rebuild to infer ownership and reset unknown fork points against the current base",
+    )
+}
+
+pub fn overlay_config_drift() -> Problem {
+    repair_problem(
+        "overlay-config-drift",
+        "",
+        FIX_HINT,
+    )
+}
+
+pub fn overlay_content_missing() -> Problem {
+    repair_problem(
+        "overlay-content-missing",
+        "saved overlay content is missing from the index",
+        "run overgit doctor --fix to restore it from HEAD or the existing worktree",
+    )
+}
+
+pub fn overlay_exclude_drift() -> Problem {
+    repair_problem(
+        "overlay-exclude-drift",
+        "overlay metadata exclude patterns need repair",
+        FIX_HINT,
+    )
+}
+
+pub fn overlay_gitdir_conflict() -> Problem {
+    warning_problem(
+        "overlay-gitdir-conflict",
+        "both .overgit/gitdir and legacy .overgit/.git exist",
+        "inspect both directories, preserve any needed commits or refs, and remove the unused one manually",
+    )
+}
+
+pub fn overlay_index_invalid() -> Problem {
+    warning_problem(
+        "overlay-index-invalid",
+        "",
+        "finish the overlay Git operation or restore its index from a safe commit",
+    )
+}
+
+pub fn overlay_unavailable() -> Problem {
+    warning_problem(
+        "overlay-unavailable",
+        "",
+        "restore .overgit/gitdir from a safe backup or clone; existing project bytes are retained",
+    )
+}
+
+pub fn overlay_unborn() -> Problem {
+    warning_problem(
+        "overlay-unborn",
+        "overlay has no commit",
+        "run overgit commit to make the saved content portable",
+    )
+}
+
+pub fn overlay_worktree_invalid() -> Problem {
+    repair_problem(
+        "overlay-worktree-invalid",
+        "overlay core.worktree is incorrect",
+        FIX_HINT,
+    )
+}
+
+pub fn owned_skip_missing() -> Problem {
+    repair_problem(
+        "owned-skip-missing",
+        "owned path is not hidden from the base",
+        FIX_HINT,
+    )
+}
+
+pub fn path_case_mismatch() -> Problem {
+    warning_problem(
+        "path-case-mismatch",
+        "",
+        "review the path spelling before applying or reconstructing ownership",
+    )
+}
+
+pub fn path_unavailable() -> Problem {
+    warning_problem(
+        "path-unavailable",
+        "",
+        "repair the reported path or Git index obstruction before applying content",
+    )
+}
+
+pub fn pattern_file_visible() -> Problem {
+    repair_problem(
+        "pattern-file-visible",
+        "base file matching a pattern is visible",
+        "run overgit sync or overgit doctor --fix to hide it",
+    )
+}
+
+pub fn pull_in_progress() -> Problem {
+    info_problem(
+        "pull-in-progress",
+        "",
+        "resolve conflicted files and run overgit pull --continue, or run overgit pull --abort",
+    )
+}
+
+pub fn pull_state_invalid() -> Problem {
+    warning_problem(
+        "pull-state-invalid",
+        "",
+        "inspect .overgit/local/pull.json before attempting manual recovery",
+    )
+}
+
+pub fn staged_masked_file() -> Problem {
+    warning_problem(
+        "base-index-divergence",
+        "",
+        "commit or unstage the base changes before repairing the mask",
+    )
+}
+
+pub fn stale_managed_hooks() -> Problem {
+    repair_problem(
+        "stale-managed-hooks",
+        "installed managed base hooks are outdated and reference legacy .overgit/.git or removed apply",
+        FIX_HINT,
+    )
+}
+
+pub fn sync_in_progress() -> Problem {
+    info_problem(
+        "sync-in-progress",
+        "",
+        "inspect with overgit sync --dry-run or overgit sync --inspect PATH; resolve with overgit resolve, or run overgit sync --abort",
+    )
+}
+
+pub fn sync_interrupted() -> Problem {
+    warning_problem(
+        "sync-interrupted",
+        "sync stopped before applying its full plan",
+        "run overgit sync --abort before retrying",
+    )
+}
+
+pub fn sync_state_invalid() -> Problem {
+    warning_problem(
+        "sync-state-invalid",
+        "",
+        "preserve .overgit/local/sync.json and inspect its snapshots before removing it",
+    )
+}
+
+pub fn tracked_ignore_overgit() -> Problem {
+    warning_problem(
+        "tracked-ignore-overgit",
+        "tracked ignore file contains an overgit managed marker",
+        "keep local overlay patterns in Git info/exclude; review intentional project rules manually",
+    )
+}
+
+pub fn unowned_skip() -> Problem {
+    warning_problem(
+        "unowned-skip",
+        "base has an unowned skip-worktree flag",
+        "clear it with git update-index --no-skip-worktree <path> if unwanted; doctor does not adopt it",
+    )
+}
+
+pub fn upstream_deleted() -> Problem {
+    warning_problem(
+        "upstream-deleted",
+        "base HEAD no longer tracks the owned path",
+        "run overgit sync and choose an explicit ownership decision",
+    )
+}
+
+pub fn whiteout_tracked() -> Problem {
+    repair_problem(
+        "whiteout-tracked",
+        "whiteout has unexpected saved file content",
+        "run overgit doctor --fix to remove it from the overlay index",
+    )
+}
+
+pub fn worktree_drift() -> Problem {
+    repair_problem(
+        "worktree-drift",
+        "worktree lost its saved overlay content or mode",
+        "run overgit doctor --fix to restore saved overlay content",
+    )
+}
+
+priv fn all_findings() -> Vec<Problem> {
+    [
+        add_collision(),
+        assume_unchanged(),
+        base_detached(),
+        base_exclude_drift(),
+        base_exclude_unavailable(),
+        base_index_divergence(),
+        base_operation_in_progress(),
+        base_pull_owned(),
+        base_sparse_checkout(),
+        clean_unprotected(),
+        delete_pattern(),
+        detach_interrupted(),
+        detach_marker_invalid(),
+        detach_marker_stale(),
+        external_overlay_worktree(),
+        legacy_overlay_gitdir(),
+        manifest_invalid(),
+        manifest_untracked(),
+        mutation_interrupted(),
+        opaque_directory(),
+        opaque_file_visible(),
+        orphan_overlay_file(),
+        overlay_config_drift(),
+        overlay_content_missing(),
+        overlay_exclude_drift(),
+        overlay_gitdir_conflict(),
+        overlay_index_invalid(),
+        overlay_unavailable(),
+        overlay_unborn(),
+        overlay_worktree_invalid(),
+        owned_skip_missing(),
+        path_case_mismatch(),
+        path_unavailable(),
+        pattern_file_visible(),
+        pull_in_progress(),
+        pull_state_invalid(),
+        staged_masked_file(),
+        stale_managed_hooks(),
+        sync_in_progress(),
+        sync_interrupted(),
+        sync_state_invalid(),
+        tracked_ignore_overgit(),
+        unowned_skip(),
+        upstream_deleted(),
+        whiteout_tracked(),
+        worktree_drift(),
+    ]
+}
+
+test "doctor_findings: non-fixable static hints do not suggest running doctor --fix" {
+    let findings: Vec<Problem> = all_findings()
+    assert findings.len() == 46
+    for i in 0..findings.len() {
+        if !findings[i].fixable {
+            assert !findings[i].hint.contains("run doctor --fix")
+            assert !findings[i].hint.contains("run overgit doctor --fix")
+        }
+    }
+}
+
+test "doctor_findings: porcelain JSON representation matches Rust schema" {
+    let p: Problem = add_collision().at("dir/file.txt")
+    assert p.location() == " \"dir/file.txt\""
+    let expected: str = "{\"severity\":\"warning\",\"code\":\"add-collision\",\"path\":\"dir/file.txt\",\"fixable\":false,\"message\":\"base started tracking an overlay addition\",\"hint\":\"run overgit sync and choose an explicit ownership decision\"}"
+    assert p.to_json() == expected
+
+    let info: Problem = base_detached()
+    assert info.location() == ""
+    let info_json: str = info.to_json()
+    assert info_json.contains("\"severity\":\"info\"")
+    assert info_json.contains("\"path\":null")
+    assert info_json.contains("\"fixable\":false")
+}

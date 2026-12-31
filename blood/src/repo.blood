@@ -1,0 +1,4403 @@
+namespace overgit.repo
+
+// Repository discovery, Git command wrappers, cached config/index/HEAD queries,
+// path/symlink/submodule safety invariants, manifest & info/exclude management,
+// working tree snapshot I/O, and base index flag helpers.
+
+pub const OVERLAY_GIT_DIR: str = ".overgit/gitdir"
+pub const LEGACY_OVERLAY_GIT_DIR: str = ".overgit/.git"
+pub const PULL_STATE: str = "pull.json"
+pub const INSTALL_JOURNAL: str = "pull-install.json"
+pub const EXCLUDE_BEGIN: str = "# overgit begin"
+pub const EXCLUDE_END: str = "# overgit end"
+
+priv const STRIPPED_GIT_ENV: [str; 14] = [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_COMMON_DIR",
+    "GIT_INDEX_FILE",
+    "GIT_PREFIX",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_NAMESPACE",
+    "GIT_INDEX_VERSION",
+    "GIT_QUARANTINE_PATH",
+    "GIT_LITERAL_PATHSPECS",
+    "GIT_GLOB_PATHSPECS",
+    "GIT_NOGLOB_PATHSPECS",
+    "GIT_ICASE_PATHSPECS",
+]
+
+@derive(Eq, std.Show)
+pub struct IndexEntry {
+    pub mode: str,
+    pub oid: str,
+}
+
+@derive(Eq)
+pub enum ConfigEntry {
+    Missing,
+    Flag,
+    Value { bytes: Vec<u8> },
+}
+
+pub enum WorkReadOutcome {
+    Present { snap: overgit.model.Snapshot },
+    Absent,
+    InvalidFilename,
+}
+
+/// Linear temporary directory guaranteed to be removed on close.
+pub linear struct ScratchDir {
+    pub path: str,
+}
+
+pub fn ScratchDir.new(prefix: str) -> ScratchDir needs { std.sys.Env, std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let base: str = std.sys.temp_dir()
+    let seed: (i32, u64) = std.sys.Fs.temp_seed(prefix)
+    let pid: i32 = seed.0
+    let nonce: u64 = seed.1
+    let dir_path: str = loop (attempt: u64 = 0u64) {
+        if attempt >= 128u64 {
+            fail overgit.sys.err("exhausted temporary directory names")
+        }
+        let candidate: str = path_join(base, "${prefix}${pid}.${nonce + attempt}")
+        let res: Result<(), std.sys.IoError> = try {
+            std.sys.Fs.create_dir_mode(candidate, 0o700u32)?
+            .Ok(())
+        } catch {
+            e => .Err(e),
+        }
+        match res {
+            .Ok(()) => break candidate,
+            .Err(e) => if e.kind is .Exists {
+                continue(attempt + 1u64)
+            } else {
+                fail overgit.sys.io_err("cannot create temporary directory", e)
+            },
+        }
+    }
+    ScratchDir { path: dir_path }
+}
+
+pub fn ScratchDir.close_quiet(move d: ScratchDir) needs { std.sys.Fs } {
+    let ScratchDir { path } = move d
+    let _ = try std.sys.Fs.remove_tree(path)
+}
+
+priv enum CachedRows {
+    Unparsed,
+    Malformed,
+    Indexed { rows: std.BTreeMap<str, u64> },
+}
+
+priv enum FastHead {
+    Symbolic { ref_name: str, oid: Option<str> },
+    Detached { oid: str },
+}
+
+@derive(Copy, Eq)
+priv enum GitInvocationKind {
+    ReadOnly,
+    IndexOrObjectOnly,
+    Other,
+}
+
+priv struct RepoCache {
+    metadata_verified: bool,
+    overlay_verified: bool,
+    idle_verified: bool,
+    base_config: Option<Map<str, ConfigEntry>>,
+    overlay_config: Option<Map<str, ConfigEntry>>,
+    in_repo_attributes_file: Option<bool>,
+    base_index: Option<Vec<u8>>,
+    base_index_rows: CachedRows,
+    gitlink_paths: Option<std.BTreeSet<str>>,
+    folded_gitlinks: Option<std.BTreeSet<str>>,
+    base_spellings: Option<std.BTreeMap<str, std.BTreeSet<str>>>,
+}
+
+priv fn RepoCache.default() -> RepoCache {
+    RepoCache {
+        metadata_verified: false,
+        overlay_verified: false,
+        idle_verified: false,
+        base_config: .None,
+        overlay_config: .None,
+        in_repo_attributes_file: .None,
+        base_index: .None,
+        base_index_rows: .Unparsed,
+        gitlink_paths: .None,
+        folded_gitlinks: .None,
+        base_spellings: .None,
+    }
+}
+
+pub struct Repo {
+    pub root: str,
+    pub cwd: str,
+    pub git_dir: str,
+    pub common: str,
+    pub overlay_index: Option<str>,
+    pub file_directories: std.BTreeSet<str>,
+    priv cache: RepoCache,
+}
+
+// --- Path & error utilities ---
+
+pub fn model_err(e: overgit.model.ModelError) -> overgit.sys.OvergitError {
+    overgit.sys.err(e.message)
+}
+
+pub fn is_invalid_filename_io(e: std.sys.IoError) -> bool {
+    match e.kind {
+        .Other { code } => code == std.os.ENAMETOOLONG,
+        _ => false,
+    }
+}
+
+pub fn path_join(base: str, rel: str) -> str {
+    if rel.is_empty() || rel == "." {
+        return base.clone()
+    }
+    if rel.starts_with("/") {
+        return rel.clone()
+    }
+    if base.is_empty() || base == "." {
+        return rel.clone()
+    }
+    if base == "/" {
+        return "/$rel"
+    }
+    if base.ends_with("/") {
+        "$base$rel"
+    } else {
+        "$base/$rel"
+    }
+}
+
+pub fn path_parent(path: str) -> Option<str> {
+    let trimmed: view str = strip_trailing_slashes(path)
+    if trimmed.is_empty() || trimmed == "/" {
+        return .None
+    }
+    try {
+        let idx: u64 = trimmed.rfind("/")?
+        if idx == 0u64 {
+            .Some("/")
+        } else {
+            let p: view str = trimmed[0u64..idx]
+            .Some(p.to_owned())
+        }
+    } catch {
+        NotFound => .None,
+    }
+}
+
+pub fn path_file_name(path: str) -> Option<str> {
+    let trimmed: view str = strip_trailing_slashes(path)
+    if trimmed.is_empty() || trimmed == "/" {
+        return .None
+    }
+    try {
+        let idx: u64 = trimmed.rfind("/")?
+        let tail: view str = trimmed[(idx + 1u64)..trimmed.len()]
+        if tail.is_empty() {
+            .None
+        } else {
+            .Some(tail.to_owned())
+        }
+    } catch {
+        NotFound => .Some(trimmed.to_owned()),
+    }
+}
+
+priv fn strip_trailing_slashes(path: str) -> view str {
+    let end: u64 = path.len()
+    while end > 1u64 && path.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    path[0u64..end]
+}
+
+/// Component-aware path prefix check (matches Rust `Path::starts_with`).
+pub fn path_starts_with(path: str, prefix: str) -> bool {
+    let p: view str = strip_trailing_slashes(path)
+    let pre: view str = strip_trailing_slashes(prefix)
+    if pre.is_empty() {
+        return true
+    }
+    if pre == "/" {
+        return p.starts_with("/")
+    }
+    if p == pre {
+        return true
+    }
+    p.len() > pre.len() && p.starts_with(pre) && p.byte(pre.len()) == '/'
+}
+
+/// Component-aware prefix stripping (matches Rust `Path::strip_prefix`).
+pub fn strip_path_prefix(path: str, prefix: str) -> Option<str> {
+    let p: view str = strip_trailing_slashes(path)
+    let pre: view str = strip_trailing_slashes(prefix)
+    if p == pre {
+        return .Some("")
+    }
+    if pre == "/" {
+        if p.starts_with("/") {
+            let tail: view str = p[1u64..p.len()]
+            return .Some(tail.to_owned())
+        }
+        return .None
+    }
+    if p.len() > pre.len() && p.starts_with(pre) && p.byte(pre.len()) == '/' {
+        let tail: view str = p[(pre.len() + 1u64)..p.len()]
+        .Some(tail.to_owned())
+    } else {
+        .None
+    }
+}
+
+priv fn eq_ignore_ascii_case(a: str, b: str) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    let ab: [u8] = a
+    let bb: [u8] = b
+    for i in 0u64..ab.len() {
+        if std.text.ascii_lower(ab[i]) != std.text.ascii_lower(bb[i]) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn ascii_lowercase(s: str) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(s.len())
+    let bytes: [u8] = s
+    for i in 0u64..bytes.len() {
+        out.push_byte(std.text.ascii_lower(bytes[i]))
+    }
+    out.to_str() ?? s.clone()
+}
+
+priv fn quote(s: str) -> str {
+    overgit.format.debug_quote(s)
+}
+
+priv fn strip_suffix_byte(bytes: [u8], suffix: u8) -> [u8] {
+    if bytes.len() > 0u64 && bytes[bytes.len() - 1u64] == suffix {
+        bytes[0u64..(bytes.len() - 1u64)]
+    } else {
+        bytes
+    }
+}
+
+priv fn bytes_starts_with(haystack: [u8], prefix: [u8]) -> bool {
+    if haystack.len() < prefix.len() {
+        return false
+    }
+    for i in 0u64..prefix.len() {
+        if haystack[i] != prefix[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_ends_with(haystack: [u8], suffix: [u8]) -> bool {
+    if haystack.len() < suffix.len() {
+        return false
+    }
+    let off: u64 = haystack.len() - suffix.len()
+    for i in 0u64..suffix.len() {
+        if haystack[off + i] != suffix[i] {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_contains_byte(haystack: [u8], target: u8) -> bool {
+    for i in 0u64..haystack.len() {
+        if haystack[i] == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn bytes_to_vec(slice: [u8]) -> Vec<u8> {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(slice.len())
+    b.push_bytes(slice)
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn split_ascii_ws(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let bytes: [u8] = s
+    let n: u64 = bytes.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && (bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\n' || bytes[i] == '\r') {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let start: u64 = i
+        while i < n && !(bytes[i] == ' ' || bytes[i] == '\t' || bytes[i] == '\n' || bytes[i] == '\r') {
+            i += 1u64
+        }
+        let tok: view str = s[start..i]
+        out.push(tok.to_owned())
+    }
+    out
+}
+
+priv fn split_lines_bytes(bytes: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let start: u64 = 0u64
+    for i in 0u64..bytes.len() {
+        if bytes[i] == '\n' {
+            out.push(bytes_to_vec(bytes[start..i]))
+            start = i + 1u64
+        }
+    }
+    out.push(bytes_to_vec(bytes[start..bytes.len()]))
+    out
+}
+
+priv fn split_inclusive_lf(bytes: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    if bytes.is_empty() {
+        return out
+    }
+    let start: u64 = 0u64
+    for i in 0u64..bytes.len() {
+        if bytes[i] == '\n' {
+            out.push(bytes_to_vec(bytes[start..(i + 1u64)]))
+            start = i + 1u64
+        }
+    }
+    if start < bytes.len() {
+        out.push(bytes_to_vec(bytes[start..bytes.len()]))
+    }
+    out
+}
+
+priv fn exists_follow_bool(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        overgit.sys.exists_follow(path)?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+priv fn is_dir_follow(path: str) -> bool needs { std.sys.Fs } {
+    let meta: Option<std.sys.Stat> = try {
+        overgit.sys.stat_follow_opt(path)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    meta is .Some(st) && (st.kind is .Dir)
+}
+
+priv fn is_file_follow(path: str) -> bool needs { std.sys.Fs } {
+    let meta: Option<std.sys.Stat> = try {
+        overgit.sys.stat_follow_opt(path)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    meta is .Some(st) && (st.kind is .File)
+}
+
+priv fn remove_file_only(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if overgit.sys.lstat_opt(path)? is .Some(st) {
+        if st.kind is .Dir {
+            fail std.sys.io_of(std.os.EISDIR, path)
+        }
+    }
+    std.sys.Fs.remove(path)?
+}
+
+priv fn remove_empty_dir_only(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    if overgit.sys.lstat_opt(path)? is .Some(st) {
+        if !(st.kind is .Dir) {
+            fail std.sys.io_of(std.os.ENOTDIR, path)
+        }
+    }
+    std.sys.Fs.remove(path)?
+}
+
+// --- Standalone helpers matching src/repo.rs ---
+
+pub fn unix_seconds() -> u64 needs { std.sys.Clock } fails { overgit.sys.OvergitError } {
+    overgit.sys.unix_seconds()?
+}
+
+pub fn ensure_not_symlink(path: str) needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    overgit.sys.ensure_not_symlink(path)?
+}
+
+pub fn optional_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    try {
+        overgit.sys.read_optional_bytes(path)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot read $path", e),
+    }
+}
+
+pub fn atomic_write(path: str, bytes: [u8]) needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    overgit.sys.write_atomic_durable(path, bytes)?
+}
+
+pub fn leaf_metadata(root: str, path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let ancestors: Vec<str> = overgit.model.parents(path)
+    for i in 0u64..ancestors.len() {
+        let comp: str = path_join(root, ancestors[i])
+        let meta: Option<std.sys.Stat> = try {
+            overgit.sys.lstat_opt(comp)?
+        } catch {
+            e => fail overgit.sys.io_err("cannot stat $comp", e),
+        }
+        match meta {
+            .Some(st) if st.kind is .Dir => {},
+            _ => return .None,
+        }
+    }
+    let leaf: str = path_join(root, path)
+    try {
+        overgit.sys.lstat_opt(leaf)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot stat $leaf", e),
+    }
+}
+
+pub fn read_snapshot(path: str) -> Option<overgit.model.Snapshot> needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let meta: Option<std.sys.Stat> = try {
+        overgit.sys.lstat_opt(path)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot stat $path", e),
+    }
+    let .Some(st) = meta else {
+        return .None
+    }
+    if st.kind is .Symlink {
+        let target: str = try {
+            std.sys.Fs.read_link(path)?
+        } catch {
+            e => fail overgit.sys.io_err("cannot read symlink $path", e),
+        }
+        return .Some(overgit.model.Snapshot {
+            mode: "120000",
+            data: std.bytes.of_str(target),
+        })
+    }
+    if !(st.kind is .File) {
+        fail overgit.sys.err("not a regular file or symlink at $path")
+    }
+    let data: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot read $path", e),
+    }
+    let mode: str = if overgit.sys.mode_is_executable(st) { "100755" } else { "100644" }
+    .Some(overgit.model.Snapshot { mode, data })
+}
+
+priv fn read_snapshot_for_recovery(path: str) -> WorkReadOutcome needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let meta: Option<std.sys.Stat> = try {
+        overgit.sys.lstat_opt(path)?
+    } catch {
+        e => if is_invalid_filename_io(e) {
+            return .InvalidFilename
+        } else {
+            fail overgit.sys.io_err("cannot stat $path", e)
+        },
+    }
+    let .Some(st) = meta else {
+        return .Absent
+    }
+    if st.kind is .Symlink {
+        let target: str = try {
+            std.sys.Fs.read_link(path)?
+        } catch {
+            e => fail overgit.sys.io_err("cannot read symlink $path", e),
+        }
+        return .Present {
+            snap: overgit.model.Snapshot {
+                mode: "120000",
+                data: std.bytes.of_str(target),
+            },
+        }
+    }
+    if !(st.kind is .File) {
+        fail overgit.sys.err("not a regular file or symlink at $path")
+    }
+    let data: Vec<u8> = try {
+        std.sys.Fs.read(path)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot read $path", e),
+    }
+    let mode: str = if overgit.sys.mode_is_executable(st) { "100755" } else { "100644" }
+    .Present { snap: overgit.model.Snapshot { mode, data } }
+}
+
+pub fn write_snapshot(path: str, value: overgit.model.Snapshot) needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    try {
+        value.validate()?
+    } catch {
+        e => fail model_err(e),
+    }
+    if value.mode == "120000" {
+        let target: str = try {
+            std.text.from_utf8_slice(value.data.view_of())?
+        } catch {
+            std.Malformed { .. } => fail overgit.sys.err("non-UTF-8 symlink target is unsupported"),
+        }
+        overgit.sys.write_atomic_symlink(path, target)?
+    } else {
+        let mode: u32 = if value.mode == "100755" { 0o755u32 } else { 0o644u32 }
+        overgit.sys.write_atomic_bytes(path, value.data.view_of(), mode)?
+    }
+}
+
+priv fn reject_invalid_dir_entries(
+    listing: std.os.DirListing,
+    context: str,
+    dir: str,
+) fails { overgit.sys.OvergitError } {
+    if !listing.invalid.is_empty() {
+        fail overgit.sys.err("cannot inspect $context $dir: non-UTF-8 entry")
+    }
+}
+
+priv fn check_no_nested_git(dir: str) needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let listing: std.os.DirListing = try {
+        std.sys.Fs.list_lossless(dir)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot list directory $dir", e),
+    }
+    reject_invalid_dir_entries(listing, "directory", dir)?
+    for i in 0u64..listing.entries.len() {
+        let name: str = listing.entries[i].name.clone()
+        if eq_ignore_ascii_case(name, ".git") {
+            fail overgit.sys.err("refusing to remove nested Git repository inside $dir")
+        }
+        let child: str = path_join(dir, name)
+        let meta: std.sys.Stat = try {
+            std.sys.Fs.stat(child)?
+        } catch {
+            e => fail overgit.sys.io_err("cannot stat $child", e),
+        }
+        if meta.kind is .Dir {
+            check_no_nested_git(child)?
+        }
+    }
+}
+
+pub fn remove_obstruction(path: str, is_dir: bool) needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    ensure_not_symlink(path)?
+    if is_dir {
+        check_no_nested_git(path)?
+        try {
+            std.sys.Fs.remove_tree(path)?
+        } catch {
+            e => fail overgit.sys.io_err("cannot remove directory $path", e),
+        }
+    } else {
+        try {
+            remove_file_only(path)?
+        } catch {
+            e => fail overgit.sys.io_err("cannot remove $path", e),
+        }
+    }
+}
+
+priv fn ensure_metadata_tree(directory: str) needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    if !is_dir_follow(directory) {
+        return
+    }
+    let listing: std.os.DirListing = try {
+        std.sys.Fs.list_lossless(directory)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot list $directory", e),
+    }
+    reject_invalid_dir_entries(listing, "metadata directory", directory)?
+    for i in 0u64..listing.entries.len() {
+        let child: str = path_join(directory, listing.entries[i].name)
+        ensure_not_symlink(child)?
+        if listing.entries[i].kind is .Dir {
+            ensure_metadata_tree(child)?
+        }
+    }
+}
+
+priv fn ensure_git_metadata(directory: str) needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    ensure_not_symlink(directory)?
+    let entries: [str; 18] = [
+        "config",
+        "config.worktree",
+        "commondir",
+        "gitdir",
+        "index",
+        "index.lock",
+        "HEAD",
+        "packed-refs",
+        "overgit.lock",
+        "info",
+        "info/exclude",
+        "hooks",
+        "objects",
+        "objects/info",
+        "objects/info/alternates",
+        "objects/pack",
+        "refs",
+        "logs",
+    ]
+    for i in 0u64..entries.len {
+        ensure_not_symlink(path_join(directory, entries[i]))?
+    }
+    ensure_metadata_tree(path_join(directory, "refs"))?
+    ensure_metadata_tree(path_join(directory, "logs"))?
+    let objects: str = path_join(directory, "objects")
+    if is_dir_follow(objects) {
+        let listing: std.os.DirListing = try {
+            std.sys.Fs.list_lossless(objects)?
+        } catch {
+            e => fail overgit.sys.io_err("cannot list $objects", e),
+        }
+        reject_invalid_dir_entries(listing, "metadata directory", objects)?
+        for i in 0u64..listing.entries.len() {
+            ensure_not_symlink(path_join(objects, listing.entries[i].name))?
+        }
+    }
+}
+
+priv fn ensure_gitfile_metadata(path: str) needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    if is_dir_follow(path) {
+        ensure_git_metadata(path)?
+        return
+    }
+    if is_file_follow(path) {
+        let text_opt: Option<str> = try {
+            .Some(std.sys.Fs.read_text(path)?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+            std.Malformed { .. } => .None,
+        }
+        if text_opt is .Some(text) {
+            let trimmed: str = text.trim()
+            if trimmed.starts_with("gitdir: ") {
+                let target: view str = trimmed[8u64..trimmed.len()]
+                let .Some(parent) = path_parent(path) else {
+                    fail overgit.sys.err("gitfile has no parent")
+                }
+                let directory: str = path_join(parent, target.to_owned())
+                ensure_git_metadata(directory)?
+                let common_file: str = path_join(directory, "commondir")
+                ensure_not_symlink(common_file)?
+                let common_opt: Option<str> = try {
+                    .Some(std.sys.Fs.read_text(common_file)?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                    std.Malformed { .. } => .None,
+                }
+                if common_opt is .Some(common_txt) {
+                    ensure_git_metadata(path_join(directory, common_txt.trim()))?
+                }
+            }
+        }
+    }
+}
+
+pub fn read_gitfile_target(gitfile: str) -> str needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    ensure_not_symlink(gitfile)?
+    let meta: Option<std.sys.Stat> = try {
+        overgit.sys.lstat_opt(gitfile)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot stat $gitfile", e),
+    }
+    let .Some(st) = meta else {
+        fail overgit.sys.err("missing gitfile at $gitfile")
+    }
+    if !(st.kind is .File) {
+        fail overgit.sys.err("expected regular gitfile at $gitfile")
+    }
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(gitfile)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot read $gitfile", e),
+    }
+    let line: [u8] = strip_suffix_byte(bytes.view_of(), '\n')
+    let prefix: Vec<u8> = std.bytes.of_str("gitdir: ")
+    if !bytes_starts_with(line, prefix.view_of()) {
+        fail overgit.sys.err("invalid gitfile at $gitfile")
+    }
+    let raw: [u8] = line[prefix.len()..line.len()]
+    if raw.is_empty() {
+        fail overgit.sys.err("empty gitfile target at $gitfile")
+    }
+    let target: str = try {
+        std.text.from_utf8_slice(raw)?
+    } catch {
+        std.Malformed { .. } => fail overgit.sys.err("invalid UTF-8 gitfile target at $gitfile"),
+    }
+    let resolved: str = if target.starts_with("/") {
+        target
+    } else {
+        let .Some(parent) = path_parent(gitfile) else {
+            fail overgit.sys.err("gitfile has no parent")
+        }
+        path_join(parent, target)
+    }
+    ensure_not_symlink(resolved)?
+    resolved
+}
+
+pub fn read_admin_gitdir(admin_gitdir: str) -> str needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    ensure_not_symlink(admin_gitdir)?
+    let meta: Option<std.sys.Stat> = try {
+        overgit.sys.lstat_opt(admin_gitdir)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot stat $admin_gitdir", e),
+    }
+    let .Some(st) = meta else {
+        fail overgit.sys.err("missing worktree gitdir at $admin_gitdir")
+    }
+    if !(st.kind is .File) {
+        fail overgit.sys.err("expected regular worktree gitdir at $admin_gitdir")
+    }
+    let bytes: Vec<u8> = try {
+        std.sys.Fs.read(admin_gitdir)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot read $admin_gitdir", e),
+    }
+    let line: [u8] = strip_suffix_byte(bytes.view_of(), '\n')
+    if line.is_empty() {
+        fail overgit.sys.err("empty worktree gitdir at $admin_gitdir")
+    }
+    let target: str = try {
+        std.text.from_utf8_slice(line)?
+    } catch {
+        std.Malformed { .. } => fail overgit.sys.err("invalid UTF-8 worktree gitdir at $admin_gitdir"),
+    }
+    let resolved: str = if target.starts_with("/") {
+        target
+    } else {
+        let .Some(parent) = path_parent(admin_gitdir) else {
+            fail overgit.sys.err("worktree gitdir has no parent")
+        }
+        path_join(parent, target)
+    }
+    ensure_not_symlink(resolved)?
+    let canonical: str = overgit.sys.canonicalize_existing(resolved)?
+    ensure_not_symlink(canonical)?
+    canonical
+}
+
+pub fn same_existing_path(a: str, b: str) -> bool needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    ensure_not_symlink(a)?
+    ensure_not_symlink(b)?
+    overgit.sys.canonicalize_existing(a)? == overgit.sys.canonicalize_existing(b)?
+}
+
+pub fn is_valid_oid(bytes: [u8]) -> bool {
+    if bytes.len() != 40u64 && bytes.len() != 64u64 {
+        return false
+    }
+    let any_nonzero: bool = false
+    for i in 0u64..bytes.len() {
+        let b: u8 = bytes[i]
+        let is_hex: bool = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !is_hex {
+            return false
+        }
+        if b != '0' {
+            any_nonzero = true
+        }
+    }
+    any_nonzero
+}
+
+priv fn ends_with_lock_ext(s: str) -> bool {
+    let n: u64 = s.len()
+    if n < 5u64 {
+        return false
+    }
+    let tail: view str = s[(n - 5u64)..n]
+    eq_ignore_ascii_case(tail.to_owned(), ".lock")
+}
+
+priv fn is_safe_ref_name(name: str) -> bool {
+    if !name.starts_with("refs/") || name.ends_with("/") || ends_with_lock_ext(name) {
+        return false
+    }
+    let parts: Vec<str> = name.split("/")
+    for i in 0u64..parts.len() {
+        let comp: str = parts[i].clone()
+        if comp.is_empty()
+            || comp == "."
+            || comp == ".."
+            || comp.starts_with(".")
+            || comp.ends_with(".")
+            || ends_with_lock_ext(comp)
+            || comp.contains("..")
+            || comp.contains("@{")
+        {
+            return false
+        }
+        let bytes: [u8] = comp
+        for j in 0u64..bytes.len() {
+            let b: u8 = bytes[j]
+            if b <= 0x20u8
+                || b == 0x7fu8
+                || b == '~'
+                || b == '^'
+                || b == ':'
+                || b == '?'
+                || b == '*'
+                || b == '['
+                || b == '\\'
+            {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn read_loose_ref_oid(common: str, ref_name: str) -> Option<str> needs { std.sys.Fs } {
+    let current: str = common.clone()
+    let parts: Vec<str> = ref_name.split("/")
+    for i in 0u64..parts.len() {
+        current = path_join(current, parts[i])
+        let meta: Option<std.sys.Stat> = try {
+            overgit.sys.lstat_opt(current)?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        let .Some(st) = meta else {
+            return .None
+        }
+        if st.kind is .Symlink {
+            return .None
+        }
+        if i + 1u64 < parts.len() {
+            if !(st.kind is .Dir) {
+                return .None
+            }
+        } else if !(st.kind is .File) {
+            return .None
+        }
+    }
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read(current)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let line: [u8] = strip_suffix_byte(raw.view_of(), '\n')
+    if !is_valid_oid(line) {
+        return .None
+    }
+    try {
+        .Some(std.text.from_utf8_slice(line)?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+priv fn normalize_config_key(key: str) -> str {
+    let first_opt: Option<u64> = try {
+        .Some(key.find(".")?)
+    } catch {
+        NotFound => .None,
+    }
+    let .Some(first_dot) = first_opt else {
+        return ascii_lowercase(key)
+    }
+    let last_opt: Option<u64> = try {
+        .Some(key.rfind(".")?)
+    } catch {
+        NotFound => .None,
+    }
+    let .Some(last_dot) = last_opt else {
+        return ascii_lowercase(key)
+    }
+    if first_dot == last_dot {
+        return ascii_lowercase(key)
+    }
+    let prefix: view str = key[0u64..first_dot]
+    let middle: view str = key[first_dot..(last_dot + 1u64)]
+    let suffix: view str = key[(last_dot + 1u64)..key.len()]
+    let out: str = ascii_lowercase(prefix.to_owned())
+    out.push(middle)
+    out.push(ascii_lowercase(suffix.to_owned()))
+    out
+}
+
+pub fn parse_index_header(header: [u8]) -> (str, str, Option<str>) fails { overgit.sys.OvergitError } {
+    let text: str = try {
+        std.text.from_utf8_slice(header)?
+    } catch {
+        std.Malformed { .. } => fail overgit.sys.err("invalid UTF-8 in Git index header"),
+    }
+    let parts: Vec<str> = split_ascii_ws(text)
+    if parts.is_empty() {
+        fail overgit.sys.err("index mode missing")
+    }
+    if parts.len() < 2u64 {
+        fail overgit.sys.err("index oid missing")
+    }
+    let stage: Option<str> = if parts.len() >= 3u64 {
+        .Some(parts[2u64].clone())
+    } else {
+        .None
+    }
+    (parts[0u64].clone(), parts[1u64].clone(), stage)
+}
+
+pub fn parse_index_bytes(bytes: [u8], overlay: bool) -> std.BTreeMap<str, IndexEntry> fails { overgit.sys.OvergitError } {
+    let result: std.BTreeMap<str, IndexEntry> = std.BTreeMap.new<str, IndexEntry>()
+    let recs: Vec<Vec<u8>> = overgit.git.records(bytes)
+    for i in 0u64..recs.len() {
+        let (header, raw): (Vec<u8>, Vec<u8>) = overgit.git.fields(recs[i].view_of(), "invalid Git index record")?
+        let (mode, oid, stage_opt): (str, str, Option<str>) = parse_index_header(header.view_of())?
+        let .Some(stage) = stage_opt else {
+            fail overgit.sys.err("index stage missing")
+        }
+        if stage != "0" {
+            if overlay {
+                fail overgit.sys.err("unmerged overlay index; finish the Git operation first")
+            }
+            continue
+        }
+        let path_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(raw.view_of())
+        match path_res {
+            .Ok(path) => result.insert(move path, IndexEntry { mode, oid }),
+            .Err(_) => if overlay {
+                fail overgit.sys.err("non-UTF-8 path in overlay index")
+            },
+        }
+    }
+    result
+}
+
+pub fn parse_head_tree_record(
+    bytes: [u8],
+    path: str,
+    overlay: bool,
+    allow_non_blob: bool,
+    file_or_dir: bool,
+) -> Option<IndexEntry> fails { overgit.sys.OvergitError } {
+    if !overlay && bytes.len() > 0u64 && bytes[0u64] == 0u8 {
+        fail overgit.sys.err("invalid tree record")
+    }
+    let recs: Vec<Vec<u8>> = overgit.git.records(bytes)
+    if recs.is_empty() {
+        return .None
+    }
+    let invalid: str = if overlay { "invalid Git tree record" } else { "invalid tree record" }
+    let missing_mode: str = if overlay { "missing tree mode" } else { "tree mode missing" }
+    let missing_oid: str = if overlay { "missing tree oid" } else { "tree oid missing" }
+    let (header, _): (Vec<u8>, Vec<u8>) = overgit.git.fields(recs[0u64].view_of(), invalid)?
+    let text: str = try {
+        std.text.from_utf8_slice(header.view_of())?
+    } catch {
+        std.Malformed { .. } => fail overgit.sys.err(invalid),
+    }
+    let parts: Vec<str> = split_ascii_ws(text)
+    if parts.is_empty() {
+        fail overgit.sys.err(missing_mode)
+    }
+    let mode: str = parts[0u64].clone()
+    let kind_opt: Option<str> = if parts.len() >= 2u64 { .Some(parts[1u64].clone()) } else { .None }
+    if kind_opt is .Some(k) && k == "tree" && (overlay || allow_non_blob || file_or_dir) {
+        return .None
+    }
+    let is_blob: bool = kind_opt is .Some(k) && k == "blob"
+    if !is_blob {
+        if allow_non_blob {
+            return .None
+        }
+        if overlay {
+            fail overgit.sys.err("not a blob at ${quote(path)}")
+        }
+        fail overgit.sys.err("base path ${quote(path)} is not a file")
+    }
+    if parts.len() < 3u64 {
+        fail overgit.sys.err(missing_oid)
+    }
+    .Some(IndexEntry { mode, oid: parts[2u64].clone() })
+}
+
+priv fn git_invocation_kind_bytes(args: [Vec<u8>]) -> GitInvocationKind {
+    let i: u64 = 0u64
+    while i < args.len() {
+        let s_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(args[i].view_of())
+        let .Ok(s) = s_res else {
+            return .Other
+        }
+        i += 1u64
+        if s == "-C"
+            || s == "-c"
+            || s == "--git-dir"
+            || s == "--work-tree"
+            || s == "--namespace"
+            || s == "--super-prefix"
+            || s == "--exec-path"
+            || s == "--config-env"
+        {
+            if i >= args.len() {
+                return .Other
+            }
+            i += 1u64
+            continue
+        }
+        if s == "--no-pager"
+            || s == "--bare"
+            || s == "--no-replace-objects"
+            || s == "--literal-pathspecs"
+            || s == "--glob-pathspecs"
+            || s == "--noglob-pathspecs"
+            || s == "--icase-pathspecs"
+            || s == "--no-optional-locks"
+            || s.starts_with("--git-dir=")
+            || s.starts_with("--work-tree=")
+            || s.starts_with("--namespace=")
+            || s.starts_with("--super-prefix=")
+            || s.starts_with("--exec-path=")
+            || s.starts_with("--config-env=")
+        {
+            continue
+        }
+        if s.starts_with("-") {
+            return .Other
+        }
+        if s == "rev-parse"
+            || s == "ls-files"
+            || s == "ls-tree"
+            || s == "cat-file"
+            || s == "diff"
+            || s == "status"
+            || s == "for-each-ref"
+            || s == "show-ref"
+            || s == "merge-base"
+            || s == "rev-list"
+            || s == "show"
+            || s == "check-ref-format"
+            || s == "check-ignore"
+            || s == "check-attr"
+            || s == "fsck"
+        {
+            return .ReadOnly
+        }
+        if s == "worktree" {
+            if i < args.len() {
+                let next_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(args[i].view_of())
+                if next_res is .Ok(sub) && sub == "list" {
+                    return .ReadOnly
+                }
+            }
+            return .Other
+        }
+        if s == "hash-object"
+            || s == "update-index"
+            || s == "write-tree"
+            || s == "read-tree"
+            || s == "commit-tree"
+        {
+            return .IndexOrObjectOnly
+        }
+        return .Other
+    }
+    .Other
+}
+
+priv fn git_invocation_kind(args: [str]) -> GitInvocationKind {
+    let raw: Vec<Vec<u8>> = Vec.with_capacity(args.len())
+    for i in 0u64..args.len() {
+        raw.push(std.bytes.of_str(args[i]))
+    }
+    git_invocation_kind_bytes(raw.view_of())
+}
+
+// --- Repo discovery & lifecycle ---
+
+pub fn Repo.discover(cwd_input: str) -> Repo needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let cwd: str = overgit.sys.canonicalize_existing(cwd_input)?
+    // Discover the base even when invoked from inside `.overgit`.
+    let probe: str = cwd.clone()
+    let cur: str = cwd.clone()
+    loop {
+        if path_file_name(cur) is .Some(name) && name == ".overgit" {
+            if path_parent(cur) is .Some(p) {
+                probe = p
+            }
+            break
+        }
+        let .Some(next) = path_parent(cur) else {
+            break
+        }
+        cur = next
+    }
+    let cmd: overgit.git.GitCmd = overgit.git.command(probe)
+    cmd.args([
+        "rev-parse",
+        "--is-inside-work-tree",
+        "--show-toplevel",
+        "--path-format=absolute",
+        "--absolute-git-dir",
+        "--git-common-dir",
+    ])
+    let discovery: overgit.git.GitOutput = cmd.run_output()?
+    let false_prefix: Vec<u8> = std.bytes.of_str("false\n")
+    if bytes_starts_with(discovery.stdout.view_of(), false_prefix.view_of()) {
+        fail overgit.sys.err("not in a Git worktree")
+    }
+    overgit.git.check(discovery)?
+    let raw: [u8] = strip_suffix_byte(discovery.stdout.view_of(), '\n')
+    let fields: Vec<Vec<u8>> = split_lines_bytes(raw)
+    let true_bytes: Vec<u8> = std.bytes.of_str("true")
+    let (root, git_dir, common): (str, str, str) = if fields.len() == 4u64
+        && fields[0u64].view_of() == true_bytes.view_of()
+        && !fields[1u64].is_empty()
+        && !fields[2u64].is_empty()
+        && !fields[3u64].is_empty()
+    {
+        let top_s: str = try {
+            std.text.from_utf8_slice(fields[1u64].view_of())?
+        } catch {
+            std.Malformed { .. } => fail overgit.sys.err("invalid UTF-8 in repository root"),
+        }
+        let gd_s: str = try {
+            std.text.from_utf8_slice(fields[2u64].view_of())?
+        } catch {
+            std.Malformed { .. } => fail overgit.sys.err("invalid UTF-8 in git dir"),
+        }
+        let cm_s: str = try {
+            std.text.from_utf8_slice(fields[3u64].view_of())?
+        } catch {
+            std.Malformed { .. } => fail overgit.sys.err("invalid UTF-8 in git common dir"),
+        }
+        (overgit.sys.canonicalize_existing(top_s)?, gd_s, cm_s)
+    } else {
+        let true_prefix: Vec<u8> = std.bytes.of_str("true\n")
+        if !bytes_starts_with(discovery.stdout.view_of(), true_prefix.view_of()) {
+            fail overgit.sys.err("not in a Git worktree")
+        }
+        let top_s: str = overgit.git.text(overgit.git.run(probe, ["rev-parse", "--show-toplevel"])?)?
+        let root_c: str = overgit.sys.canonicalize_existing(top_s)?
+        let gd_s: str = overgit.git.text(overgit.git.run(root_c, ["rev-parse", "--absolute-git-dir"])?)?
+        let cm_s: str = overgit.git.text(overgit.git.run(
+            root_c,
+            ["rev-parse", "--path-format=absolute", "--git-common-dir"],
+        )?)?
+        (root_c, gd_s, cm_s)
+    }
+    if path_starts_with(cwd, git_dir) {
+        fail overgit.sys.err("refusing to run inside Git metadata")
+    }
+    Repo.from_paths(root, cwd, git_dir, common)?
+}
+
+pub fn Repo.from_paths(root: str, cwd: str, git_dir: str, common: str) -> Repo needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let repo: Repo = Repo {
+        root: root.clone(),
+        cwd: cwd.clone(),
+        git_dir: git_dir.clone(),
+        common: common.clone(),
+        overlay_index: .None,
+        file_directories: std.BTreeSet.new<str>(),
+        cache: RepoCache.default(),
+    }
+    repo.metadata_safe()?
+    repo
+}
+
+pub fn Repo.clone_shallow(repo: Repo) -> Repo {
+    let fds: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    repo.file_directories.for_each { d =>
+        let _ = fds.insert(d.clone())
+    }
+    Repo {
+        root: repo.root.clone(),
+        cwd: repo.cwd.clone(),
+        git_dir: repo.git_dir.clone(),
+        common: repo.common.clone(),
+        overlay_index: match repo.overlay_index {
+            .Some(idx) => .Some(idx.clone()),
+            .None => .None,
+        },
+        file_directories: fds,
+        cache: RepoCache.default(),
+    }
+}
+
+pub fn Repo.with_overlay_index(repo: Repo, index: str) -> Repo {
+    let out: Repo = repo.clone_shallow()
+    out.overlay_index = .Some(index.clone())
+    out
+}
+
+pub fn Repo.with_layout(repo: Repo, paths: [str]) -> Repo {
+    let fds: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    repo.file_directories.for_each { d =>
+        let _ = fds.insert(d.clone())
+    }
+    let set: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    for i in 0u64..paths.len() {
+        let _ = set.insert(paths[i].clone())
+    }
+    for i in 0u64..paths.len() {
+        let ancestors: Vec<str> = overgit.model.parents(paths[i])
+        for j in 0u64..ancestors.len() {
+            if set.contains(ancestors[j]) {
+                let _ = fds.insert(ancestors[j].clone())
+            }
+        }
+    }
+    Repo {
+        root: repo.root.clone(),
+        cwd: repo.cwd.clone(),
+        git_dir: repo.git_dir.clone(),
+        common: repo.common.clone(),
+        overlay_index: match repo.overlay_index {
+            .Some(idx) => .Some(idx.clone()),
+            .None => .None,
+        },
+        file_directories: fds,
+        cache: repo.cache.clone(),
+    }
+}
+
+pub fn Repo.file_or_directory(repo: Repo, path: str) -> bool {
+    repo.file_directories.contains(path)
+}
+
+// --- Cache invalidation ---
+
+pub fn Repo.invalidate_base(mut repo: Repo) {
+    repo.cache.metadata_verified = false
+    repo.cache.idle_verified = false
+    repo.cache.base_config = .None
+    repo.cache.in_repo_attributes_file = .None
+    repo.cache.base_index = .None
+    repo.cache.base_index_rows = .Unparsed
+    repo.cache.gitlink_paths = .None
+    repo.cache.folded_gitlinks = .None
+    repo.cache.base_spellings = .None
+}
+
+pub fn Repo.invalidate_overlay_index(mut repo: Repo) {
+    repo.cache.metadata_verified = false
+}
+
+pub fn Repo.invalidate_overlay(mut repo: Repo) {
+    repo.cache.metadata_verified = false
+    repo.cache.overlay_verified = false
+    repo.cache.overlay_config = .None
+}
+
+pub fn Repo.invalidate_all(mut repo: Repo) {
+    repo.invalidate_base()
+    repo.invalidate_overlay()
+}
+
+// --- Base index cache ---
+
+pub fn Repo.cached_base_index(mut repo: Repo) -> Vec<u8> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if repo.cache.base_index is .Some(bytes) {
+        return bytes.clone()
+    }
+    let cmd: overgit.git.GitCmd = repo.base_cmd()
+    cmd.args(["ls-files", "--stage", "-z"])
+    let bytes: Vec<u8> = cmd.run_checked()?
+    repo.cache.base_index = .Some(bytes.clone())
+    repo.cache.base_index_rows = .Unparsed
+    bytes
+}
+
+priv fn build_index_row_map(bytes: [u8]) -> CachedRows {
+    let parsed: std.BTreeMap<str, u64> = std.BTreeMap.new<str, u64>()
+    let start: u64 = 0u64
+    let i: u64 = 0u64
+    let n: u64 = bytes.len()
+    while i <= n {
+        if i == n || bytes[i] == 0u8 {
+            if i > start {
+                let rec: [u8] = bytes[start..i]
+                let split_res: Result<(Vec<u8>, Vec<u8>), overgit.sys.OvergitError> = try {
+                    overgit.git.fields(rec, "invalid index record")?
+                }
+                match split_res {
+                    .Err(_) => return .Malformed,
+                    .Ok((_, name_bytes)) => {
+                        let name_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(name_bytes.view_of())
+                        if name_res is .Ok(name) {
+                            if !parsed.contains(name) {
+                                parsed.insert(move name, start)
+                            }
+                        }
+                    },
+                }
+            }
+            start = i + 1u64
+        }
+        i += 1u64
+    }
+    .Indexed { rows: parsed }
+}
+
+pub fn Repo.cached_base_index_row_offset(mut repo: Repo, path: str) -> Option<u64> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if repo.cache.base_index.is_none() {
+        let _ = repo.cached_base_index()?
+    }
+    if repo.cache.base_index_rows is .Unparsed {
+        if repo.cache.base_index is .Some(bytes) {
+            repo.cache.base_index_rows = build_index_row_map(bytes.view_of())
+        }
+    }
+    match repo.cache.base_index_rows {
+        .Indexed { rows } => rows.get_cloned(path),
+        .Unparsed | .Malformed => .None,
+    }
+}
+
+pub fn Repo.cached_base_index_is_indexed(repo: Repo) -> bool {
+    repo.cache.base_index_rows is .Indexed { .. }
+}
+
+// --- Config queries ---
+
+priv fn load_config(mut repo: Repo, overlay: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if overlay {
+        if repo.cache.overlay_config.is_some() {
+            return
+        }
+    } else if repo.cache.base_config.is_some() {
+        return
+    }
+    let cmd: overgit.git.GitCmd = repo.command(overlay)
+    cmd.args(["config", "--null", "--list"])
+    let output: overgit.git.GitOutput = cmd.run_output()?
+    overgit.git.check(output)?
+    let map: Map<str, ConfigEntry> = Map.new()
+    let recs: Vec<Vec<u8>> = overgit.git.records(output.stdout.view_of())
+    for i in 0u64..recs.len() {
+        let slice: [u8] = recs[i].view_of()
+        let nl_opt: Option<u64> = for j in 0u64..slice.len() {
+            if slice[j] == '\n' {
+                break .Some(j)
+            }
+        } else {
+            .None
+        }
+        match nl_opt {
+            .Some(pos) => {
+                let k_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(slice[0u64..pos])
+                if k_res is .Ok(k) {
+                    let val: Vec<u8> = bytes_to_vec(slice[(pos + 1u64)..slice.len()])
+                    map.insert(move k, .Value { bytes: val })
+                }
+            },
+            .None => {
+                let k_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(slice)
+                if k_res is .Ok(k) {
+                    map.insert(move k, .Flag)
+                }
+            },
+        }
+    }
+    if overlay {
+        repo.cache.overlay_config = .Some(move map)
+    } else {
+        repo.cache.base_config = .Some(move map)
+    }
+}
+
+pub fn Repo.config_entry(mut repo: Repo, overlay: bool, key: str) -> ConfigEntry needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    load_config(mut repo, overlay)?
+    let normalized: str = normalize_config_key(key)
+    let opt: Option<ConfigEntry> = if overlay {
+        match repo.cache.overlay_config {
+            .Some(m) => m.lookup(normalized),
+            .None => fail overgit.sys.err("missing cached Git config"),
+        }
+    } else {
+        match repo.cache.base_config {
+            .Some(m) => m.lookup(normalized),
+            .None => fail overgit.sys.err("missing cached Git config"),
+        }
+    }
+    match opt {
+        .Some(entry) => entry,
+        .None => .Missing,
+    }
+}
+
+pub fn Repo.config_get(mut repo: Repo, overlay: bool, key: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    match repo.config_entry(overlay, key)? {
+        .Missing => .None,
+        .Flag => .Some(""),
+        .Value { bytes } => {
+            let s: str = try {
+                std.text.from_utf8_slice(bytes.view_of())?
+            } catch {
+                std.Malformed { .. } => fail overgit.sys.err("invalid UTF-8 in Git config value for $key"),
+            }
+            .Some(s)
+        },
+    }
+}
+
+pub fn Repo.config_path(mut repo: Repo, overlay: bool, key: str) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    match repo.config_entry(overlay, key)? {
+        .Missing => .None,
+        .Value { bytes } => {
+            let slice: [u8] = bytes.view_of()
+            let tilde: Vec<u8> = std.bytes.of_str("~")
+            let pref: Vec<u8> = std.bytes.of_str("%(prefix)/")
+            if !bytes_starts_with(slice, tilde.view_of()) && !bytes_starts_with(slice, pref.view_of()) {
+                let s: str = try {
+                    std.text.from_utf8_slice(slice)?
+                } catch {
+                    std.Malformed { .. } => fail overgit.sys.err("invalid UTF-8 in Git config path for $key"),
+                }
+                .Some(s)
+            } else {
+                repo.probe(overlay, ["config", "--path", "--get", key.clone()])?
+            }
+        },
+        .Flag => repo.probe(overlay, ["config", "--path", "--get", key.clone()])?,
+    }
+}
+
+pub fn Repo.config_bool(mut repo: Repo, overlay: bool, key: str) -> Option<bool> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    match repo.config_entry(overlay, key)? {
+        .Missing => .None,
+        .Flag => .Some(true),
+        .Value { bytes } => {
+            let text_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(bytes.view_of())
+            if text_res is .Ok(text) {
+                if eq_ignore_ascii_case(text, "true")
+                    || eq_ignore_ascii_case(text, "yes")
+                    || eq_ignore_ascii_case(text, "on")
+                    || text == "1"
+                {
+                    return .Some(true)
+                }
+                if eq_ignore_ascii_case(text, "false")
+                    || eq_ignore_ascii_case(text, "no")
+                    || eq_ignore_ascii_case(text, "off")
+                    || text == "0"
+                    || text.is_empty()
+                {
+                    return .Some(false)
+                }
+            }
+            match repo.probe(overlay, ["config", "--bool", key.clone()])? {
+                .Some(val) => .Some(val == "true"),
+                .None => .None,
+            }
+        },
+    }
+}
+
+// --- Metadata & overlay directory discovery ---
+
+pub fn Repo.metadata_safe(mut repo: Repo) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let relatives: [str; 6] = [
+        ".git",
+        ".overgit",
+        OVERLAY_GIT_DIR,
+        LEGACY_OVERLAY_GIT_DIR,
+        ".overgit/local",
+        overgit.model.MANIFEST,
+    ]
+    for i in 0u64..relatives.len {
+        ensure_not_symlink(path_join(repo.root, relatives[i]))?
+    }
+    ensure_git_metadata(repo.common)?
+    if repo.git_dir != repo.common {
+        ensure_git_metadata(repo.git_dir)?
+    }
+    let base_gitfile: str = path_join(repo.root, ".git")
+    if is_file_follow(base_gitfile) {
+        ensure_gitfile_metadata(base_gitfile)?
+    }
+    let overlay_rels: [str; 2] = [OVERLAY_GIT_DIR, LEGACY_OVERLAY_GIT_DIR]
+    for i in 0u64..overlay_rels.len {
+        let p: str = path_join(repo.root, overlay_rels[i])
+        if exists_follow_bool(p) {
+            ensure_gitfile_metadata(p)?
+        }
+    }
+    let hooks_path: Option<str> = repo.config_path(false, "core.hooksPath")?
+    if hooks_path is .Some(hp) {
+        ensure_not_symlink(path_join(repo.root, hp))?
+    }
+    if path_starts_with(repo.cwd, path_join(repo.root, OVERLAY_GIT_DIR))
+        || path_starts_with(repo.cwd, path_join(repo.root, LEGACY_OVERLAY_GIT_DIR))
+    {
+        fail overgit.sys.err("refusing to run inside overlay Git metadata")
+    }
+    repo.cache.metadata_verified = true
+}
+
+pub fn Repo.overlay_dir(repo: Repo) -> str needs { std.sys.Fs } {
+    let preferred: str = path_join(repo.root, OVERLAY_GIT_DIR)
+    if exists_follow_bool(preferred) {
+        return preferred
+    }
+    let legacy: str = path_join(repo.root, LEGACY_OVERLAY_GIT_DIR)
+    if exists_follow_bool(legacy) {
+        return legacy
+    }
+    preferred
+}
+
+pub fn Repo.has_overlay_at(root: str) -> bool needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let pref: bool = try {
+        overgit.sys.exists_follow(path_join(root, OVERLAY_GIT_DIR))?
+    } catch {
+        e => fail overgit.sys.io_err("cannot inspect overlay directory", e),
+    }
+    if pref {
+        return true
+    }
+    try {
+        overgit.sys.exists_follow(path_join(root, LEGACY_OVERLAY_GIT_DIR))?
+    } catch {
+        e => fail overgit.sys.io_err("cannot inspect legacy overlay directory", e),
+    }
+}
+
+pub fn Repo.uses_legacy_overlay_dir(repo: Repo) -> bool needs { std.sys.Fs } {
+    !exists_follow_bool(path_join(repo.root, OVERLAY_GIT_DIR))
+        && exists_follow_bool(path_join(repo.root, LEGACY_OVERLAY_GIT_DIR))
+}
+
+pub fn Repo.has_conflicting_overlay_dirs(repo: Repo) -> bool needs { std.sys.Fs } {
+    exists_follow_bool(path_join(repo.root, OVERLAY_GIT_DIR))
+        && exists_follow_bool(path_join(repo.root, LEGACY_OVERLAY_GIT_DIR))
+}
+
+pub fn Repo.is_broken_external_worktree(mut repo: Repo) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let manifest_path: str = path_join(repo.root, overgit.model.MANIFEST)
+    ensure_not_symlink(manifest_path)?
+    let manifest_exists: bool = try {
+        overgit.sys.exists_follow(manifest_path)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot inspect manifest", e),
+    }
+    if manifest_exists {
+        return false
+    }
+    let nested_dir: str = path_join(repo.root, ".overgit/.overgit")
+    let nested_manifest: str = path_join(nested_dir, "manifest.json")
+    let nd_meta: Option<std.sys.Stat> = try {
+        overgit.sys.lstat_opt(nested_dir)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot stat $nested_dir", e),
+    }
+    let nm_meta: Option<std.sys.Stat> = try {
+        overgit.sys.lstat_opt(nested_manifest)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot stat $nested_manifest", e),
+    }
+    if nd_meta is .Some(nd) && (nd.kind is .Dir) && nm_meta is .Some(nm) && !(nm.kind is .Symlink) {
+        return true
+    }
+    let overlay: str = repo.overlay_dir()
+    let ov_meta: Option<std.sys.Stat> = try {
+        overgit.sys.lstat_opt(overlay)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot stat $overlay", e),
+    }
+    if ov_meta is .Some(ov) && (ov.kind is .File) {
+        let raw_res: Result<Vec<u8>, overgit.sys.OvergitError> = try repo.overlay(["rev-parse", "--absolute-git-dir"])
+        if raw_res is .Ok(raw_git_dir) {
+            let actual_git: str = overgit.git.text(raw_git_dir)?
+            let wt_probe: Result<Option<str>, overgit.sys.OvergitError> = try repo.probe(true, ["config", "--get", "core.worktree"])
+            let points_to_overgit: bool = match wt_probe {
+                .Ok(.None) => true,
+                .Ok(.Some(configured)) => {
+                    let target: str = path_join(actual_git, configured)
+                    let canon: Result<str, overgit.sys.OvergitError> = try overgit.sys.canonicalize_existing(target)
+                    match canon {
+                        .Ok(c) => c == path_join(repo.root, ".overgit"),
+                        .Err(_) => false,
+                    }
+                },
+                .Err(_) => return false,
+            }
+            if points_to_overgit {
+                let idx_res: Result<Option<IndexEntry>, overgit.sys.OvergitError> = try repo.index_file(overgit.model.MANIFEST, true)
+                let in_index: bool = idx_res is .Ok(.Some(_))
+                let head_cmd: overgit.git.GitCmd = repo.overlay_cmd()
+                head_cmd.args(["cat-file", "-e", "HEAD:${overgit.model.MANIFEST}"])
+                let head_res: Result<overgit.git.GitOutput, overgit.sys.OvergitError> = try head_cmd.run_output()
+                let in_head: bool = head_res is .Ok(out) && out.success()
+                if in_index || in_head {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+pub fn Repo.assert_no_external_worktree(mut repo: Repo) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if repo.is_broken_external_worktree()? {
+        fail overgit.sys.err("external Git worktree checked out .overgit/ directly instead of mounting onto ${repo.root}; run overgit doctor for details")
+    }
+}
+
+pub fn Repo.local(repo: Repo, name: str) -> str {
+    path_join(path_join(repo.root, ".overgit/local"), name)
+}
+
+pub fn Repo.detached(repo: Repo) -> bool needs { std.sys.Fs } {
+    exists_follow_bool(repo.local("detached.json"))
+}
+
+pub fn Repo.require_overlay(mut repo: Repo) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if !exists_follow_bool(repo.overlay_dir()) {
+        fail overgit.sys.err("no overlay; run overgit init or overgit clone")
+    }
+    if repo.cache.overlay_verified {
+        return
+    }
+    let _ = repo.overlay(["rev-parse", "--git-dir"])?
+    repo.cache.overlay_verified = true
+}
+
+// --- Command builders & Git runners ---
+
+pub fn Repo.base_cmd(repo: Repo) -> overgit.git.GitCmd {
+    overgit.git.command(repo.root)
+}
+
+pub fn Repo.overlay_cmd(repo: Repo) -> overgit.git.GitCmd needs { std.sys.Fs } {
+    let cmd: overgit.git.GitCmd = overgit.git.command(repo.root)
+    cmd.git_dir(repo.overlay_dir())
+    cmd.work_tree(repo.root)
+    if repo.overlay_index is .Some(idx) {
+        cmd.index_file(idx)
+    }
+    cmd
+}
+
+pub fn Repo.command(repo: Repo, overlay: bool) -> overgit.git.GitCmd needs { std.sys.Fs } {
+    if overlay {
+        repo.overlay_cmd()
+    } else {
+        repo.base_cmd()
+    }
+}
+
+pub fn Repo.interactive_cmd(mut repo: Repo) -> overgit.git.GitCmd needs { std.sys.Fs } {
+    repo.invalidate_all()
+    let cmd: overgit.git.GitCmd = overgit.git.scoped_command(repo.cwd)
+    cmd.git_dir(repo.overlay_dir())
+    cmd.work_tree(repo.root)
+    cmd
+}
+
+/// Builds a `std.sys.Command` with Overgit's full isolated environment for long-lived `IoChild`
+/// helpers (`git check-attr`, `git cat-file --batch`).
+pub fn Repo.spawn_std_command(
+    repo: Repo,
+    overlay: bool,
+    extra_args: [str],
+    extra_env: [(str, str)],
+) -> std.sys.Command needs { std.sys.Fs, std.sys.Env } fails { overgit.sys.OvergitError } {
+    let entries: Vec<std.sys.EnvEntryBytes> = std.sys.Env.vars_bytes()
+    let env_map: std.sys.EnvMap = try {
+        std.sys.EnvMap.from_entries_in(.Exact, move entries)?
+    } catch {
+        std.Malformed { .. } => fail overgit.sys.err("malformed host environment"),
+    }
+    for i in 0u64..STRIPPED_GIT_ENV.len {
+        env_map = std.sys.EnvMap.unset(move env_map, STRIPPED_GIT_ENV[i])
+    }
+    env_map = std.sys.EnvMap.unset(move env_map, "GIT_EXTERNAL_DIFF")
+    env_map = std.sys.EnvMap.unset(move env_map, "GIT_DIFF_OPTS")
+    let fixed_env: [(str, str); 4] = [
+        ("GIT_LITERAL_PATHSPECS", "1"),
+        ("GIT_TERMINAL_PROMPT", "0"),
+        ("GIT_OPTIONAL_LOCKS", "0"),
+        ("LC_ALL", "C"),
+    ]
+    for i in 0u64..fixed_env.len {
+        let (k, v): (str, str) = fixed_env[i]
+        env_map = try {
+            std.sys.EnvMap.set(move env_map, k, v)?
+        } catch {
+            std.Malformed { .. } => fail overgit.sys.err("invalid environment variable: $k"),
+        }
+    }
+    if overlay {
+        let od: str = repo.overlay_dir()
+        env_map = try {
+            std.sys.EnvMap.set(move env_map, "GIT_DIR", od)?
+        } catch {
+            std.Malformed { .. } => fail overgit.sys.err("invalid GIT_DIR"),
+        }
+        env_map = try {
+            std.sys.EnvMap.set(move env_map, "GIT_WORK_TREE", repo.root)?
+        } catch {
+            std.Malformed { .. } => fail overgit.sys.err("invalid GIT_WORK_TREE"),
+        }
+        if repo.overlay_index is .Some(idx) {
+            env_map = try {
+                std.sys.EnvMap.set(move env_map, "GIT_INDEX_FILE", idx)?
+            } catch {
+                std.Malformed { .. } => fail overgit.sys.err("invalid GIT_INDEX_FILE"),
+            }
+        }
+    }
+    for i in 0u64..extra_env.len() {
+        let (k, v): (str, str) = extra_env[i]
+        env_map = try {
+            std.sys.EnvMap.set(move env_map, k, v)?
+        } catch {
+            std.Malformed { .. } => fail overgit.sys.err("invalid environment variable: $k"),
+        }
+    }
+    let raw_entries: Vec<std.sys.EnvEntryBytes> = env_map.entries_bytes()
+    let env_strs: Vec<str> = Vec.with_capacity(raw_entries.len())
+    for i in 0u64..raw_entries.len() {
+        let k_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(raw_entries[i].key.view_of())
+        let v_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(raw_entries[i].value.view_of())
+        if k_res is .Ok(k) && v_res is .Ok(v) {
+            if !k.is_empty() && !k.contains("=") && !k.contains("\0") && !v.contains("\0") {
+                env_strs.push("$k=$v")
+            }
+        }
+    }
+    let args: Vec<str> = [
+        "-c",
+        "core.quotePath=false",
+        "-c",
+        "status.showUntrackedFiles=no",
+        "-c",
+        "core.precomposeunicode=false",
+    ]
+    for i in 0u64..extra_args.len() {
+        args.push(extra_args[i].clone())
+    }
+    let std_cmd: std.sys.Command = std.sys.command("git")
+    std_cmd.args = args
+    std_cmd.cwd = repo.root.clone()
+    std_cmd.env = .Some(env_strs)
+    std_cmd
+}
+
+pub fn Repo.base(mut repo: Repo, args: [str]) -> Vec<u8> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let read_only: bool = git_invocation_kind(args) is .ReadOnly
+    let result: Result<Vec<u8>, overgit.sys.OvergitError> = try overgit.git.run(repo.root, args)
+    if !read_only {
+        repo.invalidate_base()
+    }
+    match result {
+        .Ok(bytes) => bytes,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn Repo.overlay(mut repo: Repo, args: [str]) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let kind: GitInvocationKind = git_invocation_kind(args)
+    let cmd: overgit.git.GitCmd = repo.overlay_cmd()
+    cmd.args(args)
+    let result: Result<Vec<u8>, overgit.sys.OvergitError> = try cmd.run_checked()
+    match kind {
+        .ReadOnly => {},
+        .IndexOrObjectOnly => repo.invalidate_overlay_index(),
+        .Other => repo.invalidate_overlay(),
+    }
+    match result {
+        .Ok(bytes) => bytes,
+        .Err(e) => fail e,
+    }
+}
+
+pub fn Repo.probe(repo: Repo, overlay: bool, args: [str]) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let cmd: overgit.git.GitCmd = repo.command(overlay)
+    cmd.args(args)
+    let out: overgit.git.GitOutput = cmd.run_output()?
+    if out.exit_code() is .Some(1u8) {
+        return .None
+    }
+    overgit.git.check(out)?
+    .Some(overgit.git.text(out.stdout)?)
+}
+
+pub fn Repo.forward(mut repo: Repo, command_name: str, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { overgit.sys.OvergitError } {
+    let all: Vec<str> = Vec.with_capacity(args.len() + 1u64)
+    all.push(command_name.clone())
+    for i in 0u64..args.len() {
+        all.push(args[i].clone())
+    }
+    repo.passthrough(all.view_of())?
+}
+
+pub fn Repo.passthrough(mut repo: Repo, args: [str]) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Env } fails { overgit.sys.OvergitError } {
+    repo.invalidate_all()
+    let cmd: overgit.git.GitCmd = repo.interactive_cmd()
+    cmd.args(args)
+    cmd.run_status()?
+}
+
+// --- Fast HEAD, branch, git-path, lock ---
+
+priv fn resolve_overlay_dirs(repo: Repo) -> Option<(str, str)> needs { std.sys.Fs } {
+    let overlay: str = repo.overlay_dir()
+    let meta: Option<std.sys.Stat> = try {
+        overgit.sys.lstat_opt(overlay)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(st) = meta else {
+        return .None
+    }
+    if st.kind is .Symlink {
+        return .None
+    }
+    let git_dir: str = if st.kind is .Dir {
+        overlay
+    } else if st.kind is .File {
+        let target_res: Result<str, overgit.sys.OvergitError> = try read_gitfile_target(overlay)
+        let .Ok(target) = target_res else {
+            return .None
+        }
+        let t_meta: Option<std.sys.Stat> = try {
+            overgit.sys.lstat_opt(target)?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if !(t_meta is .Some(ts) && (ts.kind is .Dir)) {
+            return .None
+        }
+        let canon_res: Result<str, overgit.sys.OvergitError> = try overgit.sys.canonicalize_existing(target)
+        let .Ok(canon) = canon_res else {
+            return .None
+        }
+        canon
+    } else {
+        return .None
+    }
+    let common_file: str = path_join(git_dir, "commondir")
+    let cm_opt: Option<std.sys.Stat> = try {
+        overgit.sys.lstat_opt(common_file)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let common: str = match cm_opt {
+        .None => git_dir.clone(),
+        .Some(cm) if cm.kind is .File => {
+            let bytes: Vec<u8> = try {
+                std.sys.Fs.read(common_file)?
+            } catch {
+                std.sys.IoError { .. } => return .None,
+            }
+            let r1: [u8] = strip_suffix_byte(bytes.view_of(), '\n')
+            let r2: [u8] = strip_suffix_byte(r1, '\r')
+            if r2.is_empty() {
+                return .None
+            }
+            let target_s: str = try {
+                std.text.from_utf8_slice(r2)?
+            } catch {
+                std.Malformed { .. } => return .None,
+            }
+            let joined: str = path_join(git_dir, target_s)
+            let cm_t: Option<std.sys.Stat> = try {
+                overgit.sys.lstat_opt(joined)?
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            if !(cm_t is .Some(ct) && (ct.kind is .Dir)) {
+                return .None
+            }
+            let canon_res: Result<str, overgit.sys.OvergitError> = try overgit.sys.canonicalize_existing(joined)
+            let .Ok(canon) = canon_res else {
+                return .None
+            }
+            canon
+        },
+        .Some(_) => return .None,
+    }
+    let head_meta: Option<std.sys.Stat> = try {
+        overgit.sys.lstat_opt(path_join(git_dir, "HEAD"))?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if !(head_meta is .Some(hm) && (hm.kind is .File)) {
+        return .None
+    }
+    let obj_meta: Option<std.sys.Stat> = try {
+        overgit.sys.lstat_opt(path_join(common, "objects"))?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if !(obj_meta is .Some(om) && (om.kind is .Dir)) {
+        return .None
+    }
+    .Some((git_dir, common))
+}
+
+priv fn resolve_head_fast(repo: Repo, overlay: bool) -> Option<FastHead> needs { std.sys.Fs } {
+    let (git_dir, common): (str, str) = if overlay {
+        let .Some(pair) = resolve_overlay_dirs(repo) else {
+            return .None
+        }
+        pair
+    } else {
+        (repo.git_dir.clone(), repo.common.clone())
+    }
+    if exists_follow_bool(path_join(common, "reftable")) || exists_follow_bool(path_join(git_dir, "reftable")) {
+        return .None
+    }
+    let head_path: str = path_join(git_dir, "HEAD")
+    let head_meta: Option<std.sys.Stat> = try {
+        overgit.sys.lstat_opt(head_path)?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    if !(head_meta is .Some(hm) && (hm.kind is .File)) {
+        return .None
+    }
+    let raw: Vec<u8> = try {
+        std.sys.Fs.read(head_path)?
+    } catch {
+        std.sys.IoError { .. } => return .None,
+    }
+    let line: [u8] = strip_suffix_byte(raw.view_of(), '\n')
+    if bytes_contains_byte(line, '\n') || bytes_contains_byte(line, '\r') || bytes_contains_byte(line, 0u8) {
+        return .None
+    }
+    let ref_prefix: Vec<u8> = std.bytes.of_str("ref: ")
+    if bytes_starts_with(line, ref_prefix.view_of()) {
+        let target: [u8] = line[ref_prefix.len()..line.len()]
+        let ref_name: str = try {
+            std.text.from_utf8_slice(target)?
+        } catch {
+            std.Malformed { .. } => return .None,
+        }
+        if !is_safe_ref_name(ref_name) {
+            return .None
+        }
+        let oid: Option<str> = if ref_name.starts_with("refs/heads/") {
+            read_loose_ref_oid(common, ref_name)
+        } else {
+            .None
+        }
+        return .Some(.Symbolic { ref_name, oid })
+    }
+    if is_valid_oid(line) {
+        let oid_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(line)
+        if oid_res is .Ok(oid) {
+            return .Some(.Detached { oid })
+        }
+    }
+    .None
+}
+
+pub fn Repo.branch(repo: Repo, overlay: bool, short: bool) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if resolve_head_fast(repo, overlay) is .Some(fast) {
+        match fast {
+            .Detached { .. } => return .None,
+            .Symbolic { ref_name, .. } => {
+                if !short {
+                    return .Some(ref_name)
+                }
+                if ref_name.starts_with("refs/heads/") {
+                    let short_name: view str = ref_name[11u64..ref_name.len()]
+                    return .Some(short_name.to_owned())
+                }
+            },
+        }
+    }
+    if short {
+        repo.probe(overlay, ["symbolic-ref", "--quiet", "--short", "HEAD"])?
+    } else {
+        repo.probe(overlay, ["symbolic-ref", "--quiet", "HEAD"])?
+    }
+}
+
+pub fn Repo.index_path(mut repo: Repo, overlay: bool) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    repo.git_path(overlay, "index")?
+}
+
+pub fn Repo.git_path(mut repo: Repo, overlay: bool, name: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if name == "index" {
+        if overlay {
+            if repo.overlay_index is .Some(idx) {
+                return idx.clone()
+            }
+            if resolve_overlay_dirs(repo) is .Some((gd, _)) {
+                return path_join(gd, "index")
+            }
+        } else {
+            return path_join(repo.git_dir, "index")
+        }
+    } else if name == "FETCH_HEAD" {
+        if overlay {
+            if resolve_overlay_dirs(repo) is .Some((gd, _)) {
+                return path_join(gd, "FETCH_HEAD")
+            }
+        } else {
+            return path_join(repo.git_dir, "FETCH_HEAD")
+        }
+    } else if name == "hooks" {
+        let hp_res: Result<Option<str>, overgit.sys.OvergitError> = try repo.config_path(overlay, "core.hooksPath")
+        if hp_res is .Ok(.None) {
+            if !overlay {
+                return path_join(repo.common, "hooks")
+            }
+            if resolve_overlay_dirs(repo) is .Some((_, cm)) {
+                return path_join(cm, "hooks")
+            }
+        }
+    }
+    let cmd: overgit.git.GitCmd = repo.command(overlay)
+    cmd.args(["rev-parse", "--path-format=absolute", "--git-path", name.clone()])
+    overgit.git.text(cmd.run_checked()?)?
+}
+
+pub fn Repo.overlay_git_dir(mut repo: Repo) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if resolve_overlay_dirs(repo) is .Some((gd, _)) {
+        return gd
+    }
+    overgit.git.text(repo.overlay(["rev-parse", "--absolute-git-dir"])?)?
+}
+
+pub fn Repo.overlay_common(mut repo: Repo) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if resolve_overlay_dirs(repo) is .Some((_, cm)) {
+        return cm
+    }
+    overgit.git.text(repo.overlay(["rev-parse", "--path-format=absolute", "--git-common-dir"])?)?
+}
+
+pub fn Repo.overlay_head(mut repo: Repo) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if resolve_head_fast(repo, true) is .Some(fast) {
+        match fast {
+            .Detached { oid } => return oid,
+            .Symbolic { oid: .Some(oid), .. } => return oid,
+            .Symbolic { oid: .None, .. } => {},
+        }
+    }
+    overgit.git.text(repo.overlay(["rev-parse", "HEAD"])?)?
+}
+
+pub fn Repo.overlay_head_ref(repo: Repo) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    match repo.branch(true, false)? {
+        .Some(name) => name,
+        .None => "HEAD",
+    }
+}
+
+pub fn Repo.head_bytes(repo: Repo, overlay: bool, failure: str) -> Option<Vec<u8>> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if resolve_head_fast(repo, overlay) is .Some(fast) {
+        let oid_opt: Option<str> = match fast {
+            .Detached { oid } => .Some(oid),
+            .Symbolic { oid, .. } => oid,
+        }
+        if oid_opt is .Some(oid) {
+            let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(oid.len() + 1u64)
+            b.push_str(oid)
+            b.push_byte('\n')
+            return .Some(std.bytes.Bytes.into_vec(move b))
+        }
+    }
+    let cmd: overgit.git.GitCmd = repo.command(overlay)
+    cmd.args(["rev-parse", "--verify", "--quiet", "HEAD"])
+    let res: overgit.git.GitOutput = cmd.run_output()?
+    if !(res.success() || res.exit_code() is .Some(1u8)) {
+        fail overgit.sys.err(failure)
+    }
+    if res.success() {
+        .Some(res.stdout)
+    } else {
+        .None
+    }
+}
+
+pub fn Repo.head(repo: Repo, overlay: bool) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let failure: str = if overlay { "cannot read overlay HEAD" } else { "cannot read base HEAD" }
+    match repo.head_bytes(overlay, failure)? {
+        .Some(bytes) => .Some(overgit.git.text(bytes)?),
+        .None => .None,
+    }
+}
+
+pub fn Repo.head_exists(repo: Repo, overlay: bool) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let failure: str = if overlay { "cannot resolve overlay HEAD" } else { "cannot resolve base HEAD" }
+    repo.head_bytes(overlay, failure)?.is_some()
+}
+
+pub fn Repo.base_head_exists(repo: Repo) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    repo.head_exists(false)?
+}
+
+pub fn Repo.hold_overlay_head(repo: Repo) -> overgit.git.RefTransaction needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let verify: str = match repo.head(true)? {
+        .Some(oid) => "verify HEAD $oid\n",
+        .None => "verify HEAD\n",
+    }
+    let cmd: overgit.git.GitCmd = repo.overlay_cmd()
+    cmd.args(["-c", "core.hooksPath=/dev/null"])
+    overgit.git.RefTransaction.prepare(cmd, verify)?
+}
+
+pub fn Repo.lock(mut repo: Repo) -> overgit.sys.FileLock needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if !repo.cache.metadata_verified {
+        repo.metadata_safe()?
+    }
+    let lock_path: str = path_join(repo.common, "overgit.lock")
+    overgit.sys.FileLock.acquire(lock_path, "another overgit command holds the repository lock")?
+}
+
+// --- Operation / idle / state checks ---
+
+pub fn Repo.base_operation(mut repo: Repo) -> Option<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let markers: [str; 7] = [
+        "MERGE_HEAD",
+        "rebase-merge",
+        "rebase-apply",
+        "CHERRY_PICK_HEAD",
+        "REVERT_HEAD",
+        "BISECT_LOG",
+        "sequencer",
+    ]
+    for i in 0u64..markers.len {
+        let m: str = markers[i]
+        let p: str = path_join(repo.git_dir, m)
+        let exists: bool = try {
+            overgit.sys.exists_follow(p)?
+        } catch {
+            e => fail overgit.sys.io_err("cannot inspect $p", e),
+        }
+        if exists {
+            return .Some(m.clone())
+        }
+    }
+    let unmerged: Vec<u8> = repo.base(["ls-files", "--unmerged", "-z"])?
+    if !unmerged.is_empty() {
+        .Some("unmerged index")
+    } else {
+        .None
+    }
+}
+
+pub fn Repo.assert_idle(mut repo: Repo) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if repo.cache.idle_verified {
+        return
+    }
+    if repo.base_operation()? is .Some(marker) {
+        fail overgit.sys.err("base operation in progress ($marker); finish or abort it first")
+    }
+    let sparse: Option<bool> = repo.config_bool(false, "core.sparseCheckout")?
+    if sparse is .Some(true) {
+        fail overgit.sys.err("sparse checkout is unsupported; disable it first")
+    }
+    repo.cache.idle_verified = true
+}
+
+pub fn is_sync_interrupted(repo: Repo) -> bool needs { std.sys.Fs } {
+    let data: Vec<u8> = try {
+        std.sys.Fs.read(repo.local("sync.json"))?
+    } catch {
+        std.sys.IoError { .. } => return false,
+    }
+    let cur: std.json.Cursor = std.json.Cursor.new(data.view_of())
+    let completed: Option<bool> = try {
+        cur.opt_bool("completed")?
+    } catch {
+        std.json.Bad { .. } => .None,
+    }
+    completed is .Some(false)
+}
+
+pub fn Repo.assert_attached(repo: Repo) needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    if repo.detached() {
+        fail overgit.sys.err("overlay is detached; run overgit attach first")
+    }
+}
+
+pub fn Repo.assert_no_sync(repo: Repo) needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    if exists_follow_bool(repo.local("sync.json")) {
+        if is_sync_interrupted(repo) {
+            fail overgit.sys.err("sync was interrupted; run overgit sync --abort before retrying")
+        }
+        fail overgit.sys.err("sync in progress; resolve pending paths with overgit resolve, or run overgit sync --abort")
+    }
+}
+
+pub fn Repo.assert_no_pull(repo: Repo) needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let state: str = repo.local(PULL_STATE)
+    let install: str = repo.local(INSTALL_JOURNAL)
+    ensure_not_symlink(state)?
+    ensure_not_symlink(install)?
+    let has_state: bool = try {
+        overgit.sys.exists_follow(state)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot inspect $state", e),
+    }
+    let has_install: bool = try {
+        overgit.sys.exists_follow(install)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot inspect $install", e),
+    }
+    if has_state || has_install {
+        fail overgit.sys.err("pull in progress; resolve conflicts and run overgit pull --continue, or run overgit pull --abort")
+    }
+}
+
+pub fn Repo.require_mounted(repo: Repo) needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    repo.assert_attached()?
+    repo.assert_no_sync()?
+    repo.assert_no_pull()?
+}
+
+// --- Manifest & exclude protection ---
+
+pub fn Repo.manifest(mut repo: Repo) -> overgit.model.Manifest needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let path: str = path_join(repo.root, overgit.model.MANIFEST)
+    let read_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(path)
+    match read_res {
+        .Ok(bytes) => try {
+            overgit.model.Manifest.parse(bytes.view_of())?
+        } catch {
+            e => fail model_err(e),
+        },
+        .Err(e) => {
+            if e.kind is .NotFound {
+                let broken: bool = try {
+                    repo.is_broken_external_worktree()?
+                } catch {
+                    overgit.sys.OvergitError { .. } => false,
+                }
+                if broken {
+                    fail overgit.sys.err("cannot read $path: an external Git worktree tool appears to have checked out .overgit/ directly instead of mounting onto the base worktree; run overgit doctor")
+                }
+            }
+            fail overgit.sys.io_err("cannot read $path; run overgit doctor --fix", e)
+        },
+    }
+}
+
+pub fn Repo.save_manifest(mut repo: Repo, manifest: overgit.model.Manifest) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    try {
+        manifest.validate()?
+    } catch {
+        e => fail model_err(e),
+    }
+    let bytes: Vec<u8> = manifest.to_json_bytes()
+    let snap: overgit.model.Snapshot = overgit.model.Snapshot.regular(move bytes)
+    atomic_write(path_join(repo.root, overgit.model.MANIFEST), snap.data.view_of())?
+    repo.stage(overgit.model.MANIFEST, snap)?
+}
+
+pub fn Repo.excludes_match(repo: Repo, expected: [u8]) -> bool needs { std.sys.Fs } {
+    let got: Option<Vec<u8>> = try {
+        overgit.sys.read_optional_bytes(path_join(repo.common, "info/exclude"))?
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match got {
+        .Some(bytes) => bytes.view_of() == expected,
+        .None => false,
+    }
+}
+
+pub fn Repo.protect(repo: Repo, exclude: [u8]) needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    atomic_write(path_join(repo.common, "info/exclude"), exclude)?
+}
+
+pub fn worktree_roots(mut repo: Repo) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let bytes: Vec<u8> = repo.base(["worktree", "list", "--porcelain", "-z"])?
+    parse_worktree_roots(bytes.view_of())?
+}
+
+pub fn parse_worktree_roots(bytes: [u8]) -> Vec<str> fails { overgit.sys.OvergitError } {
+    let prefix: Vec<u8> = std.bytes.of_str("worktree ")
+    let roots: Vec<str> = []
+    let recs: Vec<Vec<u8>> = overgit.git.records(bytes)
+    for i in 0u64..recs.len() {
+        let slice: [u8] = recs[i].view_of()
+        if bytes_starts_with(slice, prefix.view_of()) {
+            let tail: [u8] = slice[prefix.len()..slice.len()]
+            let p: str = try {
+                std.text.from_utf8_slice(tail)?
+            } catch {
+                std.Malformed { .. } => fail overgit.sys.err("non-UTF-8 worktree path is unsupported"),
+            }
+            roots.push(move p)
+        }
+    }
+    roots
+}
+
+pub fn ignore_pattern(path: str) -> str fails { overgit.sys.OvergitError } {
+    if path.contains("\n") || path.ends_with("\r") {
+        fail overgit.sys.err("added path ${quote(path)} cannot be represented by an exact Git ignore pattern")
+    }
+    let out: str = "/"
+    for c: u32 in path.chars() {
+        if c == '\\' || c == '*' || c == '?' || c == '[' || c == ']' || c == '!' || c == '#' || c == ' ' {
+            out.push("\\")
+        }
+        std.text.push_scalar(mut out, c)
+    }
+    out
+}
+
+priv fn assert_reserved_alias_safe(root: str, path: str, alias: str) needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    if path == alias {
+        return
+    }
+    let .Some(aliased) = leaf_metadata(root, alias)? else {
+        return
+    }
+    let original: Option<std.sys.Stat> = leaf_metadata(root, path)?
+    let same_id: bool = match original {
+        .Some(orig) => overgit.sys.same_file_id(orig, aliased),
+        .None => false,
+    }
+    if !same_id {
+        fail overgit.sys.err("cannot reserve normalized alias ${quote(alias)} for ${quote(path)}; a distinct file already exists")
+    }
+    let original_path: str = path_join(root, path)
+    let alias_path: str = path_join(root, alias)
+    let .Some(parent) = path_parent(original_path) else {
+        fail overgit.sys.err("path has no parent")
+    }
+    let .Some(alias_parent) = path_parent(alias_path) else {
+        fail overgit.sys.err("alias has no parent")
+    }
+    let parent_meta: Option<std.sys.Stat> = try {
+        overgit.sys.stat_follow_opt(parent)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot stat $parent", e),
+    }
+    let alias_parent_meta: Option<std.sys.Stat> = try {
+        overgit.sys.stat_follow_opt(alias_parent)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot stat $alias_parent", e),
+    }
+    let parents_same: bool = match (parent_meta, alias_parent_meta) {
+        (.Some(pm), .Some(apm)) => overgit.sys.same_file_id(pm, apm),
+        _ => false,
+    }
+    if !parents_same {
+        fail overgit.sys.err("cannot reserve distinct normalized alias ${quote(alias)} for ${quote(path)}")
+    }
+    let .Some(name) = path_file_name(original_path) else {
+        fail overgit.sys.err("invalid filename")
+    }
+    let identity: str = overgit.model.path_identity(name)
+    let listing: std.os.DirListing = try {
+        std.sys.Fs.list_lossless(parent)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot list $parent", e),
+    }
+    let entries: u64 = 0u64
+    for i in 0u64..listing.entries.len() {
+        if overgit.model.path_identity(listing.entries[i].name) == identity {
+            entries += 1u64
+        }
+    }
+    if entries != 1u64 {
+        fail overgit.sys.err("cannot reserve distinct normalized directory entry ${quote(alias)} for ${quote(path)}")
+    }
+}
+
+priv fn has_negated_ignore_line(data: [u8]) -> bool {
+    let slice: [u8] = if data.len() >= 3u64 && data[0u64] == 0xEFu8 && data[1u64] == 0xBBu8 && data[2u64] == 0xBFu8 {
+        data[3u64..data.len()]
+    } else {
+        data
+    }
+    let at_line_start: bool = true
+    for i in 0u64..slice.len() {
+        let b: u8 = slice[i]
+        if at_line_start && b == '!' {
+            return true
+        }
+        at_line_start = b == '\n'
+    }
+    false
+}
+
+pub fn check_directory_excludes(
+    root: str,
+    protected: std.BTreeSet<str>,
+    ignore_changes: std.BTreeMap<str, Option<overgit.model.Snapshot>>,
+    excludes: [u8],
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let names: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let _ = names.insert(".gitignore")
+    protected.for_each { path =>
+        let ancestors: Vec<str> = overgit.model.parents(path)
+        for i in 0u64..ancestors.len() {
+            let _ = names.insert("${ancestors[i]}/.gitignore")
+        }
+    }
+    let rules: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new<str, Vec<u8>>()
+    let name_vec: Vec<str> = names.to_vec_cloned()
+    for i in 0u64..name_vec.len() {
+        let name: str = name_vec[i].clone()
+        match ignore_changes.get_cloned(name) {
+            .Some(.Some(val)) => if val.mode != "120000" {
+                rules.insert(move name, val.data)
+            },
+            .Some(.None) => {},
+            .None => {
+                if leaf_metadata(root, name)? is .Some(st) && (st.kind is .File) {
+                    let data: Vec<u8> = try {
+                        std.sys.Fs.read(path_join(root, name))?
+                    } catch {
+                        e => fail overgit.sys.io_err("cannot read ignore file $name", e),
+                    }
+                    rules.insert(move name, data)
+                }
+            },
+        }
+    }
+    let any_negated: bool = false
+    rules.for_each { _k, data =>
+        if !any_negated && has_negated_ignore_line(data.view_of()) {
+            any_negated = true
+        }
+    }
+    if !any_negated {
+        return
+    }
+    let shadow: ScratchDir = ScratchDir.new("overgit-excl-")?
+    defer ScratchDir.close_quiet(move shadow)
+    let tree: str = shadow.path.clone()
+    let _ = overgit.git.run(tree, ["init", "-q", "--template="])?
+    let info_dir: str = path_join(tree, ".git/info")
+    try {
+        std.sys.Fs.make_dir_all(info_dir)?
+        std.sys.Fs.write_atomic(path_join(info_dir, "exclude"), excludes)?
+        std.sys.Fs.create_dir(path_join(tree, ".overgit"))?
+    } catch {
+        e => fail overgit.sys.io_err("cannot initialize shadow exclude check", e),
+    }
+    let rule_entries: Vec<(str, Vec<u8>)> = rules.entries_cloned()
+    for i in 0u64..rule_entries.len() {
+        let (rname, rdata): (str, Vec<u8>) = rule_entries[i].clone()
+        let p: str = path_join(tree, rname)
+        let .Some(parent) = path_parent(p) else {
+            fail overgit.sys.err("ignore file has no parent")
+        }
+        try {
+            std.sys.Fs.make_dir_all(parent)?
+            std.sys.Fs.write_atomic(p, rdata.view_of())?
+        } catch {
+            e => fail overgit.sys.io_err("cannot write shadow ignore file $rname", e),
+        }
+    }
+    let ignore_case: str = overgit.git.text(overgit.git.run(
+        root,
+        ["config", "--type=bool", "--default=false", "--get", "core.ignoreCase"],
+    )?)?
+    let input: std.bytes.Bytes = std.bytes.Bytes.new()
+    protected.for_each { path =>
+        input.push_str("./")
+        input.push_str(path)
+        input.push_byte(0u8)
+    }
+    let check: overgit.git.GitCmd = overgit.git.command(tree)
+    check.env_remove("GIT_LITERAL_PATHSPECS")
+    check.args(["-c", "core.ignoreCase=$ignore_case"])
+    let global_cmd: overgit.git.GitCmd = overgit.git.command(root)
+    global_cmd.args(["config", "--null", "--path", "--get", "core.excludesFile"])
+    let global: overgit.git.GitOutput = global_cmd.run_output()?
+    if !(global.exit_code() is .Some(1u8)) {
+        overgit.git.check(global)?
+        let gslice: [u8] = global.stdout.view_of()
+        if gslice.is_empty() || gslice[gslice.len() - 1u64] != 0u8 {
+            fail overgit.sys.err("invalid excludes file setting")
+        }
+        let val_bytes: [u8] = gslice[0u64..(gslice.len() - 1u64)]
+        let setting: std.bytes.Bytes = std.bytes.Bytes.new()
+        setting.push_str("core.excludesFile=")
+        if !val_bytes.is_empty() {
+            let val_s: str = try {
+                std.text.from_utf8_slice(val_bytes)?
+            } catch {
+                std.Malformed { .. } => fail overgit.sys.err("non-UTF-8 core.excludesFile is unsupported"),
+            }
+            setting.push_str(path_join(root, val_s))
+        }
+        check.arg("-c")
+        check.arg_bytes(setting.view_of())
+    }
+    check.args(["check-ignore", "--no-index", "-z", "--stdin"])
+    check.stdin_bytes(input.view_of())
+    let out: overgit.git.GitOutput = check.run_output()?
+    if !(out.exit_code() is .Some(1u8)) {
+        overgit.git.check(out)?
+    }
+    let ignored: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let out_recs: Vec<Vec<u8>> = overgit.git.records(out.stdout.view_of())
+    for i in 0u64..out_recs.len() {
+        let s: str = std.text.from_utf8_lossy(out_recs[i].view_of())
+        let _ = ignored.insert(move s)
+    }
+    let in_recs: Vec<Vec<u8>> = overgit.git.records(input.view_of())
+    for i in 0u64..in_recs.len() {
+        let s: str = std.text.from_utf8_lossy(in_recs[i].view_of())
+        if !ignored.contains(s) {
+            fail overgit.sys.err(".gitignore re-includes protected path ${quote(s)}; edit the ignore rule first")
+        }
+    }
+}
+
+pub fn unmanaged_excludes(repo: Repo) -> Vec<u8> needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let path: str = path_join(repo.common, "info/exclude")
+    ensure_not_symlink(path)?
+    let old: Vec<u8> = match optional_bytes(path)? {
+        .Some(b) => b,
+        .None => [],
+    }
+    let unmanaged: std.bytes.Bytes = std.bytes.Bytes.new()
+    let managed: bool = false
+    let begin_b: Vec<u8> = std.bytes.of_str(EXCLUDE_BEGIN)
+    let end_b: Vec<u8> = std.bytes.of_str(EXCLUDE_END)
+    let lines: Vec<Vec<u8>> = split_inclusive_lf(old.view_of())
+    for i in 0u64..lines.len() {
+        let line: [u8] = lines[i].view_of()
+        let m1: [u8] = strip_suffix_byte(line, '\n')
+        let marker: [u8] = strip_suffix_byte(m1, '\r')
+        if marker == begin_b.view_of() {
+            if managed {
+                fail overgit.sys.err("nested overgit exclude block; repair info/exclude manually")
+            }
+            managed = true
+        } else if marker == end_b.view_of() {
+            if !managed {
+                fail overgit.sys.err("orphan overgit exclude end; repair info/exclude manually")
+            }
+            managed = false
+        } else if !managed {
+            unmanaged.push_bytes(line)
+        }
+    }
+    if managed {
+        fail overgit.sys.err("unterminated overgit exclude block; repair info/exclude manually")
+    }
+    std.bytes.Bytes.into_vec(move unmanaged)
+}
+
+pub fn projected_excludes_with_index(
+    mut repo: Repo,
+    desired: Option<overgit.model.Manifest>,
+    mounted: bool,
+    ignore_changes: std.BTreeMap<str, Option<overgit.model.Snapshot>>,
+    current_base_index: Option<std.BTreeMap<str, IndexEntry>>,
+    extra_untracked: std.BTreeSet<str>,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let roots: Vec<str> = worktree_roots(mut repo)?
+    projected_excludes_with_roots(
+        mut repo,
+        roots.view_of(),
+        desired,
+        mounted,
+        ignore_changes,
+        current_base_index,
+        extra_untracked,
+    )?
+}
+
+pub fn projected_excludes_with_roots(
+    mut repo: Repo,
+    roots: [str],
+    desired: Option<overgit.model.Manifest>,
+    mounted: bool,
+    ignore_changes: std.BTreeMap<str, Option<overgit.model.Snapshot>>,
+    current_base_index: Option<std.BTreeMap<str, IndexEntry>>,
+    extra_untracked: std.BTreeSet<str>,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let unmanaged_vec: Vec<u8> = unmanaged_excludes(repo)?
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    out.push_bytes(unmanaged_vec.view_of())
+    let additions: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let worktrees: Vec<(str, std.BTreeSet<str>)> = []
+    for r_idx in 0u64..roots.len() {
+        let root: str = roots[r_idx].clone()
+        let protected: std.BTreeSet<str> = std.BTreeSet.new<str>()
+        let _ = protected.insert(".overgit")
+        let manifest: overgit.model.Manifest = if root == repo.root {
+            if !mounted {
+                worktrees.push((root, protected))
+                continue
+            }
+            match desired {
+                .Some(m) => m.clone(),
+                .None => repo.manifest()?,
+            }
+        } else {
+            let local_det: str = path_join(root, ".overgit/local/detached.json")
+            if exists_follow_bool(local_det) {
+                worktrees.push((root, protected))
+                continue
+            }
+            let mpath: str = path_join(root, overgit.model.MANIFEST)
+            if !exists_follow_bool(mpath) {
+                continue
+            }
+            ensure_not_symlink(path_join(root, ".overgit"))?
+            ensure_not_symlink(mpath)?
+            let mbytes: Vec<u8> = try {
+                std.sys.Fs.read(mpath)?
+            } catch {
+                e => fail overgit.sys.io_err("cannot read $mpath", e),
+            }
+            try {
+                overgit.model.Manifest.parse(mbytes.view_of())?
+            } catch {
+                e => fail model_err(e),
+            }
+        }
+        try {
+            manifest.validate()?
+        } catch {
+            e => fail model_err(e),
+        }
+        let base_index: std.BTreeMap<str, IndexEntry> = if root == repo.root {
+            match current_base_index {
+                .Some(idx) => idx.clone(),
+                .None => repo.index(false)?,
+            }
+        } else {
+            repo.sibling_base_index(root)?
+        }
+        let tracks_overgit: bool = false
+        base_index.for_each { p, _ =>
+            if !tracks_overgit && path_starts_with(p, ".overgit") {
+                tracks_overgit = true
+            }
+        }
+        if tracks_overgit {
+            fail overgit.sys.err("base index tracks reserved overlay metadata")
+        }
+        let m_entries: Vec<(str, overgit.model.Entry)> = manifest.entries.entries_cloned()
+        for ei in 0u64..m_entries.len() {
+            let (epath, entry): (str, overgit.model.Entry) = m_entries[ei].clone()
+            let untracked: bool = (entry.kind is .Add)
+                || (!(entry.kind is .Delete) && !base_index.contains(epath))
+            let aliases: [str; 3] = [
+                epath.clone(),
+                overgit.unicode.nfc(epath),
+                overgit.unicode.nfd(epath),
+            ]
+            for ai in 0u64..aliases.len {
+                let alias: str = aliases[ai].clone()
+                if untracked || alias != epath {
+                    assert_reserved_alias_safe(root, epath, alias)?
+                    let _ = additions.insert(ignore_pattern(alias)?)
+                    let _ = protected.insert(move alias)
+                }
+            }
+        }
+        if root == repo.root {
+            let extras: Vec<str> = extra_untracked.to_vec_cloned()
+            for xi in 0u64..extras.len() {
+                let xpath: str = extras[xi].clone()
+                if !base_index.contains(xpath) {
+                    let aliases: [str; 3] = [
+                        xpath.clone(),
+                        overgit.unicode.nfc(xpath),
+                        overgit.unicode.nfd(xpath),
+                    ]
+                    for ai in 0u64..aliases.len {
+                        let alias: str = aliases[ai].clone()
+                        assert_reserved_alias_safe(root, xpath, alias)?
+                        let _ = additions.insert(ignore_pattern(alias)?)
+                        let _ = protected.insert(move alias)
+                    }
+                }
+            }
+        }
+        worktrees.push((root, protected))
+    }
+    if !out.is_empty() && out.view_of()[out.len() - 1u64] != '\n' {
+        out.push_byte('\n')
+    }
+    out.push_str(EXCLUDE_BEGIN)
+    out.push_str("\n/.overgit/\n")
+    additions.for_each { addition =>
+        out.push_str(addition)
+        out.push_byte('\n')
+    }
+    out.push_str(EXCLUDE_END)
+    out.push_byte('\n')
+    let unchanged: std.BTreeMap<str, Option<overgit.model.Snapshot>> = std.BTreeMap.new<str, Option<overgit.model.Snapshot>>()
+    for wi in 0u64..worktrees.len() {
+        let (wroot, wprot): (str, std.BTreeSet<str>) = worktrees[wi].clone()
+        if wroot == repo.root {
+            check_directory_excludes(wroot, wprot, ignore_changes, out.view_of())?
+        } else {
+            check_directory_excludes(wroot, wprot, unchanged, out.view_of())?
+        }
+    }
+    std.bytes.Bytes.into_vec(move out)
+}
+
+pub fn exclude_bytes(
+    mut repo: Repo,
+    desired: Option<overgit.model.Manifest>,
+    mounted: bool,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    projected_excludes_with_index(
+        mut repo,
+        desired,
+        mounted,
+        std.BTreeMap.new<str, Option<overgit.model.Snapshot>>(),
+        .None,
+        std.BTreeSet.new<str>(),
+    )?
+}
+
+pub fn exclude_bytes_with_extra(
+    mut repo: Repo,
+    desired: Option<overgit.model.Manifest>,
+    mounted: bool,
+    extra_untracked: std.BTreeSet<str>,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    projected_excludes_with_index(
+        mut repo,
+        desired,
+        mounted,
+        std.BTreeMap.new<str, Option<overgit.model.Snapshot>>(),
+        .None,
+        extra_untracked,
+    )?
+}
+
+pub fn excludes(mut repo: Repo) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let text: Vec<u8> = exclude_bytes(mut repo, .None, !repo.detached())?
+    if repo.excludes_match(text.view_of()) {
+        return false
+    }
+    repo.protect(text.view_of())?
+    true
+}
+
+// --- Path resolution, validation & safety invariants ---
+
+pub fn Repo.paths(mut repo: Repo, inputs: [str]) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if inputs.is_empty() {
+        return []
+    }
+    let manifest: overgit.model.Manifest = repo.manifest()?
+    let files: std.BTreeMap<str, overgit.model.Kind> = repo.managed_files(manifest)?
+    let keys: Vec<str> = files.keys_cloned()
+    let layout: Repo = repo.with_layout(keys.view_of())
+    let out: Vec<str> = Vec.with_capacity(inputs.len())
+    for i in 0u64..inputs.len() {
+        out.push(layout.path(inputs[i])?)
+    }
+    out
+}
+
+pub fn Repo.relative_path(repo: Repo, input: str) -> str needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let absolute: str = path_join(repo.cwd, input)
+    let is_abs: bool = absolute.starts_with("/")
+    let stack: Vec<str> = []
+    let parts: Vec<str> = absolute.split("/")
+    for i in 0u64..parts.len() {
+        let part: str = parts[i].clone()
+        if part.is_empty() || part == "." {
+            continue
+        }
+        // Check symlink on the current normalized prefix before stepping further.
+        let current: str = build_path(is_abs, stack.view_of())
+        if path_starts_with(current, repo.root) && current != repo.root {
+            let meta_opt: Option<std.sys.Stat> = try {
+                overgit.sys.lstat_opt(current)?
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            if meta_opt is .Some(st) && (st.kind is .Symlink) {
+                fail overgit.sys.err("symlink parent $current")
+            }
+        }
+        if part == ".." {
+            if stack.is_empty() {
+                fail overgit.sys.err("path escapes root")
+            }
+            stack.truncate(stack.len() - 1u64)
+        } else {
+            stack.push(move part)
+        }
+    }
+    let normalized: str = build_path(is_abs, stack.view_of())
+    let .Some(rel) = strip_path_prefix(normalized, repo.root) else {
+        fail overgit.sys.err("path is outside the base repository")
+    }
+    rel
+}
+
+priv fn build_path(is_abs: bool, parts: [str]) -> str {
+    if parts.is_empty() {
+        return if is_abs { "/" } else { "" }
+    }
+    let out: str = if is_abs { "/" } else { "" }
+    for i in 0u64..parts.len() {
+        if i > 0u64 {
+            out.push("/")
+        }
+        out.push(parts[i])
+    }
+    out
+}
+
+priv fn has_parent_dir_component(input: str) -> bool {
+    let parts: Vec<str> = input.split("/")
+    for i in 0u64..parts.len() {
+        if parts[i] == ".." {
+            return true
+        }
+    }
+    false
+}
+
+priv fn clean_cur_dirs(path: str) -> str {
+    let is_abs: bool = path.starts_with("/")
+    let parts: Vec<str> = path.split("/")
+    let kept: Vec<str> = []
+    for i in 0u64..parts.len() {
+        let p: str = parts[i].clone()
+        if p.is_empty() || p == "." {
+            continue
+        }
+        kept.push(move p)
+    }
+    build_path(is_abs, kept.view_of())
+}
+
+pub fn Repo.path(mut repo: Repo, input: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if !repo.file_directories.is_empty() && !has_parent_dir_component(input) {
+        let joined: str = clean_cur_dirs(path_join(repo.cwd, input))
+        if strip_path_prefix(joined, repo.root) is .Some(rel) && !rel.is_empty() {
+            if repo.masked_leaf(rel)? {
+                return rel
+            }
+        }
+    }
+    let relative: str = repo.relative_path(input)?
+    let _ = repo.safe_path(relative)?
+    relative
+}
+
+pub fn Repo.safe_path(mut repo: Repo, path: str) -> str needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    try {
+        overgit.model.validate_path(path)?
+    } catch {
+        e => fail model_err(e),
+    }
+    assert_base_spelling(mut repo, path)?
+    let absolute: str = path_join(repo.root, path)
+    let ancestors: Vec<str> = overgit.model.parents(path)
+    // Check ancestors from closest to root (matching Rust `ancestors().skip(1).take_while(|d| d != root)`).
+    let idx: u64 = ancestors.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let dir: str = path_join(repo.root, ancestors[idx])
+        let meta_opt: Option<std.sys.Stat> = try {
+            overgit.sys.lstat_opt(dir)?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if meta_opt is .Some(st) {
+            if !(st.kind is .Dir) {
+                fail overgit.sys.err("unsafe parent $dir")
+            }
+        }
+        if exists_follow_bool(path_join(dir, ".git")) {
+            fail overgit.sys.err("nested repositories and submodules are unsupported at $dir")
+        }
+    }
+    let links: std.BTreeSet<str> = repo.gitlinks()?
+    if !links.is_empty() {
+        if repo.cache.folded_gitlinks.is_none() {
+            let folded: std.BTreeSet<str> = std.BTreeSet.new<str>()
+            links.for_each { lp =>
+                let _ = folded.insert(overgit.model.path_identity(lp))
+            }
+            repo.cache.folded_gitlinks = .Some(move folded)
+        }
+        let identity: str = overgit.model.path_identity(path)
+        let id_parents: Vec<str> = overgit.model.parents(identity)
+        let collides: bool = match repo.cache.folded_gitlinks {
+            .Some(folded) => {
+                let hit: bool = folded.contains(identity)
+                if !hit {
+                    for i in 0u64..id_parents.len() {
+                        if folded.contains(id_parents[i]) {
+                            hit = true
+                            break
+                        }
+                    }
+                }
+                hit
+            },
+            .None => false,
+        }
+        if collides {
+            fail overgit.sys.err("submodules cannot be overlaid at ${quote(path)}")
+        }
+    }
+    absolute
+}
+
+priv fn assert_base_spelling(mut repo: Repo, path: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if repo.cache.base_spellings.is_none() {
+        let spellings: std.BTreeMap<str, std.BTreeSet<str>> = std.BTreeMap.new<str, std.BTreeSet<str>>()
+        let idx: std.BTreeMap<str, IndexEntry> = repo.index(false)?
+        idx.for_each { tracked, _ =>
+            let id: str = overgit.model.path_identity(tracked)
+            let set: std.BTreeSet<str> = match spellings.get_cloned(id) {
+                .Some(s) => s,
+                .None => std.BTreeSet.new<str>(),
+            }
+            let _ = set.insert(tracked.clone())
+            spellings.insert(move id, move set)
+        }
+        repo.cache.base_spellings = .Some(move spellings)
+    }
+    let id: str = overgit.model.path_identity(path)
+    if repo.cache.base_spellings is .Some(spellings) {
+        if spellings.get_view(id) is .Some(aliases) {
+            let all_match: bool = true
+            aliases.for_each { alias =>
+                if alias != path {
+                    all_match = false
+                }
+            }
+            if !all_match {
+                let formatted: str = format_set_debug(aliases)
+                fail overgit.sys.err("ambiguous path ${quote(path)}; use the exact base index spelling $formatted")
+            }
+        }
+    }
+}
+
+priv fn format_set_debug(set: std.BTreeSet<str>) -> str {
+    let out: str = "{"
+    let first: bool = true
+    set.for_each { item =>
+        if !first {
+            out.push(", ")
+        }
+        first = false
+        out.push(quote(item))
+    }
+    out.push("}")
+    out
+}
+
+pub fn Repo.gitlinks(mut repo: Repo) -> std.BTreeSet<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if repo.cache.gitlink_paths is .Some(links) {
+        return links.clone()
+    }
+    let bytes: Vec<u8> = repo.cached_base_index()?
+    let paths: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let prefix: Vec<u8> = std.bytes.of_str("160000 ")
+    let recs: Vec<Vec<u8>> = overgit.git.records(bytes.view_of())
+    for i in 0u64..recs.len() {
+        let slice: [u8] = recs[i].view_of()
+        if bytes_starts_with(slice, prefix.view_of()) {
+            let (_, raw_path): (Vec<u8>, Vec<u8>) = overgit.git.fields(slice, "invalid Git index record")?
+            let p_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(raw_path.view_of())
+            if p_res is .Ok(p) {
+                let _ = paths.insert(move p)
+            }
+        }
+    }
+    repo.cache.gitlink_paths = .Some(paths.clone())
+    paths
+}
+
+pub fn Repo.masked_leaf(mut repo: Repo, path: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if repo.file_directories.is_empty() {
+        return false
+    }
+    try {
+        overgit.model.validate_path(path)?
+    } catch {
+        e => fail model_err(e),
+    }
+    let ancestors: Vec<str> = overgit.model.parents(path)
+    for i in 0u64..ancestors.len() {
+        let parent: str = ancestors[i].clone()
+        if repo.file_or_directory(parent) {
+            let p: str = repo.safe_path(parent)?
+            let meta_opt: Option<std.sys.Stat> = try {
+                overgit.sys.lstat_opt(p)?
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            if meta_opt is .Some(st) && (st.kind is .File | .Symlink) {
+                return true
+            }
+        }
+    }
+    if repo.file_or_directory(path) {
+        let absolute: str = repo.safe_path(path)?
+        let meta_opt: Option<std.sys.Stat> = try {
+            overgit.sys.lstat_opt(absolute)?
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if meta_opt is .Some(st) && (st.kind is .Dir) {
+            if exists_follow_bool(path_join(absolute, ".git")) {
+                fail overgit.sys.err("nested repository at ${quote(path)}")
+            }
+            return true
+        }
+    }
+    false
+}
+
+pub fn Repo.validate_leaf(mut repo: Repo, path: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if !repo.masked_leaf(path)? {
+        let _ = repo.safe_path(path)?
+    }
+}
+
+pub fn Repo.validate_work(
+    mut repo: Repo,
+    work: std.BTreeMap<str, Option<overgit.model.Snapshot>>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let entries: Vec<(str, Option<overgit.model.Snapshot>)> = work.entries_cloned()
+    for i in 0u64..entries.len() {
+        let (path, value): (str, Option<overgit.model.Snapshot>) = entries[i].clone()
+        repo.validate_leaf(path)?
+        if value is .Some(snap) {
+            try {
+                snap.validate()?
+            } catch {
+                e => fail model_err(e),
+            }
+        }
+    }
+}
+
+pub fn Repo.prune_parents(mut repo: Repo, path: str, root: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if repo.masked_leaf(path)? {
+        return
+    }
+    let ancestors: Vec<str> = overgit.model.parents(path)
+    let i: u64 = ancestors.len()
+    while i > 0u64 {
+        i -= 1u64
+        let dir: str = ancestors[i].clone()
+        if dir.len() < root.len() {
+            break
+        }
+        let abs_dir: str = repo.safe_path(dir)?
+        let res: Result<(), std.sys.IoError> = try remove_empty_dir_only(abs_dir)
+        match res {
+            .Ok(()) => {},
+            .Err(e) => match e.kind {
+                .NotFound => {},
+                .NotEmpty | .NotDir => break,
+                _ => fail overgit.sys.io_err("cannot remove directory $abs_dir", e),
+            },
+        }
+    }
+}
+
+pub fn Repo.prune_masked(mut repo: Repo, manifest: overgit.model.Manifest, path: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if manifest.opaque_directory(path) is .Some(root) {
+        repo.prune_parents(path, root)?
+    }
+}
+
+// --- Index, tree, blob & snapshot operations ---
+
+pub fn Repo.index(mut repo: Repo, overlay: bool) -> std.BTreeMap<str, IndexEntry> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let bytes: Vec<u8> = if !overlay {
+        repo.cached_base_index()?
+    } else {
+        let cmd: overgit.git.GitCmd = repo.overlay_cmd()
+        cmd.args(["ls-files", "--stage", "-z"])
+        cmd.run_checked()?
+    }
+    parse_index_bytes(bytes.view_of(), overlay)?
+}
+
+pub fn Repo.sibling_base_index(repo: Repo, root: str) -> std.BTreeMap<str, IndexEntry> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let relatives: [str; 6] = [
+        ".git",
+        ".overgit",
+        OVERLAY_GIT_DIR,
+        LEGACY_OVERLAY_GIT_DIR,
+        ".overgit/local",
+        overgit.model.MANIFEST,
+    ]
+    for i in 0u64..relatives.len {
+        ensure_not_symlink(path_join(root, relatives[i]))?
+    }
+    let ov_rels: [str; 2] = [OVERLAY_GIT_DIR, LEGACY_OVERLAY_GIT_DIR]
+    for i in 0u64..ov_rels.len {
+        let p: str = path_join(root, ov_rels[i])
+        if exists_follow_bool(p) {
+            ensure_gitfile_metadata(p)?
+        }
+    }
+    let dot_git: str = path_join(root, ".git")
+    let same_common: bool = if is_file_follow(dot_git) {
+        ensure_gitfile_metadata(dot_git)?
+        let gitdir: str = read_gitfile_target(dot_git)?
+        ensure_git_metadata(gitdir)?
+        let common_file: str = path_join(gitdir, "commondir")
+        ensure_not_symlink(common_file)?
+        let cm_res: Result<Vec<u8>, std.sys.IoError> = try std.sys.Fs.read(common_file)
+        if cm_res is .Ok(bytes) {
+            let r1: [u8] = strip_suffix_byte(bytes.view_of(), '\n')
+            let r2: [u8] = strip_suffix_byte(r1, '\r')
+            let s_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(r2)
+            if s_res is .Ok(rel) {
+                let resolved: str = path_join(gitdir, rel)
+                ensure_git_metadata(resolved)?
+                let eq_res: Result<bool, overgit.sys.OvergitError> = try same_existing_path(resolved, repo.common)
+                eq_res is .Ok(true)
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else if is_dir_follow(dot_git) {
+        ensure_git_metadata(dot_git)?
+        let eq_res: Result<bool, overgit.sys.OvergitError> = try same_existing_path(dot_git, repo.common)
+        eq_res is .Ok(true)
+    } else {
+        fail overgit.sys.err("missing or invalid .git at $root")
+    }
+    if !same_common {
+        let sibling: Repo = Repo.discover(root)?
+        return sibling.index(false)?
+    }
+    let bytes: Vec<u8> = overgit.git.run(root, ["ls-files", "--stage", "-z"])?
+    parse_index_bytes(bytes.view_of(), false)?
+}
+
+pub fn lookup_index_file_in_bytes(
+    bytes: [u8],
+    start_offset: u64,
+    path: str,
+) -> Option<IndexEntry> fails { overgit.sys.OvergitError } {
+    let slice: [u8] = bytes[start_offset..bytes.len()]
+    let path_bytes: Vec<u8> = std.bytes.of_str(path)
+    let recs: Vec<Vec<u8>> = overgit.git.records(slice)
+    for i in 0u64..recs.len() {
+        let (header, raw): (Vec<u8>, Vec<u8>) = overgit.git.fields(recs[i].view_of(), "invalid Git index record")?
+        if raw.view_of() == path_bytes.view_of() {
+            let (mode, oid, stage_opt): (str, str, Option<str>) = parse_index_header(header.view_of())?
+            if !(stage_opt is .Some(st) && st == "0") {
+                fail overgit.sys.err("unmerged index at ${quote(path)}; finish the Git operation first")
+            }
+            return .Some(IndexEntry { mode, oid })
+        }
+    }
+    .None
+}
+
+pub fn Repo.index_file(mut repo: Repo, path: str, overlay: bool) -> Option<IndexEntry> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if !overlay {
+        let bytes: Vec<u8> = repo.cached_base_index()?
+        let offset_opt: Option<u64> = repo.cached_base_index_row_offset(path)?
+        if repo.cached_base_index_is_indexed() {
+            match offset_opt {
+                .Some(off) => return lookup_index_file_in_bytes(bytes.view_of(), off, path)?,
+                .None => return .None,
+            }
+        }
+        return lookup_index_file_in_bytes(bytes.view_of(), 0u64, path)?
+    }
+    let cmd: overgit.git.GitCmd = repo.overlay_cmd()
+    cmd.args(["ls-files", "--stage", "-z", "--", path.clone()])
+    let bytes: Vec<u8> = cmd.run_checked()?
+    lookup_index_file_in_bytes(bytes.view_of(), 0u64, path)?
+}
+
+pub fn Repo.managed_files(mut repo: Repo, manifest: overgit.model.Manifest) -> std.BTreeMap<str, overgit.model.Kind> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let files: std.BTreeMap<str, overgit.model.Kind> = std.BTreeMap.new<str, overgit.model.Kind>()
+    manifest.entries.for_each { path, entry =>
+        files.insert(path.clone(), entry.kind)
+    }
+    if !manifest.has_masks() {
+        return files
+    }
+    let directories: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    let mask_parents: std.BTreeMap<str, Option<str>> = std.BTreeMap.new<str, Option<str>>()
+    manifest.opaque.for_each { dir =>
+        directories.insert(overgit.model.path_identity(dir), dir.clone())
+        let ancestors: Vec<str> = overgit.model.parents(dir)
+        for i in 0u64..ancestors.len() {
+            mask_parents.insert(overgit.model.path_identity(ancestors[i]), .None)
+        }
+    }
+    let index_bytes: Vec<u8> = repo.cached_base_index()?
+    let stage0_suffix: Vec<u8> = std.bytes.of_str(" 0")
+    let gitlink_prefix: Vec<u8> = std.bytes.of_str("160000 ")
+    let recs: Vec<Vec<u8>> = overgit.git.records(index_bytes.view_of())
+    for i in 0u64..recs.len() {
+        let (header, raw): (Vec<u8>, Vec<u8>) = overgit.git.fields(recs[i].view_of(), "invalid base index record")?
+        let lossy: str = std.text.from_utf8_lossy(raw.view_of())
+        let lossy_id: str = overgit.model.path_identity(lossy)
+        if mask_parents.contains(lossy_id) {
+            if !bytes_ends_with(header.view_of(), stage0_suffix.view_of()) {
+                fail overgit.sys.err("unmerged base index at ${quote(lossy)}")
+            }
+            let exact: str = try {
+                std.text.from_utf8_slice(raw.view_of())?
+            } catch {
+                std.Malformed { .. } => fail overgit.sys.err("non-UTF-8 base path above an opaque directory"),
+            }
+            mask_parents.insert(move lossy_id, .Some(move exact))
+        }
+        let matched: bool = false
+        let ancestors: Vec<str> = overgit.model.parents(lossy)
+        ancestors.push(lossy.clone())
+        for j in 0u64..ancestors.len() {
+            let part: str = ancestors[j].clone()
+            let pid: str = overgit.model.path_identity(part)
+            if directories.get_view(pid) is .Some(dir) {
+                if dir != part {
+                    fail overgit.sys.err("ambiguous base path ${quote(lossy)} under opaque directory ${quote(dir)}")
+                }
+                matched = true
+                break
+            }
+        }
+        if !matched && manifest.matching_pattern(lossy).is_some() {
+            matched = true
+        }
+        if matched {
+            let exact: str = try {
+                std.text.from_utf8_slice(raw.view_of())?
+            } catch {
+                std.Malformed { .. } => fail overgit.sys.err("non-UTF-8 base path matched by overlay mask"),
+            }
+            try {
+                overgit.model.validate_path(exact)?
+            } catch {
+                e => fail model_err(e),
+            }
+            if !bytes_ends_with(header.view_of(), stage0_suffix.view_of()) {
+                fail overgit.sys.err("unmerged base index at ${quote(exact)}")
+            }
+            if bytes_starts_with(header.view_of(), gitlink_prefix.view_of()) {
+                fail overgit.sys.err("submodules are unsupported at ${quote(exact)}")
+            }
+            if !files.contains(exact) {
+                files.insert(move exact, .Delete)
+            }
+        }
+    }
+    let opaque_dirs: Vec<str> = manifest.opaque.to_vec_cloned()
+    for i in 0u64..opaque_dirs.len() {
+        let dir: str = opaque_dirs[i].clone()
+        let ancestors: Vec<str> = overgit.model.parents(dir)
+        let colliding_parent: Option<str> = .None
+        for j in 0u64..ancestors.len() {
+            let pid: str = overgit.model.path_identity(ancestors[j])
+            if mask_parents.get_cloned(pid) is .Some(.Some(parent)) {
+                colliding_parent = .Some(parent)
+                break
+            }
+        }
+        match colliding_parent {
+            .Some(parent) => {
+                let any_under: bool = false
+                manifest.entries.for_each { ep, _ =>
+                    if !any_under && path_starts_with(ep, dir) {
+                        any_under = true
+                    }
+                }
+                if !path_starts_with(dir, parent) || any_under {
+                    fail overgit.sys.err("base file ${quote(parent)} collides with opaque directory ${quote(dir)}")
+                }
+                let _ = repo.safe_path(parent)?
+            },
+            .None => {
+                let _ = repo.safe_path(dir)?
+            },
+        }
+    }
+    let leaves: std.BTreeMap<str, str> = std.BTreeMap.new<str, str>()
+    let file_keys: Vec<str> = files.keys_cloned()
+    for i in 0u64..file_keys.len() {
+        let p: str = file_keys[i].clone()
+        let pid: str = overgit.model.path_identity(p)
+        if leaves.contains(pid) {
+            fail overgit.sys.err("case or Unicode collision at ${quote(p)} in masked layout")
+        }
+        leaves.insert(move pid, move p)
+    }
+    for i in 0u64..file_keys.len() {
+        let p: str = file_keys[i].clone()
+        let ancestors: Vec<str> = overgit.model.parents(p)
+        for j in 0u64..ancestors.len() {
+            let parent: str = ancestors[j].clone()
+            let pid: str = overgit.model.path_identity(parent)
+            if leaves.get_view(pid) is .Some(leaf) {
+                if leaf != parent {
+                    fail overgit.sys.err("ambiguous directory spelling at ${quote(p)}; use ${quote(leaf)}")
+                }
+            }
+        }
+    }
+    files
+}
+
+pub fn Repo.read_object_live(
+    repo: Repo,
+    path: str,
+    overlay: bool,
+    mode: str,
+    oid: str,
+) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let cmd: overgit.git.GitCmd = repo.command(overlay)
+    cmd.arg("cat-file")
+    if overlay || mode == "120000" {
+        cmd.arg("blob")
+    } else {
+        cmd.args(["--filters", "--path=$path"])
+    }
+    cmd.arg(oid)
+    cmd.run_checked()?
+}
+
+pub fn Repo.blob(
+    repo: Repo,
+    path: str,
+    overlay: bool,
+    mode: str,
+    oid: str,
+) -> overgit.model.Snapshot needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if mode == "160000" {
+        fail overgit.sys.err("submodules are unsupported at ${quote(path)}")
+    }
+    let data: Vec<u8> = repo.read_object_live(path, overlay, mode, oid)?
+    overgit.model.Snapshot { mode: mode.clone(), data }
+}
+
+pub fn Repo.indexed(mut repo: Repo, path: str, overlay: bool) -> Option<overgit.model.Snapshot> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let .Some(entry) = repo.index_file(path, overlay)? else {
+        return .None
+    }
+    .Some(repo.blob(path, overlay, entry.mode, entry.oid)?)
+}
+
+pub fn Repo.mounted_file(mut repo: Repo, path: str, kind: overgit.model.Kind) -> Option<overgit.model.Snapshot> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if kind is .Delete {
+        .None
+    } else {
+        repo.indexed(path, true)?
+    }
+}
+
+pub fn Repo.head_tree_entry_live(repo: Repo, path: str, overlay: bool) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let cmd: overgit.git.GitCmd = repo.command(overlay)
+    cmd.args(["ls-tree", "-z", "HEAD", "--", path.clone()])
+    cmd.run_checked()?
+}
+
+priv fn head_tree_snapshot_live(
+    repo: Repo,
+    path: str,
+    overlay: bool,
+    allow_non_blob: bool,
+) -> Option<overgit.model.Snapshot> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if overlay && !repo.head_exists(true)? {
+        return .None
+    }
+    let bytes: Vec<u8> = repo.head_tree_entry_live(path, overlay)?
+    let .Some(entry) = parse_head_tree_record(
+        bytes.view_of(),
+        path,
+        overlay,
+        allow_non_blob,
+        repo.file_or_directory(path),
+    )? else {
+        return .None
+    }
+    let snap: overgit.model.Snapshot = repo.blob(path, overlay, entry.mode, entry.oid)?
+    try {
+        snap.validate()?
+    } catch {
+        e => fail model_err(e),
+    }
+    .Some(snap)
+}
+
+pub fn Repo.tree_snapshot(mut repo: Repo, path: str, overlay: bool) -> Option<overgit.model.Snapshot> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if !overlay && !repo.base_head_exists()? {
+        return repo.indexed(path, false)?
+    }
+    head_tree_snapshot_live(repo, path, overlay, false)?
+}
+
+pub fn Repo.committed_snapshot(repo: Repo, path: str, overlay: bool) -> Option<overgit.model.Snapshot> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if !repo.head_exists(overlay)? {
+        return .None
+    }
+    head_tree_snapshot_live(repo, path, overlay, true)?
+}
+
+pub fn Repo.is_committed(repo: Repo, path: str, value: overgit.model.Snapshot) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if repo.committed_snapshot(path, false)? is .Some(b) && b == value {
+        return true
+    }
+    repo.committed_snapshot(path, true)? is .Some(o) && o == value
+}
+
+pub fn Repo.is_clean_work(
+    mut repo: Repo,
+    path: str,
+    current: overgit.model.Snapshot,
+    saved: Option<overgit.model.Snapshot>,
+    trust_overlay_head: bool,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if saved is .Some(s) && s == current {
+        return true
+    }
+    if trust_overlay_head && repo.indexed(path, true)? is .Some(ov) && ov == current {
+        return true
+    }
+    if repo.indexed(path, false)? is .Some(bi) && bi == current {
+        return true
+    }
+    if repo.committed_snapshot(path, false)? is .Some(bc) && bc == current {
+        return true
+    }
+    trust_overlay_head && repo.committed_snapshot(path, true)? is .Some(oc) && oc == current
+}
+
+pub fn Repo.work(mut repo: Repo, path: str) -> Option<overgit.model.Snapshot> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if repo.masked_leaf(path)? {
+        return .None
+    }
+    let absolute: str = repo.safe_path(path)?
+    read_snapshot(absolute)?
+}
+
+pub fn Repo.work_for_recovery(mut repo: Repo, path: str) -> WorkReadOutcome needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if repo.masked_leaf(path)? {
+        return .Absent
+    }
+    let absolute: str = repo.safe_path(path)?
+    read_snapshot_for_recovery(absolute)?
+}
+
+pub fn Repo.overlay_snapshots(mut repo: Repo, validate: bool) -> overgit.inspection.BlobStream needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let idx: std.BTreeMap<str, IndexEntry> = repo.index(true)?
+    overgit.inspection.BlobStream.new(move idx, validate)
+}
+
+pub fn Repo.collect_overlay_snapshots(mut repo: Repo, validate: bool) -> std.BTreeMap<str, overgit.model.Snapshot> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let stream: overgit.inspection.BlobStream = repo.overlay_snapshots(validate)?
+    overgit.inspection.BlobStream.collect_all(move stream, repo)?
+}
+
+// --- Staging, object writing & attribute-file checks ---
+
+pub fn Repo.has_in_repo_attributes_file(mut repo: Repo) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if repo.cache.in_repo_attributes_file is .Some(cached) {
+        return cached
+    }
+    let attr_res: Result<Option<str>, overgit.sys.OvergitError> = try repo.config_path(false, "core.attributesFile")
+    let .Ok(attr_opt) = attr_res else {
+        return true
+    }
+    let result: bool = match attr_opt {
+        .Some(configured) => {
+            let joined: str = path_join(repo.root, configured)
+            let is_abs: bool = joined.starts_with("/")
+            let stack: Vec<str> = []
+            let parts: Vec<str> = joined.split("/")
+            for i in 0u64..parts.len() {
+                let p: str = parts[i].clone()
+                if p.is_empty() || p == "." {
+                    continue
+                }
+                if p == ".." {
+                    if !stack.is_empty() {
+                        stack.truncate(stack.len() - 1u64)
+                    }
+                } else {
+                    stack.push(move p)
+                }
+            }
+            let normalized: str = build_path(is_abs, stack.view_of())
+            if path_starts_with(normalized, repo.root) {
+                true
+            } else {
+                let canon_res: Result<str, overgit.sys.OvergitError> = try overgit.sys.canonicalize_existing(joined)
+                canon_res is .Ok(resolved) && path_starts_with(resolved, repo.root)
+            }
+        },
+        .None => false,
+    }
+    repo.cache.in_repo_attributes_file = .Some(result)
+    result
+}
+
+pub fn Repo.affects_base_attributes(mut repo: Repo, path: str) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if path_file_name(path) is .Some(name) && eq_ignore_ascii_case(name, ".gitattributes") {
+        return true
+    }
+    repo.has_in_repo_attributes_file()
+}
+
+pub fn Repo.should_use_replacement_cache(mut repo: Repo, paths: [str]) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } {
+    if paths.len() <= 1u64 {
+        return false
+    }
+    for i in 0u64..paths.len() {
+        if path_file_name(paths[i]) is .Some(name) && eq_ignore_ascii_case(name, ".gitattributes") {
+            return false
+        }
+    }
+    !repo.has_in_repo_attributes_file()
+}
+
+pub fn Repo.store_blob(mut repo: Repo, data: [u8]) -> Vec<u8> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    repo.invalidate_overlay_index()
+    let cmd: overgit.git.GitCmd = repo.overlay_cmd()
+    cmd.args(["hash-object", "-w", "--stdin"])
+    cmd.stdin_bytes(data)
+    cmd.run_checked()?
+}
+
+pub fn Repo.store_blobs(mut repo: Repo, payloads: [Vec<u8>]) -> Vec<str> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let large_threshold: u64 = 8u64 * 1024u64 * 1024u64
+    let batch_limit: u64 = 16u64 * 1024u64 * 1024u64
+    if payloads.is_empty() {
+        return []
+    }
+    if payloads.len() == 1u64 {
+        let oid: str = overgit.git.text(repo.store_blob(payloads[0u64].view_of())?)?
+        return [oid]
+    }
+    repo.invalidate_overlay_index()
+    // Deduplicate payloads by SHA-256 + length (and exact content verification).
+    let buckets: Map<str, Vec<u64>> = Map.new()
+    let unique: Vec<u64> = []
+    let index_map: Vec<u64> = Vec.with_capacity(payloads.len())
+    for i in 0u64..payloads.len() {
+        let h_bytes: [u8; 32] = std.crypto.sha256(payloads[i].view_of())
+        let h: str = std.enc.hex_32(h_bytes)
+        let matched: Option<u64> = .None
+        if buckets.get_view(h) is .Some(list) {
+            for j in 0u64..list.len() {
+                let u_idx: u64 = list[j]
+                let orig_i: u64 = unique[u_idx]
+                if payloads[orig_i].view_of() == payloads[i].view_of() {
+                    matched = .Some(u_idx)
+                    break
+                }
+            }
+        }
+        match matched {
+            .Some(u_idx) => index_map.push(u_idx),
+            .None => {
+                let u_idx: u64 = unique.len()
+                unique.push(i)
+                let list: Vec<u64> = match buckets.lookup(h) {
+                    .Some(existing) => existing,
+                    .None => [],
+                }
+                list.push(u_idx)
+                buckets.insert(move h, move list)
+                index_map.push(u_idx)
+            },
+        }
+    }
+    let unique_oids: Vec<str> = Vec.with_capacity(unique.len())
+    for _i in 0u64..unique.len() {
+        unique_oids.push("")
+    }
+    let small: Vec<u64> = []
+    for u_idx in 0u64..unique.len() {
+        let orig_i: u64 = unique[u_idx]
+        if payloads[orig_i].len() > large_threshold {
+            let oid: str = overgit.git.text(repo.store_blob(payloads[orig_i].view_of())?)?
+            let _ = std.mem.replace(mut unique_oids[u_idx], move oid)
+        } else {
+            small.push(u_idx)
+        }
+    }
+    let cursor: u64 = 0u64
+    while cursor < small.len() {
+        let batch_bytes: u64 = 0u64
+        let end: u64 = cursor
+        while end < small.len() {
+            let next_len: u64 = payloads[unique[small[end]]].len()
+            if end > cursor && batch_bytes + next_len > batch_limit {
+                break
+            }
+            batch_bytes += next_len
+            end += 1u64
+        }
+        let chunk_len: u64 = end - cursor
+        if chunk_len == 1u64 {
+            let u_idx: u64 = small[cursor]
+            let oid: str = overgit.git.text(repo.store_blob(payloads[unique[u_idx]].view_of())?)?
+            let _ = std.mem.replace(mut unique_oids[u_idx], move oid)
+        } else {
+            let scratch: ScratchDir = ScratchDir.new("overgit-blobs-")?
+            defer ScratchDir.close_quiet(move scratch)
+            let stdin_buf: std.bytes.Bytes = std.bytes.Bytes.new()
+            for k in 0u64..chunk_len {
+                let u_idx: u64 = small[cursor + k]
+                let fname: str = "$k"
+                let fpath: str = path_join(scratch.path, fname)
+                try {
+                    std.sys.Fs.write_atomic(fpath, payloads[unique[u_idx]].view_of())?
+                } catch {
+                    e => fail overgit.sys.io_err("cannot write temporary blob file", e),
+                }
+                stdin_buf.push_str(fname)
+                stdin_buf.push_byte('\n')
+            }
+            let cmd: overgit.git.GitCmd = repo.overlay_cmd()
+            cmd.cwd(scratch.path)
+            cmd.args(["hash-object", "-w", "--no-filters", "--stdin-paths"])
+            cmd.stdin_bytes(stdin_buf.view_of())
+            let out: Vec<u8> = cmd.run_checked()?
+            let text: str = try {
+                std.text.from_utf8_slice(out.view_of())?
+            } catch {
+                std.Malformed { .. } => fail overgit.sys.err("invalid UTF-8 in hash-object output"),
+            }
+            let chunk_oids: Vec<str> = text.lines()
+            if chunk_oids.len() != chunk_len {
+                fail overgit.sys.err("unexpected hash-object output count")
+            }
+            for k in 0u64..chunk_len {
+                let u_idx: u64 = small[cursor + k]
+                let _ = std.mem.replace(mut unique_oids[u_idx], chunk_oids[k].clone())
+            }
+        }
+        cursor = end
+    }
+    let out_oids: Vec<str> = Vec.with_capacity(index_map.len())
+    for i in 0u64..index_map.len() {
+        out_oids.push(unique_oids[index_map[i]].clone())
+    }
+    out_oids
+}
+
+pub fn Repo.restore_objects(mut repo: Repo, original: std.BTreeMap<str, overgit.model.Snapshot>) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let payloads: Vec<Vec<u8>> = []
+    original.for_each { _k, snap =>
+        payloads.push(snap.data.clone())
+    }
+    let _ = repo.store_blobs(payloads.view_of())?
+}
+
+pub fn Repo.stage(mut repo: Repo, path: str, value: overgit.model.Snapshot) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    try {
+        value.validate()?
+    } catch {
+        e => fail model_err(e),
+    }
+    let oid: str = overgit.git.text(repo.store_blob(value.data.view_of())?)?
+    let _ = repo.overlay([
+        "update-index",
+        "--add",
+        "--cacheinfo",
+        value.mode.clone(),
+        oid,
+        path.clone(),
+    ])?
+}
+
+pub fn Repo.stage_many(mut repo: Repo, entries: [(str, overgit.model.Snapshot)]) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    for i in 0u64..entries.len() {
+        try {
+            entries[i].1.validate()?
+        } catch {
+            e => fail model_err(e),
+        }
+    }
+    if entries.is_empty() {
+        return
+    }
+    if entries.len() == 1u64 {
+        repo.stage(entries[0u64].0, entries[0u64].1)?
+        return
+    }
+    let payloads: Vec<Vec<u8>> = Vec.with_capacity(entries.len())
+    for i in 0u64..entries.len() {
+        payloads.push(entries[i].1.data.clone())
+    }
+    let oids: Vec<str> = repo.store_blobs(payloads.view_of())?
+    let info: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..entries.len() {
+        info.push_str(entries[i].1.mode)
+        info.push_byte(' ')
+        info.push_str(oids[i])
+        info.push_byte('\t')
+        info.push_str(entries[i].0)
+        info.push_byte(0u8)
+    }
+    let cmd: overgit.git.GitCmd = repo.overlay_cmd()
+    cmd.args(["update-index", "-z", "--index-info"])
+    cmd.stdin_bytes(info.view_of())
+    let _ = cmd.run_checked()?
+    repo.invalidate_overlay_index()
+}
+
+pub fn Repo.unstage_path(mut repo: Repo, path: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let _ = repo.overlay(["update-index", "--force-remove", "--", path.clone()])?
+}
+
+pub fn Repo.unstage_many(mut repo: Repo, paths: [str]) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if paths.is_empty() {
+        return
+    }
+    if paths.len() == 1u64 {
+        repo.unstage_path(paths[0u64])?
+        return
+    }
+    let input: std.bytes.Bytes = std.bytes.Bytes.new()
+    for i in 0u64..paths.len() {
+        input.push_str(paths[i])
+        input.push_byte(0u8)
+    }
+    let cmd: overgit.git.GitCmd = repo.overlay_cmd()
+    cmd.args(["update-index", "--force-remove", "-z", "--stdin"])
+    cmd.stdin_bytes(input.view_of())
+    let _ = cmd.run_checked()?
+    repo.invalidate_overlay_index()
+}
+
+pub fn Repo.restage(
+    mut repo: Repo,
+    path: str,
+    replacement: Option<overgit.model.Snapshot>,
+) -> Option<overgit.model.Snapshot> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let saved: Option<overgit.model.Snapshot> = repo.indexed(path, true)?
+    match replacement {
+        .Some(val) => repo.stage(path, val)?,
+        .None => repo.unstage_path(path)?,
+    }
+    saved
+}
+
+pub fn Repo.restage_many(
+    mut repo: Repo,
+    entries: [(str, Option<overgit.model.Snapshot>)],
+) -> Vec<Option<overgit.model.Snapshot>> needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if entries.is_empty() {
+        return []
+    }
+    if entries.len() == 1u64 {
+        let saved: Option<overgit.model.Snapshot> = repo.restage(entries[0u64].0, entries[0u64].1)?
+        return [saved]
+    }
+    let planned_oids: Vec<Option<str>> = Vec.with_capacity(entries.len())
+    let saved_results: Vec<Option<overgit.model.Snapshot>> = Vec.with_capacity(entries.len())
+    let any_unchanged: bool = false
+    {
+        let cache: overgit.inspection.ReadCache = overgit.inspection.ReadCache.new()
+        defer overgit.inspection.ReadCache.close(move cache)
+        for i in 0u64..entries.len() {
+            let path: str = entries[i].0.clone()
+            let replacement: Option<overgit.model.Snapshot> = entries[i].1.clone()
+            let idx_entry: Option<IndexEntry> = cache.index_file(mut repo, path, true)?
+            let saved: Option<overgit.model.Snapshot> = match idx_entry {
+                .Some(e) => .Some(cache.blob(mut repo, path, true, e.mode, e.oid)?),
+                .None => .None,
+            }
+            if replacement is .Some(val) {
+                try {
+                    val.validate()?
+                } catch {
+                    e => fail model_err(e),
+                }
+            }
+            let unchanged_oid: Option<str> = match (replacement, saved, idx_entry) {
+                (.Some(val), .Some(sv), .Some(ie)) if val == sv => {
+                    any_unchanged = true
+                    .Some(ie.oid)
+                },
+                _ => .None,
+            }
+            planned_oids.push(move unchanged_oid)
+            saved_results.push(move saved)
+        }
+    }
+    let has_replace_refs: bool = any_unchanged
+        && (std.sys.Env.var("GIT_REPLACE_REF_BASE").is_some()
+            || !(repo.overlay(["for-each-ref", "--count=1", "refs/replace/"])?.is_empty()))
+    let to_remove: std.bytes.Bytes = std.bytes.Bytes.new()
+    let to_stage_idx: Vec<u64> = []
+    let to_stage_oid: Vec<Option<str>> = []
+    for i in 0u64..entries.len() {
+        match entries[i].1 {
+            .None => {
+                to_remove.push_str(entries[i].0)
+                to_remove.push_byte(0u8)
+            },
+            .Some(_) => {
+                let reusable: Option<str> = if has_replace_refs {
+                    .None
+                } else {
+                    planned_oids[i].clone()
+                }
+                to_stage_idx.push(i)
+                to_stage_oid.push(move reusable)
+            },
+        }
+    }
+    if !to_remove.is_empty() {
+        let cmd: overgit.git.GitCmd = repo.overlay_cmd()
+        cmd.args(["update-index", "--force-remove", "-z", "--stdin"])
+        cmd.stdin_bytes(to_remove.view_of())
+        let _ = cmd.run_checked()?
+        repo.invalidate_overlay_index()
+    }
+    if !to_stage_idx.is_empty() {
+        let need_hash_pos: Vec<u64> = []
+        let need_hash_payloads: Vec<Vec<u8>> = []
+        for k in 0u64..to_stage_idx.len() {
+            if to_stage_oid[k].is_none() {
+                let ei: u64 = to_stage_idx[k]
+                if entries[ei].1 is .Some(snap) {
+                    need_hash_pos.push(k)
+                    need_hash_payloads.push(snap.data.clone())
+                }
+            }
+        }
+        if !need_hash_payloads.is_empty() {
+            let oids: Vec<str> = repo.store_blobs(need_hash_payloads.view_of())?
+            for m in 0u64..need_hash_pos.len() {
+                let k: u64 = need_hash_pos[m]
+                let _ = std.mem.replace(mut to_stage_oid[k], .Some(oids[m].clone()))
+            }
+        }
+        let info: std.bytes.Bytes = std.bytes.Bytes.new()
+        for k in 0u64..to_stage_idx.len() {
+            let ei: u64 = to_stage_idx[k]
+            let .Some(snap) = entries[ei].1 else {
+                continue
+            }
+            let .Some(oid) = to_stage_oid[k] else {
+                fail overgit.sys.err("missing staged object id")
+            }
+            info.push_str(snap.mode)
+            info.push_byte(' ')
+            info.push_str(oid)
+            info.push_byte('\t')
+            info.push_str(entries[ei].0)
+            info.push_byte(0u8)
+        }
+        let cmd: overgit.git.GitCmd = repo.overlay_cmd()
+        cmd.args(["update-index", "-z", "--index-info"])
+        cmd.stdin_bytes(info.view_of())
+        let _ = cmd.run_checked()?
+        repo.invalidate_overlay_index()
+    }
+    saved_results
+}
+
+// --- Base flags & staged safety checks ---
+
+pub fn Repo.flag_bytes(repo: Repo, index: Option<str>) -> Vec<u8> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let cmd: overgit.git.GitCmd = repo.base_cmd()
+    if index is .Some(idx) {
+        cmd.index_file(idx)
+    }
+    cmd.args(["ls-files", "-v", "-z"])
+    cmd.run_checked()?
+}
+
+priv fn make_scratch_index(index_path: str) -> str needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let .Some(parent) = path_parent(index_path) else {
+        fail overgit.sys.err("index has no parent")
+    }
+    let data: Vec<u8> = try {
+        std.sys.Fs.read(index_path)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot read index $index_path", e),
+    }
+    let seed: (i32, u64) = std.sys.Fs.temp_seed("index")
+    let pid: i32 = seed.0
+    let nonce: u64 = seed.1
+    let scratch_path: str = loop (attempt: u64 = 0u64) {
+        if attempt >= 64u64 {
+            fail overgit.sys.err("exhausted scratch index filenames")
+        }
+        let candidate: str = path_join(parent, ".overgit.index.${pid}.${nonce + attempt}")
+        let res: Result<std.os.Fd, std.sys.IoError> = try {
+            .Ok(std.sys.Fs.open_mode_os(std.path.OsPath.from_str(candidate), .CreateNew, 0o644u32)?)
+        } catch {
+            e => .Err(e),
+        }
+        match move res {
+            .Ok(fd) => {
+                let wres: Result<(), std.sys.IoError> = try {
+                    std.sys.Fs.write_all(fd, data.view_of())?
+                    .Ok(())
+                } catch {
+                    e => .Err(e),
+                }
+                std.sys.Fs.close_quiet(move fd)
+                match wres {
+                    .Ok(()) => break candidate,
+                    .Err(e) => {
+                        let _ = try std.sys.Fs.remove(candidate)
+                        fail overgit.sys.io_err("cannot write scratch index", e)
+                    },
+                }
+            },
+            .Err(e) => if e.kind is .Exists {
+                continue(attempt + 1u64)
+            } else {
+                fail overgit.sys.io_err("cannot create scratch index", e)
+            },
+        }
+    }
+    scratch_path
+}
+
+pub fn Repo.set_base_flags(
+    mut repo: Repo,
+    updates: [(str, overgit.git.IndexFlags)],
+    guard_index: Option<str>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if updates.is_empty() {
+        return
+    }
+    let wanted: std.BTreeMap<str, overgit.git.IndexFlags> = std.BTreeMap.new<str, overgit.git.IndexFlags>()
+    for i in 0u64..updates.len() {
+        wanted.insert(updates[i].0.clone(), updates[i].1)
+    }
+    let flags: Vec<u8> = repo.flag_bytes(.None)?
+    let b0: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b1: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b2: std.bytes.Bytes = std.bytes.Bytes.new()
+    let b3: std.bytes.Bytes = std.bytes.Bytes.new()
+    let recs: Vec<overgit.git.FlagRecord> = overgit.git.flag_records(flags.view_of())
+    for i in 0u64..recs.len() {
+        let rec: overgit.git.FlagRecord = recs[i].clone()
+        let .Some(want) = wanted.get_cloned(rec.path) else {
+            continue
+        }
+        let current: overgit.git.IndexFlags = overgit.git.IndexFlags.from_tag(rec.tag)
+        if current.assume != want.assume {
+            if want.assume {
+                b1.push_str(rec.path)
+                b1.push_byte(0u8)
+            } else {
+                b0.push_str(rec.path)
+                b0.push_byte(0u8)
+            }
+        }
+        if current.skip != want.skip {
+            if want.skip {
+                b2.push_str(rec.path)
+                b2.push_byte(0u8)
+            } else {
+                b3.push_str(rec.path)
+                b3.push_byte(0u8)
+            }
+        }
+    }
+    if b0.is_empty() && b1.is_empty() && b2.is_empty() && b3.is_empty() {
+        return
+    }
+    let scratch_opt: Option<(str, str)> = match guard_index {
+        .Some(target) => .Some((make_scratch_index(target)?, target.clone())),
+        .None => .None,
+    }
+    errdefer {
+        if scratch_opt is .Some((scratch_path, _)) {
+            let _ = try std.sys.Fs.remove(scratch_path)
+        }
+    }
+    let options: [str; 4] = [
+        overgit.git.IndexFlags.assume_flag(false),
+        overgit.git.IndexFlags.assume_flag(true),
+        overgit.git.IndexFlags.skip_flag(true),
+        overgit.git.IndexFlags.skip_flag(false),
+    ]
+    let inputs: [Vec<u8>; 4] = [
+        std.bytes.Bytes.into_vec(move b0),
+        std.bytes.Bytes.into_vec(move b1),
+        std.bytes.Bytes.into_vec(move b2),
+        std.bytes.Bytes.into_vec(move b3),
+    ]
+    for i in 0u64..4u64 {
+        if !inputs[i].is_empty() {
+            let cmd: overgit.git.GitCmd = repo.base_cmd()
+            if scratch_opt is .Some((scratch_path, _)) {
+                cmd.index_file(scratch_path)
+            }
+            cmd.args(["update-index", options[i].clone(), "-z", "--stdin"])
+            cmd.stdin_bytes(inputs[i].view_of())
+            let _ = cmd.run_checked()?
+        }
+    }
+    if scratch_opt is .Some((scratch_path, target)) {
+        try {
+            std.sys.Fs.rename(scratch_path, target)?
+        } catch {
+            e => fail overgit.sys.io_err("cannot persist updated base index", e),
+        }
+    }
+    repo.invalidate_base()
+}
+
+pub fn Repo.skip_many(mut repo: Repo, paths: [str], hide: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let flags: overgit.git.IndexFlags = overgit.git.IndexFlags { skip: hide, assume: false }
+    let updates: Vec<(str, overgit.git.IndexFlags)> = Vec.with_capacity(paths.len())
+    for i in 0u64..paths.len() {
+        updates.push((paths[i].clone(), flags))
+    }
+    repo.set_base_flags(updates.view_of(), .None)?
+}
+
+pub fn Repo.skip(mut repo: Repo, path: str, hide: bool) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    repo.skip_many([path.clone()], hide)?
+}
+
+pub fn Repo.skipped(mut repo: Repo) -> std.BTreeSet<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let bytes: Vec<u8> = repo.base(["ls-files", "-v", "-z"])?
+    let out: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let prefix: Vec<u8> = std.bytes.of_str("S ")
+    let recs: Vec<Vec<u8>> = overgit.git.records(bytes.view_of())
+    for i in 0u64..recs.len() {
+        let slice: [u8] = recs[i].view_of()
+        if bytes_starts_with(slice, prefix.view_of()) {
+            let p_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(slice[2u64..slice.len()])
+            if p_res is .Ok(p) {
+                let _ = out.insert(move p)
+            }
+        }
+    }
+    out
+}
+
+pub fn Repo.assert_base_unstaged(mut repo: Repo, path: str) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let bytes: Vec<u8> = repo.base([
+        "diff",
+        "--cached",
+        "--ita-visible-in-index",
+        "--no-renames",
+        "--name-only",
+        "-z",
+        "--",
+        path.clone(),
+    ])?
+    if !bytes.is_empty() {
+        fail overgit.sys.err("base has staged changes at ${quote(path)}; commit or unstage them first")
+    }
+}
+
+pub fn Repo.upstream_changes(
+    mut repo: Repo,
+    manifest: overgit.model.Manifest,
+    upstream: str,
+) -> Vec<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let bytes: Vec<u8> = repo.base([
+        "diff",
+        "--no-renames",
+        "--name-only",
+        "-z",
+        "HEAD..$upstream",
+    ])?
+    let out: Vec<str> = []
+    let recs: Vec<Vec<u8>> = overgit.git.records(bytes.view_of())
+    for i in 0u64..recs.len() {
+        let p_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(recs[i].view_of())
+        if p_res is .Ok(p) {
+            let relevant: bool = match manifest.entries.get_view(p) {
+                .Some(entry) => !(entry.kind is .Replace),
+                .None => manifest.is_masked(p),
+            }
+            if relevant {
+                out.push(move p)
+            }
+        }
+    }
+    out
+}
+
+pub fn Repo.staged_masked_files(
+    mut repo: Repo,
+    manifest: overgit.model.Manifest,
+) -> std.BTreeSet<str> needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let out: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    if !manifest.has_masks() {
+        return out
+    }
+    let bytes: Vec<u8> = repo.base([
+        "diff",
+        "--cached",
+        "--ita-visible-in-index",
+        "--no-renames",
+        "--name-only",
+        "-z",
+    ])?
+    let recs: Vec<Vec<u8>> = overgit.git.records(bytes.view_of())
+    for i in 0u64..recs.len() {
+        let p_res: Result<str, std.Malformed> = try std.text.from_utf8_slice(recs[i].view_of())
+        if p_res is .Ok(p) {
+            if !manifest.entries.contains(p) && manifest.is_masked(p) {
+                let _ = out.insert(move p)
+            }
+        }
+    }
+    out
+}
+
+pub fn Repo.assert_patterns_unstaged(
+    mut repo: Repo,
+    manifest: overgit.model.Manifest,
+    patterns: [str],
+) needs { std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if patterns.is_empty() {
+        return
+    }
+    let staged: Vec<str> = repo.staged_masked_files(manifest)?.to_vec_cloned()
+    for i in 0u64..staged.len() {
+        let path: str = staged[i].clone()
+        for j in 0u64..patterns.len() {
+            if overgit.model.matches_pattern(patterns[j], path) {
+                fail overgit.sys.err("base has staged changes at ${quote(path)}; commit or unstage them first")
+            }
+        }
+    }
+}
+
+pub fn Repo.staged_base_safe(mut repo: Repo, path: str) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    repo.assert_base_unstaged(path)?
+    let flags: Vec<u8> = repo.base(["ls-files", "-v", "-z", "--", path.clone()])?
+    let owned: bool = match (try repo.manifest()) {
+        .Ok(manifest) => manifest.manages_tracked(path),
+        .Err(_) => false,
+    }
+    if !flags.is_empty() {
+        let tag: u8 = flags[0u64]
+        let is_lower: bool = tag >= 'a' && tag <= 'z'
+        if !owned && (tag == 'S' || is_lower) {
+            fail overgit.sys.err("base index flags at ${quote(path)} are unowned; clear them explicitly first")
+        }
+    }
+}
+
+// --- Working tree replacement & rollback leaf ---
+
+pub fn Repo.replace_managed(
+    mut repo: Repo,
+    manifest: overgit.model.Manifest,
+    path: str,
+    value: Option<overgit.model.Snapshot>,
+    saved: Option<overgit.model.Snapshot>,
+    force: bool,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    repo.replace_managed_with_head_policy(manifest, path, value, saved, force, true)?
+}
+
+pub fn Repo.replace_managed_with_head_policy(
+    mut repo: Repo,
+    manifest: overgit.model.Manifest,
+    path: str,
+    value: Option<overgit.model.Snapshot>,
+    saved: Option<overgit.model.Snapshot>,
+    force: bool,
+    trust_overlay_head: bool,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let is_none: bool = value.is_none()
+    repo.replace_with_head_policy(path, value, saved, force, trust_overlay_head)?
+    if is_none {
+        repo.prune_masked(manifest, path)?
+    }
+}
+
+pub fn Repo.replace(
+    mut repo: Repo,
+    path: str,
+    value: Option<overgit.model.Snapshot>,
+    saved: Option<overgit.model.Snapshot>,
+    force: bool,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    repo.replace_with_head_policy(path, value, saved, force, true)?
+}
+
+pub fn Repo.restore_rollback_leaf(
+    mut repo: Repo,
+    path: str,
+    value: Option<overgit.model.Snapshot>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if value.is_none() && repo.masked_leaf(path)? {
+        return
+    }
+    let absolute: str = repo.safe_path(path)?
+    let meta_opt: Option<std.sys.Stat> = try {
+        overgit.sys.lstat_opt(absolute)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot stat $absolute", e),
+    }
+    if meta_opt is .Some(st) {
+        if st.kind is .Dir && repo.file_or_directory(path) {
+            try {
+                remove_empty_dir_only(absolute)?
+            } catch {
+                e => fail overgit.sys.io_err("cannot replace directory ${quote(path)}; move any remaining files first", e),
+            }
+        } else if (st.kind is .Dir) || !(st.kind is .File | .Symlink) {
+            fail overgit.sys.err("non-file obstruction at ${quote(path)}; remove it and retry")
+        }
+    }
+    let _ = repo.write_or_remove_leaf(path, absolute, value)?
+}
+
+pub fn Repo.replace_with_head_policy(
+    mut repo: Repo,
+    path: str,
+    value: Option<overgit.model.Snapshot>,
+    saved: Option<overgit.model.Snapshot>,
+    force: bool,
+    trust_overlay_head: bool,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    if value.is_none() && repo.masked_leaf(path)? {
+        return
+    }
+    let absolute: str = repo.safe_path(path)?
+    let meta_opt: Option<std.sys.Stat> = try {
+        overgit.sys.lstat_opt(absolute)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot stat $absolute", e),
+    }
+    if meta_opt is .Some(st) {
+        if st.kind is .Dir && repo.file_or_directory(path) {
+            try {
+                remove_empty_dir_only(absolute)?
+            } catch {
+                e => fail overgit.sys.io_err("cannot replace directory ${quote(path)}; move any remaining files first", e),
+            }
+        } else if (st.kind is .Dir) || !(st.kind is .File | .Symlink) {
+            if !force {
+                fail overgit.sys.err("directory obstruction at ${quote(path)}; remove it or use --force to overwrite")
+            }
+            remove_obstruction(absolute, st.kind is .Dir)?
+        } else if read_snapshot(absolute)? is .Some(current) {
+            let matches_target: bool = match value {
+                .Some(v) => v == current,
+                .None => false,
+            }
+            if !matches_target && !force && !repo.is_clean_work(path, current, saved, trust_overlay_head)? {
+                fail overgit.sys.err("uncommitted changes at ${quote(path)}; commit them or use --force to overwrite")
+            }
+        }
+    }
+    let _ = repo.write_or_remove_leaf(path, absolute, value)?
+}
+
+/// Writes or removes `absolute`, returning `true` when base attributes may have changed.
+pub fn Repo.write_or_remove_leaf(
+    mut repo: Repo,
+    path: str,
+    absolute: str,
+    value: Option<overgit.model.Snapshot>,
+) -> bool needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    match value {
+        .Some(snap) => {
+            write_snapshot(absolute, snap)?
+            repo.affects_base_attributes(path)
+        },
+        .None => {
+            let res: Result<(), std.sys.IoError> = try remove_file_only(absolute)
+            match res {
+                .Ok(()) => {
+                    let affects: bool = repo.affects_base_attributes(path)
+                    let ancestors: Vec<str> = overgit.model.parents(path)
+                    for i in 0u64..ancestors.len() {
+                        if repo.file_or_directory(ancestors[i]) {
+                            repo.prune_parents(path, ancestors[i])?
+                            break
+                        }
+                    }
+                    affects
+                },
+                .Err(e) => if e.kind is .NotFound {
+                    false
+                } else {
+                    fail overgit.sys.io_err("cannot remove $absolute", e)
+                },
+            }
+        },
+    }
+}
+
+// --- Unit test ported from src/repo.rs ---
+
+test "repo: git_invocation_kind classifies commands and global flags" {
+    assert(git_invocation_kind(["symbolic-ref", "HEAD", "refs/heads/x"]) is .Other)
+    assert(git_invocation_kind(["symbolic-ref", "--quiet", "--short", "HEAD"]) is .Other)
+    assert(git_invocation_kind(["--git-dir", "foo", "status"]) is .ReadOnly)
+    assert(git_invocation_kind([
+        "--git-dir=foo",
+        "--work-tree=bar",
+        "--no-pager",
+        "--no-optional-locks",
+        "-c",
+        "core.quotePath=false",
+        "rev-parse",
+        "HEAD",
+    ]) is .ReadOnly)
+    assert(git_invocation_kind(["-x", "status"]) is .Other)
+    assert(git_invocation_kind(["--unknown-flag", "status"]) is .Other)
+    assert(git_invocation_kind(["--unknown=val", "status"]) is .Other)
+    assert(git_invocation_kind(["--git-dir"]) is .Other)
+    let bad_utf8: Vec<Vec<u8>> = [[0xffu8], std.bytes.of_str("status")]
+    assert(git_invocation_kind_bytes(bad_utf8.view_of()) is .Other)
+    assert(git_invocation_kind(["worktree", "list"]) is .ReadOnly)
+    assert(git_invocation_kind(["worktree", "remove", "wt"]) is .Other)
+    assert(git_invocation_kind(["hash-object", "-w", "--stdin"]) is .IndexOrObjectOnly)
+    assert(git_invocation_kind(["update-index", "--add", "f"]) is .IndexOrObjectOnly)
+    assert(git_invocation_kind(["commit", "-m", "msg"]) is .Other)
+    assert(git_invocation_kind(["config", "core.bare", "false"]) is .Other)
+}
+
+test "repo: rejects non-UTF-8 directory entries and nested git dirs" {
+    let bad: std.os.DirListing = std.os.DirListing {
+        entries: [],
+        invalid: [[0xffu8]],
+    }
+    let invalid_res: Result<(), overgit.sys.OvergitError> = try reject_invalid_dir_entries(bad, "metadata directory", "/tmp/x")
+    assert(invalid_res is .Err(e) && e.msg.contains("non-UTF-8"))
+
+    let ok_listing: std.os.DirListing = std.os.DirListing {
+        entries: [],
+        invalid: [],
+    }
+    reject_invalid_dir_entries(ok_listing, "directory", "/tmp/x")?
+
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("overgit-nested-git-")?
+        defer dir.close_quiet()
+        let nested: str = path_join(dir.path(), "sub/.git")
+        std.sys.Fs.make_dir_all(nested)?
+        let res: Result<(), overgit.sys.OvergitError> = try check_no_nested_git(dir.path())
+        assert(res is .Err(e) && e.msg.contains("nested Git"))
+    }
+}

@@ -1,0 +1,1267 @@
+namespace overgit.mutation
+
+// Crash-safe local mutation journal (`mutation.json`), hardlink-witness `index.lock`
+// coordination, atomic rollback (`recover` / `rollback_mutation`), `.gitignore`-first
+// working tree restoration, and shared-index backup/restore helpers.
+
+priv fn quote(s: str) -> str {
+    overgit.format.debug_quote(s)
+}
+
+@derive(Eq)
+pub struct MutationJournal {
+    pub version: u32,
+    pub head: Option<str>,
+    pub head_ref: Option<str>,
+    pub index: Option<overgit.model.Snapshot>,
+    pub shared_indexes: std.BTreeMap<str, overgit.model.Snapshot>,
+    pub indexed: std.BTreeMap<str, overgit.model.Snapshot>,
+    pub manifest: Option<overgit.model.Snapshot>,
+    pub exclude: Option<overgit.model.Snapshot>,
+    pub detached: Option<overgit.model.Snapshot>,
+    pub work: std.BTreeMap<str, Option<overgit.model.Snapshot>>,
+    pub directories: std.BTreeMap<str, bool>,
+    pub flags: std.BTreeMap<str, Option<u8>>,
+}
+
+// --- JSON serialization & strict `deny_unknown_fields` deserialization ---
+
+priv fn push_opt_str(mut out: std.bytes.Bytes, v: Option<str>) {
+    match v {
+        .None => out.push_str("null"),
+        .Some(s) => std.json.push_str(mut out, s),
+    }
+}
+
+priv fn push_opt_snap(mut out: std.bytes.Bytes, v: Option<overgit.model.Snapshot>) {
+    match v {
+        .None => out.push_str("null"),
+        .Some(snap) => snap.to_json_into(mut out),
+    }
+}
+
+priv fn push_snap_map(mut out: std.bytes.Bytes, m: std.BTreeMap<str, overgit.model.Snapshot>) {
+    out.push_byte('{')
+    let first: bool = true
+    m.for_each { k, v =>
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        std.json.push_str(mut out, k)
+        out.push_byte(':')
+        v.to_json_into(mut out)
+    }
+    out.push_byte('}')
+}
+
+priv fn push_work_map(mut out: std.bytes.Bytes, m: std.BTreeMap<str, Option<overgit.model.Snapshot>>) {
+    out.push_byte('{')
+    let first: bool = true
+    m.for_each { k, v =>
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        std.json.push_str(mut out, k)
+        out.push_byte(':')
+        push_opt_snap(mut out, v)
+    }
+    out.push_byte('}')
+}
+
+priv fn push_bool_map(mut out: std.bytes.Bytes, m: std.BTreeMap<str, bool>) {
+    out.push_byte('{')
+    let first: bool = true
+    m.for_each { k, v =>
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        std.json.push_str(mut out, k)
+        out.push_byte(':')
+        out.push_str(if v { "true" } else { "false" })
+    }
+    out.push_byte('}')
+}
+
+priv fn push_flags_map(mut out: std.bytes.Bytes, m: std.BTreeMap<str, Option<u8>>) {
+    out.push_byte('{')
+    let first: bool = true
+    m.for_each { k, v =>
+        if !first {
+            out.push_byte(',')
+        }
+        first = false
+        std.json.push_str(mut out, k)
+        out.push_byte(':')
+        match v {
+            .None => out.push_str("null"),
+            .Some(b) => out.push_u64(b.to_u64()),
+        }
+    }
+    out.push_byte('}')
+}
+
+pub fn MutationJournal.to_json_into(j: MutationJournal, mut out: std.bytes.Bytes) {
+    out.push_str("{\"version\":")
+    out.push_u64(j.version.to_u64())
+    out.push_str(",\"head\":")
+    push_opt_str(mut out, j.head)
+    out.push_str(",\"head_ref\":")
+    push_opt_str(mut out, j.head_ref)
+    out.push_str(",\"index\":")
+    push_opt_snap(mut out, j.index)
+    out.push_str(",\"shared_indexes\":")
+    push_snap_map(mut out, j.shared_indexes)
+    out.push_str(",\"indexed\":")
+    push_snap_map(mut out, j.indexed)
+    out.push_str(",\"manifest\":")
+    push_opt_snap(mut out, j.manifest)
+    out.push_str(",\"exclude\":")
+    push_opt_snap(mut out, j.exclude)
+    out.push_str(",\"detached\":")
+    push_opt_snap(mut out, j.detached)
+    out.push_str(",\"work\":")
+    push_work_map(mut out, j.work)
+    if !j.directories.is_empty() {
+        out.push_str(",\"directories\":")
+        push_bool_map(mut out, j.directories)
+    }
+    out.push_str(",\"flags\":")
+    push_flags_map(mut out, j.flags)
+    out.push_byte('}')
+}
+
+pub fn MutationJournal.to_json_bytes(j: MutationJournal) -> Vec<u8> {
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    j.to_json_into(mut out)
+    std.bytes.Bytes.into_vec(move out)
+}
+
+priv fn parse_opt_str(c: std.json.Cursor, label: str) -> Option<str> fails { overgit.sys.OvergitError } {
+    let k: std.json.Kind = try {
+        c.kind()?
+    } catch {
+        std.json.Bad { .. } => fail overgit.sys.err("invalid $label in mutation journal"),
+    }
+    match k {
+        .Null => {
+            try {
+                c.as_null()?
+            } catch {
+                std.json.Bad { .. } => fail overgit.sys.err("invalid $label in mutation journal"),
+            }
+            .None
+        },
+        .Str => {
+            let s: str = try {
+                c.as_str()?
+            } catch {
+                std.json.Bad { .. } => fail overgit.sys.err("invalid $label in mutation journal"),
+            }
+            .Some(move s)
+        },
+        _ => fail overgit.sys.err("invalid $label in mutation journal"),
+    }
+}
+
+priv fn parse_opt_snap(c: std.json.Cursor, label: str) -> Option<overgit.model.Snapshot> fails { overgit.sys.OvergitError } {
+    let k: std.json.Kind = try {
+        c.kind()?
+    } catch {
+        std.json.Bad { .. } => fail overgit.sys.err("invalid $label in mutation journal"),
+    }
+    match k {
+        .Null => {
+            try {
+                c.as_null()?
+            } catch {
+                std.json.Bad { .. } => fail overgit.sys.err("invalid $label in mutation journal"),
+            }
+            .None
+        },
+        .Object => {
+            let snap: overgit.model.Snapshot = try {
+                overgit.model.Snapshot.from_cursor(c)?
+            } catch {
+                e => fail overgit.repo.model_err(e),
+            }
+            .Some(move snap)
+        },
+        _ => fail overgit.sys.err("invalid $label in mutation journal"),
+    }
+}
+
+priv fn parse_snap_map(c: std.json.Cursor, label: str) -> std.BTreeMap<str, overgit.model.Snapshot> fails { overgit.sys.OvergitError } {
+    let cur: std.json.Cursor = c
+    let map: std.BTreeMap<str, overgit.model.Snapshot> = std.BTreeMap.new<str, overgit.model.Snapshot>()
+    loop {
+        let next: Option<std.json.Field> = try {
+            cur.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid $label in mutation journal"),
+        }
+        let .Some(field) = next else { break }
+        let key: str = try {
+            field.key_str()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid key in $label"),
+        }
+        let snap: overgit.model.Snapshot = try {
+            overgit.model.Snapshot.from_cursor(field.value)?
+        } catch {
+            e => fail overgit.repo.model_err(e),
+        }
+        map.insert(move key, move snap)
+    }
+    map
+}
+
+priv fn parse_work_map(c: std.json.Cursor) -> std.BTreeMap<str, Option<overgit.model.Snapshot>> fails { overgit.sys.OvergitError } {
+    let cur: std.json.Cursor = c
+    let map: std.BTreeMap<str, Option<overgit.model.Snapshot>> = std.BTreeMap.new<str, Option<overgit.model.Snapshot>>()
+    loop {
+        let next: Option<std.json.Field> = try {
+            cur.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid work map in mutation journal"),
+        }
+        let .Some(field) = next else { break }
+        let key: str = try {
+            field.key_str()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid key in work map"),
+        }
+        let val: Option<overgit.model.Snapshot> = parse_opt_snap(field.value, "work entry")?
+        map.insert(move key, move val)
+    }
+    map
+}
+
+priv fn parse_bool_map(c: std.json.Cursor) -> std.BTreeMap<str, bool> fails { overgit.sys.OvergitError } {
+    let cur: std.json.Cursor = c
+    let map: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+    loop {
+        let next: Option<std.json.Field> = try {
+            cur.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid directories map in mutation journal"),
+        }
+        let .Some(field) = next else { break }
+        let key: str = try {
+            field.key_str()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid key in directories map"),
+        }
+        let val: bool = try {
+            field.value.as_bool()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid boolean in directories map"),
+        }
+        map.insert(move key, val)
+    }
+    map
+}
+
+priv fn parse_flags_map(c: std.json.Cursor) -> std.BTreeMap<str, Option<u8>> fails { overgit.sys.OvergitError } {
+    let cur: std.json.Cursor = c
+    let map: std.BTreeMap<str, Option<u8>> = std.BTreeMap.new<str, Option<u8>>()
+    loop {
+        let next: Option<std.json.Field> = try {
+            cur.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid flags map in mutation journal"),
+        }
+        let .Some(field) = next else { break }
+        let key: str = try {
+            field.key_str()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid key in flags map"),
+        }
+        let k: std.json.Kind = try {
+            field.value.kind()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid flag value in mutation journal"),
+        }
+        let val: Option<u8> = match k {
+            .Null => {
+                try {
+                    field.value.as_null()?
+                } catch {
+                    std.json.Bad { .. } => fail overgit.sys.err("invalid null flag value"),
+                }
+                .None
+            },
+            .Number => {
+                let raw: u64 = try {
+                    field.value.as_u64()?
+                } catch {
+                    std.json.Bad { .. } => fail overgit.sys.err("invalid flag byte in mutation journal"),
+                }
+                if raw > 255u64 {
+                    fail overgit.sys.err("flag byte out of range in mutation journal")
+                }
+                .Some(raw.to_u8())
+            },
+            _ => fail overgit.sys.err("invalid flag value in mutation journal"),
+        }
+        map.insert(move key, val)
+    }
+    map
+}
+
+pub fn MutationJournal.parse(data: [u8]) -> MutationJournal fails { overgit.sys.OvergitError } {
+    let check: std.json.Cursor = std.json.Cursor.new(data)
+    try {
+        check.skip_value()?
+    } catch {
+        std.json.Bad { .. } => fail overgit.sys.err("invalid mutation journal JSON"),
+    }
+    if !check.at_end() {
+        fail overgit.sys.err("trailing characters in mutation journal JSON")
+    }
+    let cur: std.json.Cursor = std.json.Cursor.new(data)
+    let version: Option<u32> = .None
+    let head: Option<str> = .None
+    let seen_head: bool = false
+    let head_ref: Option<str> = .None
+    let seen_head_ref: bool = false
+    let index: Option<overgit.model.Snapshot> = .None
+    let seen_index: bool = false
+    let shared_indexes: Option<std.BTreeMap<str, overgit.model.Snapshot>> = .None
+    let indexed: Option<std.BTreeMap<str, overgit.model.Snapshot>> = .None
+    let manifest: Option<overgit.model.Snapshot> = .None
+    let seen_manifest: bool = false
+    let exclude: Option<overgit.model.Snapshot> = .None
+    let seen_exclude: bool = false
+    let detached: Option<overgit.model.Snapshot> = .None
+    let seen_detached: bool = false
+    let work: Option<std.BTreeMap<str, Option<overgit.model.Snapshot>>> = .None
+    let directories: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+    let seen_directories: bool = false
+    let flags: Option<std.BTreeMap<str, Option<u8>>> = .None
+
+    loop {
+        let next: Option<std.json.Field> = try {
+            cur.next_field()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid mutation journal object"),
+        }
+        let .Some(field) = next else { break }
+        let key: str = try {
+            field.key_str()?
+        } catch {
+            std.json.Bad { .. } => fail overgit.sys.err("invalid mutation journal field key"),
+        }
+        if key == "version" {
+            if version.is_some() {
+                fail overgit.sys.err("duplicate field \"version\"")
+            }
+            let raw: u64 = try {
+                field.value.as_u64()?
+            } catch {
+                std.json.Bad { .. } => fail overgit.sys.err("invalid version in mutation journal"),
+            }
+            if raw > std.u32.MAX.to_u64() {
+                fail overgit.sys.err("mutation journal version out of range")
+            }
+            version = .Some(raw.to_u32())
+        } else if key == "head" {
+            if seen_head {
+                fail overgit.sys.err("duplicate field \"head\"")
+            }
+            seen_head = true
+            head = parse_opt_str(field.value, "head")?
+        } else if key == "head_ref" {
+            if seen_head_ref {
+                fail overgit.sys.err("duplicate field \"head_ref\"")
+            }
+            seen_head_ref = true
+            head_ref = parse_opt_str(field.value, "head_ref")?
+        } else if key == "index" {
+            if seen_index {
+                fail overgit.sys.err("duplicate field \"index\"")
+            }
+            seen_index = true
+            index = parse_opt_snap(field.value, "index")?
+        } else if key == "shared_indexes" {
+            if shared_indexes.is_some() {
+                fail overgit.sys.err("duplicate field \"shared_indexes\"")
+            }
+            shared_indexes = .Some(parse_snap_map(field.value, "shared_indexes")?)
+        } else if key == "indexed" {
+            if indexed.is_some() {
+                fail overgit.sys.err("duplicate field \"indexed\"")
+            }
+            indexed = .Some(parse_snap_map(field.value, "indexed")?)
+        } else if key == "manifest" {
+            if seen_manifest {
+                fail overgit.sys.err("duplicate field \"manifest\"")
+            }
+            seen_manifest = true
+            manifest = parse_opt_snap(field.value, "manifest")?
+        } else if key == "exclude" {
+            if seen_exclude {
+                fail overgit.sys.err("duplicate field \"exclude\"")
+            }
+            seen_exclude = true
+            exclude = parse_opt_snap(field.value, "exclude")?
+        } else if key == "detached" {
+            if seen_detached {
+                fail overgit.sys.err("duplicate field \"detached\"")
+            }
+            seen_detached = true
+            detached = parse_opt_snap(field.value, "detached")?
+        } else if key == "work" {
+            if work.is_some() {
+                fail overgit.sys.err("duplicate field \"work\"")
+            }
+            work = .Some(parse_work_map(field.value)?)
+        } else if key == "directories" {
+            if seen_directories {
+                fail overgit.sys.err("duplicate field \"directories\"")
+            }
+            seen_directories = true
+            directories = parse_bool_map(field.value)?
+        } else if key == "flags" {
+            if flags.is_some() {
+                fail overgit.sys.err("duplicate field \"flags\"")
+            }
+            flags = .Some(parse_flags_map(field.value)?)
+        } else {
+            fail overgit.sys.err("unknown field ${quote(key)} in mutation journal")
+        }
+    }
+
+    let .Some(version_val) = version else {
+        fail overgit.sys.err("missing field \"version\"")
+    }
+    if !seen_head {
+        fail overgit.sys.err("missing field \"head\"")
+    }
+    if !seen_index {
+        fail overgit.sys.err("missing field \"index\"")
+    }
+    let .Some(shared_val) = shared_indexes else {
+        fail overgit.sys.err("missing field \"shared_indexes\"")
+    }
+    let .Some(indexed_val) = indexed else {
+        fail overgit.sys.err("missing field \"indexed\"")
+    }
+    if !seen_manifest {
+        fail overgit.sys.err("missing field \"manifest\"")
+    }
+    if !seen_exclude {
+        fail overgit.sys.err("missing field \"exclude\"")
+    }
+    if !seen_detached {
+        fail overgit.sys.err("missing field \"detached\"")
+    }
+    let .Some(work_val) = work else {
+        fail overgit.sys.err("missing field \"work\"")
+    }
+    let .Some(flags_val) = flags else {
+        fail overgit.sys.err("missing field \"flags\"")
+    }
+    MutationJournal {
+        version: version_val,
+        head,
+        head_ref,
+        index,
+        shared_indexes: move shared_val,
+        indexed: move indexed_val,
+        manifest,
+        exclude,
+        detached,
+        work: move work_val,
+        directories: move directories,
+        flags: move flags_val,
+    }
+}
+
+// --- Pending & raw snapshot helpers ---
+
+pub fn pending(repo: overgit.repo.Repo) -> bool needs { std.sys.Fs } {
+    try {
+        overgit.sys.exists_follow(repo.local("mutation.json"))?
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+}
+
+pub fn assert_clear(repo: overgit.repo.Repo) needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    if pending(repo) {
+        fail overgit.sys.err("an interrupted local mutation needs recovery; run overgit doctor --fix before changing the overlay")
+    }
+}
+
+priv fn raw_snapshot(path: str) -> Option<overgit.model.Snapshot> needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    overgit.repo.ensure_not_symlink(path)?
+    match overgit.repo.optional_bytes(path)? {
+        .Some(bytes) => .Some(overgit.model.Snapshot.regular(move bytes)),
+        .None => .None,
+    }
+}
+
+priv fn restore_raw(path: str, wanted: Option<overgit.model.Snapshot>) needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let current: Option<overgit.model.Snapshot> = raw_snapshot(path)?
+    if current == wanted {
+        return
+    }
+    match wanted {
+        .Some(snap) => overgit.repo.atomic_write(path, snap.data.view_of())?,
+        .None => {
+            let exists: bool = try {
+                overgit.sys.exists_follow(path)?
+            } catch {
+                e => fail overgit.sys.io_err("cannot inspect $path", e),
+            }
+            if exists {
+                try {
+                    std.sys.Fs.remove(path)?
+                } catch {
+                    e => fail overgit.sys.io_err("cannot remove $path", e),
+                }
+            }
+        },
+    }
+}
+
+// --- Shared index backup & restore ---
+
+pub fn shared_indexes_bytes(index: str) -> std.BTreeMap<str, Vec<u8>> needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let .Some(dir) = overgit.repo.path_parent(index) else {
+        fail overgit.sys.err("index has no parent")
+    }
+    let listing: std.os.DirListing = try {
+        std.sys.Fs.list_lossless(dir)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot list index directory $dir", e),
+    }
+    let out: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new<str, Vec<u8>>()
+    for i in 0u64..listing.entries.len() {
+        let name: str = listing.entries[i].name.clone()
+        if name.starts_with("sharedindex.") {
+            let child: str = overgit.repo.path_join(dir, name)
+            overgit.repo.ensure_not_symlink(child)?
+            if overgit.repo.optional_bytes(child)? is .Some(bytes) {
+                out.insert(move name, move bytes)
+            }
+        }
+    }
+    out
+}
+
+pub fn shared_indexes_snapshots(index: str) -> std.BTreeMap<str, overgit.model.Snapshot> needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let raw: std.BTreeMap<str, Vec<u8>> = shared_indexes_bytes(index)?
+    let out: std.BTreeMap<str, overgit.model.Snapshot> = std.BTreeMap.new<str, overgit.model.Snapshot>()
+    let entries: Vec<(str, Vec<u8>)> = raw.entries_cloned()
+    for i in 0u64..entries.len() {
+        let (name, bytes): (str, Vec<u8>) = entries[i].clone()
+        out.insert(move name, overgit.model.Snapshot.regular(move bytes))
+    }
+    out
+}
+
+pub fn restore_shared_indexes_bytes(
+    index: str,
+    snapshots: std.BTreeMap<str, Vec<u8>>,
+) needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let .Some(dir) = overgit.repo.path_parent(index) else {
+        fail overgit.sys.err("index has no parent")
+    }
+    let entries: Vec<(str, Vec<u8>)> = snapshots.entries_cloned()
+    for i in 0u64..entries.len() {
+        let (name, bytes): (str, Vec<u8>) = entries[i].clone()
+        if !name.starts_with("sharedindex.") || name.contains("/") {
+            fail overgit.sys.err("invalid shared index snapshot name")
+        }
+        let path: str = overgit.repo.path_join(dir, name)
+        overgit.repo.ensure_not_symlink(path)?
+        let exists: bool = try {
+            overgit.sys.exists_follow(path)?
+        } catch {
+            e => fail overgit.sys.io_err("cannot inspect $path", e),
+        }
+        if !exists {
+            overgit.repo.atomic_write(path, bytes.view_of())?
+        }
+    }
+}
+
+pub fn restore_shared_indexes_snapshots(
+    index: str,
+    snapshots: std.BTreeMap<str, overgit.model.Snapshot>,
+) needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let bytes_map: std.BTreeMap<str, Vec<u8>> = std.BTreeMap.new<str, Vec<u8>>()
+    let entries: Vec<(str, overgit.model.Snapshot)> = snapshots.entries_cloned()
+    for i in 0u64..entries.len() {
+        let (name, snap): (str, overgit.model.Snapshot) = entries[i].clone()
+        bytes_map.insert(move name, snap.data)
+    }
+    restore_shared_indexes_bytes(index, bytes_map)?
+}
+
+// --- Capture, run, and rollback ---
+
+pub fn directory_state(
+    repo: overgit.repo.Repo,
+    paths: [str],
+) -> std.BTreeMap<str, bool> needs { std.sys.Fs } fails { overgit.sys.OvergitError } {
+    let directories: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+    for i in 0u64..paths.len() {
+        let ancestors: Vec<str> = overgit.model.parents(paths[i])
+        for j in 0u64..ancestors.len() {
+            let dir: str = ancestors[j].clone()
+            if !directories.contains(dir) {
+                let is_dir: bool = overgit.repo.leaf_metadata(repo.root, dir)? is .Some(st) && (st.kind is .Dir)
+                directories.insert(move dir, is_dir)
+            }
+        }
+    }
+    directories
+}
+
+priv fn capture_generation(
+    mut repo: overgit.repo.Repo,
+    paths: [str],
+    index: str,
+) -> MutationJournal needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let raw_index: Option<overgit.model.Snapshot> = raw_snapshot(index)?
+    let shared: std.BTreeMap<str, overgit.model.Snapshot> = shared_indexes_snapshots(index)?
+    let indexed: std.BTreeMap<str, overgit.model.Snapshot> = repo.collect_overlay_snapshots(false)?
+    let work: std.BTreeMap<str, Option<overgit.model.Snapshot>> = std.BTreeMap.new<str, Option<overgit.model.Snapshot>>()
+    let flags: std.BTreeMap<str, Option<u8>> = std.BTreeMap.new<str, Option<u8>>()
+    let flag_bytes: Vec<u8> = repo.flag_bytes(.None)?
+    let base_flags: std.BTreeMap<str, u8> = std.BTreeMap.new<str, u8>()
+    let recs: Vec<overgit.git.FlagRecord> = overgit.git.flag_records(flag_bytes.view_of())
+    for i in 0u64..recs.len() {
+        base_flags.insert(recs[i].path.clone(), recs[i].tag)
+    }
+    for i in 0u64..paths.len() {
+        let p: str = paths[i].clone()
+        let w: Option<overgit.model.Snapshot> = repo.work(p)?
+        work.insert(p.clone(), move w)
+        flags.insert(move p, base_flags.get_cloned(paths[i]))
+    }
+    let work_keys: Vec<str> = work.keys_cloned()
+    let directories: std.BTreeMap<str, bool> = directory_state(repo, work_keys.view_of())?
+    MutationJournal {
+        version: 1u32,
+        head: repo.head(true)?,
+        head_ref: .Some(repo.overlay_head_ref()?),
+        index: raw_index,
+        shared_indexes: move shared,
+        indexed: move indexed,
+        manifest: raw_snapshot(overgit.repo.path_join(repo.root, overgit.model.MANIFEST))?,
+        exclude: raw_snapshot(overgit.repo.path_join(repo.common, "info/exclude"))?,
+        detached: raw_snapshot(repo.local("detached.json"))?,
+        work: move work,
+        directories: move directories,
+        flags: move flags,
+    }
+}
+
+priv fn capture(
+    repo: overgit.repo.Repo,
+    paths: [str],
+    index: str,
+) -> MutationJournal needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let layout: overgit.repo.Repo = repo.with_layout(paths)
+    let index_lock: str = overgit.sys.sibling_path(index, "index.lock")
+    let locked: bool = try {
+        overgit.sys.exists_follow(index_lock)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot inspect $index_lock", e),
+    }
+    if locked {
+        fail overgit.sys.err("overlay Git index is locked")
+    }
+    for _attempt in 0u64..2u64 {
+        let before: MutationJournal = capture_generation(mut layout, paths, index)?
+        if raw_snapshot(index)? == before.index {
+            return before
+        }
+    }
+    fail overgit.sys.err("overlay index changed during snapshot; retry")
+}
+
+/// Runs `change` under a durable rollback journal (`mutation.json`), rolling back automatically
+/// if `change` fails.
+pub fn run<T>(
+    mut repo: overgit.repo.Repo,
+    paths: [str],
+    change: (mut overgit.repo.Repo) -> Result<T, overgit.sys.OvergitError>,
+) -> T needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    assert_clear(repo)?
+    let index: str = repo.index_path(true)?
+    overgit.sys.GitIndexLock.clear_stale(index)?
+    let result: Result<T, overgit.sys.OvergitError> = {
+        let refs: overgit.git.RefTransaction = repo.hold_overlay_head()?
+        defer overgit.git.RefTransaction.abort(move refs)
+        let before: MutationJournal = capture(repo, paths, index)?
+        let journal_bytes: Vec<u8> = before.to_json_bytes()
+        overgit.repo.atomic_write(repo.local("mutation.json"), journal_bytes.view_of())?
+        change(mut repo)
+    }
+    match move result {
+        .Ok(val) => {
+            try {
+                std.sys.Fs.remove(repo.local("mutation.json"))?
+            } catch {
+                e => fail overgit.sys.io_err("cannot remove mutation journal", e),
+            }
+            val
+        },
+        .Err(error) => {
+            let rec_res: Result<(), overgit.sys.OvergitError> = try recover(mut repo)
+            match rec_res {
+                .Ok(()) => fail overgit.sys.err("local mutation failed and was rolled back: ${error.msg}"),
+                .Err(recovery) => fail overgit.sys.err("recovery is incomplete (${recovery.msg}); original bytes remain in .overgit/local/mutation.json; run overgit doctor --fix after removing the obstruction: ${error.msg}"),
+            }
+        },
+    }
+}
+
+priv fn is_gitignore_path(path: str) -> bool {
+    path == ".gitignore" || path.ends_with("/.gitignore")
+}
+
+priv fn compare_recovery_leaf(
+    a: (str, Option<overgit.model.Snapshot>),
+    b: (str, Option<overgit.model.Snapshot>),
+) -> Ordering {
+    let a_present: u8 = if a.1.is_some() { 1u8 } else { 0u8 }
+    let b_present: u8 = if b.1.is_some() { 1u8 } else { 0u8 }
+    if a_present != b_present {
+        return if a_present < b_present { .Less } else { .Greater }
+    }
+    let a_not_gi: u8 = if is_gitignore_path(a.0) { 0u8 } else { 1u8 }
+    let b_not_gi: u8 = if is_gitignore_path(b.0) { 0u8 } else { 1u8 }
+    if a_not_gi != b_not_gi {
+        return if a_not_gi < b_not_gi { .Less } else { .Greater }
+    }
+    if a.0 < b.0 {
+        .Less
+    } else if a.0 > b.0 {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+pub fn recover_work(
+    mut repo: overgit.repo.Repo,
+    work: std.BTreeMap<str, Option<overgit.model.Snapshot>>,
+    directories: std.BTreeMap<str, bool>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let dir_entries: Vec<(str, bool)> = directories.entries_cloned()
+    let work_keys: Vec<str> = work.keys_cloned()
+    for i in 0u64..dir_entries.len() {
+        let dir: str = dir_entries[i].0.clone()
+        try {
+            overgit.model.validate_path(dir)?
+        } catch {
+            e => fail overgit.repo.model_err(e),
+        }
+        let prefix: str = "$dir/"
+        let has_child: bool = for j in 0u64..work_keys.len() {
+            if work_keys[j].starts_with(prefix) {
+                break true
+            }
+        } else {
+            false
+        }
+        if !has_child {
+            fail overgit.sys.err("unrelated directory in recovery snapshot ${quote(dir)}")
+        }
+    }
+    let leaves: Vec<(str, Option<overgit.model.Snapshot>)> = work.entries_cloned()
+    leaves.sort_by { a, b => compare_recovery_leaf(a, b) }
+    let use_cache: bool = repo.should_use_replacement_cache(work_keys.view_of())
+    if use_cache {
+        let cache: overgit.inspection.ReadCache = overgit.inspection.ReadCache.new()
+        defer overgit.inspection.ReadCache.close(move cache)
+        for i in 0u64..leaves.len() {
+            let (path, value): (str, Option<overgit.model.Snapshot>) = leaves[i].clone()
+            let outcome: overgit.repo.WorkReadOutcome = repo.work_for_recovery(path)?
+            match outcome {
+                .InvalidFilename => {
+                    if value.is_none() {
+                        continue
+                    }
+                    fail overgit.sys.err("invalid filename at ${quote(path)}")
+                },
+                .Absent => {
+                    if value.is_some() {
+                        cache.restore_rollback_leaf(mut repo, path, value)?
+                    }
+                },
+                .Present { snap } => {
+                    let matches: bool = match value {
+                        .Some(v) => v == snap,
+                        .None => false,
+                    }
+                    if !matches {
+                        cache.restore_rollback_leaf(mut repo, path, value)?
+                    }
+                },
+            }
+        }
+    } else {
+        for i in 0u64..leaves.len() {
+            let (path, value): (str, Option<overgit.model.Snapshot>) = leaves[i].clone()
+            let outcome: overgit.repo.WorkReadOutcome = repo.work_for_recovery(path)?
+            match outcome {
+                .InvalidFilename => {
+                    if value.is_none() {
+                        continue
+                    }
+                    fail overgit.sys.err("invalid filename at ${quote(path)}")
+                },
+                .Absent => {
+                    if value.is_some() {
+                        repo.restore_rollback_leaf(path, value)?
+                    }
+                },
+                .Present { snap } => {
+                    let matches: bool = match value {
+                        .Some(v) => v == snap,
+                        .None => false,
+                    }
+                    if !matches {
+                        repo.restore_rollback_leaf(path, value)?
+                    }
+                },
+            }
+        }
+    }
+    // Recreate empty directories that existed before the mutation.
+    for i in 0u64..dir_entries.len() {
+        let (dir, existed): (str, bool) = dir_entries[i].clone()
+        if existed && overgit.repo.leaf_metadata(repo.root, dir)?.is_none() {
+            let abs: str = repo.safe_path(dir)?
+            try {
+                std.sys.Fs.create_dir(abs)?
+            } catch {
+                e => fail overgit.sys.io_err("cannot recreate directory $abs", e),
+            }
+        }
+    }
+    // Remove newly created parent directories bottom-up, ignoring only NotEmpty.
+    let idx: u64 = dir_entries.len()
+    while idx > 0u64 {
+        idx -= 1u64
+        let (dir, existed): (str, bool) = dir_entries[idx].clone()
+        if !existed {
+            if overgit.repo.leaf_metadata(repo.root, dir)? is .Some(st) && (st.kind is .Dir) {
+                let abs: str = repo.safe_path(dir)?
+                let rm_res: Result<(), std.sys.IoError> = try std.sys.Fs.remove(abs)
+                match rm_res {
+                    .Ok(()) => {},
+                    .Err(e) => match e.kind {
+                        .NotEmpty => {},
+                        _ => fail overgit.sys.io_err("cannot remove directory $abs", e),
+                    },
+                }
+            }
+        }
+    }
+}
+
+/// Publishes the manifest and overlay index only after all original working files and
+/// directories are back in place (used by sync and pull rollback).
+pub fn restore_checkout(
+    mut repo: overgit.repo.Repo,
+    index: str,
+    manifest: overgit.model.Snapshot,
+    index_bytes: [u8],
+    work: std.BTreeMap<str, Option<overgit.model.Snapshot>>,
+    directories: std.BTreeMap<str, bool>,
+) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let manifest_path: str = overgit.repo.path_join(repo.root, overgit.model.MANIFEST)
+    recover_work(mut repo, work, directories)?
+    overgit.repo.atomic_write(manifest_path, manifest.data.view_of())?
+    overgit.repo.atomic_write(index, index_bytes)?
+}
+
+priv fn recovery_protection(
+    mut repo: overgit.repo.Repo,
+    state: MutationJournal,
+) -> overgit.model.Manifest needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let m_res: Result<overgit.model.Manifest, overgit.sys.OvergitError> = try repo.manifest()
+    if m_res is .Ok(manifest) {
+        return manifest
+    }
+    let cache: overgit.inspection.ReadCache = overgit.inspection.ReadCache.new()
+    defer overgit.inspection.ReadCache.close(move cache)
+    let manifest: overgit.model.Manifest = overgit.model.Manifest.default()
+    let keys: Vec<str> = state.indexed.keys_cloned()
+    for i in 0u64..keys.len() {
+        let path: str = keys[i].clone()
+        if path == overgit.model.MANIFEST {
+            continue
+        }
+        let valid: Result<(), overgit.model.ModelError> = try overgit.model.validate_path(path)
+        if valid is .Ok(()) {
+            let base: Option<overgit.model.Snapshot> = cache.indexed(mut repo, path, false)?
+            manifest.entries.insert(move path, overgit.model.Entry.owned(move base))
+        }
+    }
+    try {
+        manifest.validate()?
+    } catch {
+        e => fail overgit.repo.model_err(e),
+    }
+    manifest
+}
+
+priv fn keys_equal_work_flags(
+    work: std.BTreeMap<str, Option<overgit.model.Snapshot>>,
+    flags: std.BTreeMap<str, Option<u8>>,
+) -> bool {
+    let wk: Vec<str> = work.keys_cloned()
+    let fk: Vec<str> = flags.keys_cloned()
+    if wk.len() != fk.len() {
+        return false
+    }
+    for i in 0u64..wk.len() {
+        if wk[i] != fk[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn rollback_mutation(mut repo: overgit.repo.Repo) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    recover(mut repo)?
+}
+
+pub fn recover(mut repo: overgit.repo.Repo) needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock, std.sys.Stdio } fails { overgit.sys.OvergitError } {
+    defer repo.invalidate_all()
+    let journal_path: str = repo.local("mutation.json")
+    overgit.repo.ensure_not_symlink(journal_path)?
+    let raw_bytes: Vec<u8> = try {
+        std.sys.Fs.read(journal_path)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot read $journal_path", e),
+    }
+    let state: MutationJournal = MutationJournal.parse(raw_bytes.view_of())?
+    let index: str = repo.index_path(true)?
+    let index_guard: overgit.sys.GitIndexLock = overgit.sys.GitIndexLock.acquire(index)?
+    defer overgit.sys.GitIndexLock.release(move index_guard)
+    let refs: overgit.git.RefTransaction = repo.hold_overlay_head()?
+    defer overgit.git.RefTransaction.abort(move refs)
+
+    let original_files: std.BTreeMap<str, overgit.model.Kind> = match state.manifest {
+        .Some(snap) => {
+            let parsed: Result<overgit.model.Manifest, overgit.model.ModelError> = try {
+                overgit.model.Manifest.parse(snap.data.view_of())?
+            }
+            match parsed {
+                .Ok(m) if m.has_masks() => repo.managed_files(m)?,
+                _ => std.BTreeMap.new<str, overgit.model.Kind>(),
+            }
+        },
+        .None => std.BTreeMap.new<str, overgit.model.Kind>(),
+    }
+    let layout_paths: Vec<str> = state.work.keys_cloned()
+    let orig_keys: Vec<str> = original_files.keys_cloned()
+    for i in 0u64..orig_keys.len() {
+        layout_paths.push(orig_keys[i].clone())
+    }
+    let layout_repo: overgit.repo.Repo = repo.with_layout(layout_paths.view_of())
+    if state.version != 1u32 {
+        fail overgit.sys.err("unsupported mutation recovery version")
+    }
+    let head_ok: bool = layout_repo.head(true)? == state.head
+    let cur_head_ref: Option<str> = .Some(layout_repo.overlay_head_ref()?)
+    let ref_ok: bool = state.head_ref.is_none() || (cur_head_ref == state.head_ref)
+    if !(head_ok && ref_ok) {
+        fail overgit.sys.err("overlay HEAD changed after the interrupted operation; preserve mutation.json and restore it manually")
+    }
+    layout_repo.validate_work(state.work)?
+    if !keys_equal_work_flags(state.work, state.flags) {
+        fail overgit.sys.err("base flags do not match the journaled paths")
+    }
+    let needs_base_guard: bool = false
+    let flag_entries: Vec<(str, Option<u8>)> = state.flags.entries_cloned()
+    for i in 0u64..flag_entries.len() {
+        if flag_entries[i].1.is_none() {
+            needs_base_guard = true
+            break
+        }
+    }
+    let base_guard_idx: Option<str> = if needs_base_guard {
+        .Some(layout_repo.index_path(false)?)
+    } else {
+        .None
+    }
+    let base_guard: Option<overgit.sys.GitIndexLock> = match base_guard_idx {
+        .Some(base_idx) => .Some(overgit.sys.GitIndexLock.acquire(base_idx)?),
+        .None => .None,
+    }
+    defer {
+        match move base_guard {
+            .Some(g) => overgit.sys.GitIndexLock.release(move g),
+            .None => {},
+        }
+    }
+    let flag_bytes: Vec<u8> = layout_repo.flag_bytes(.None)?
+    let current_paths: std.BTreeSet<str> = std.BTreeSet.new<str>()
+    let flag_recs: Vec<overgit.git.FlagRecord> = overgit.git.flag_records(flag_bytes.view_of())
+    for i in 0u64..flag_recs.len() {
+        let _ = current_paths.insert(flag_recs[i].path.clone())
+    }
+    let flag_updates: Vec<(str, overgit.git.IndexFlags)> = []
+    for i in 0u64..flag_entries.len() {
+        let (path, flag_opt): (str, Option<u8>) = flag_entries[i].clone()
+        if !current_paths.contains(path) {
+            continue
+        }
+        let .Some(tag) = flag_opt else {
+            fail overgit.sys.err("base started tracking ${quote(path)} while recovery was pending; resolve it explicitly")
+        }
+        flag_updates.push((path, overgit.git.IndexFlags.from_tag(tag)))
+    }
+    restore_shared_indexes_snapshots(index, state.shared_indexes)?
+    layout_repo.restore_objects(state.indexed)?
+    recover_work(mut layout_repo, state.work, state.directories)?
+    restore_raw(index, state.index)?
+    restore_raw(overgit.repo.path_join(layout_repo.root, overgit.model.MANIFEST), state.manifest)?
+    restore_raw(layout_repo.local("detached.json"), state.detached)?
+    let protection: overgit.model.Manifest = recovery_protection(mut layout_repo, state)?
+    let exclude: Vec<u8> = overgit.repo.exclude_bytes(mut layout_repo, .Some(protection), !layout_repo.detached())?
+    layout_repo.protect(exclude.view_of())?
+    layout_repo.set_base_flags(flag_updates.view_of(), base_guard_idx)?
+    try {
+        std.sys.Fs.remove(journal_path)?
+    } catch {
+        e => fail overgit.sys.io_err("cannot remove $journal_path", e),
+    }
+}
+
+// --- Unit tests ported from src/mutation.rs ---
+
+priv fn make_test_repo(root: str) -> overgit.repo.Repo needs { std.sys.Fs, std.sys.Process, std.sys.Env, std.sys.Clock } fails { overgit.sys.OvergitError } {
+    let _ = overgit.git.run(root, ["init", "-b", "main"])?
+    let _ = overgit.git.run(root, ["config", "user.name", "Test"])?
+    let _ = overgit.git.run(root, ["config", "user.email", "test@example.com"])?
+    let _ = overgit.git.run(root, ["commit", "--allow-empty", "-m", "init"])?
+    let repo: overgit.repo.Repo = overgit.repo.Repo.discover(root)?
+    try {
+        std.sys.Fs.make_dir_all(repo.overlay_dir())?
+    } catch {
+        e => fail overgit.sys.io_err("cannot create overlay dir", e),
+    }
+    let protection: Vec<u8> = overgit.repo.exclude_bytes(mut repo, .Some(overgit.model.Manifest.default()), true)?
+    repo.protect(protection.view_of())?
+    let init_cmd: overgit.git.GitCmd = repo.overlay_cmd()
+    init_cmd.args(["init", "--initial-branch", "main"])
+    let _ = init_cmd.run_checked()?
+    let _ = repo.overlay(["config", "core.bare", "false"])?
+    let _ = repo.overlay(["config", "core.worktree", "../.."])?
+    let _ = repo.overlay(["config", "status.showUntrackedFiles", "no"])?
+    let _ = repo.overlay(["config", "user.name", "Test"])?
+    let _ = repo.overlay(["config", "user.email", "test@example.com"])?
+    repo.save_manifest(overgit.model.Manifest.default())?
+    let _ = repo.overlay(["commit", "-m", "Initialize overgit overlay"])?
+    overgit.repo.Repo.discover(root)?
+}
+
+test "mutation: recover invalidates repo caches on drop" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("overgit-mut-cache-")?
+        defer dir.close_quiet()
+        let repo: overgit.repo.Repo = make_test_repo(dir.path())?
+
+        let c1: overgit.git.GitCmd = repo.base_cmd()
+        c1.args(["config", "test.cache", "before"])
+        let _ = c1.run_checked()?
+        let c2: overgit.git.GitCmd = repo.overlay_cmd()
+        c2.args(["config", "test.cache", "before"])
+        let _ = c2.run_checked()?
+        repo.invalidate_all()
+        assert(repo.config_get(false, "test.cache")? == .Some("before"))
+        assert(repo.config_get(true, "test.cache")? == .Some("before"))
+        let index_before: Vec<u8> = repo.cached_base_index()?
+
+        // Mutate underlying Git state directly so Repo's cached values go stale.
+        let c3: overgit.git.GitCmd = repo.base_cmd()
+        c3.args(["config", "test.cache", "after"])
+        let _ = c3.run_checked()?
+        let c4: overgit.git.GitCmd = repo.overlay_cmd()
+        c4.args(["config", "test.cache", "after"])
+        let _ = c4.run_checked()?
+        std.sys.Fs.write_atomic(overgit.repo.path_join(repo.root, "extra"), b"extra\n")?
+        let c5: overgit.git.GitCmd = repo.base_cmd()
+        c5.args(["add", "extra"])
+        let _ = c5.run_checked()?
+
+        let rec_res: Result<(), overgit.sys.OvergitError> = try recover(mut repo)
+        assert(rec_res.is_err())
+        assert(repo.config_get(false, "test.cache")? == .Some("after"))
+        assert(repo.config_get(true, "test.cache")? == .Some("after"))
+        assert(repo.cached_base_index()?.view_of() != index_before.view_of())
+    }
+}
+
+test "mutation: recover_work restores gitignore before sibling files" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("overgit-mut-gi-")?
+        defer dir.close_quiet()
+        let repo: overgit.repo.Repo = make_test_repo(dir.path())?
+        std.sys.Fs.make_dir_all(overgit.repo.path_join(repo.root, "a/blocked/child"))?
+        std.sys.Fs.make_dir_all(overgit.repo.path_join(repo.root, "z"))?
+
+        let work: std.BTreeMap<str, Option<overgit.model.Snapshot>> = std.BTreeMap.new<str, Option<overgit.model.Snapshot>>()
+        work.insert("a/blocked", .Some(overgit.model.Snapshot.regular(b"blocked\n")))
+        work.insert("z/.gitignore", .Some(overgit.model.Snapshot.regular(b"ignored\n")))
+
+        let res: Result<(), overgit.sys.OvergitError> = try recover_work(mut repo, work, std.BTreeMap.new<str, bool>())
+        assert(res.is_err())
+        let got: Vec<u8> = std.sys.Fs.read(overgit.repo.path_join(repo.root, "z/.gitignore"))?
+        assert(got.view_of() == b"ignored\n")
+    }
+}
+
+test "mutation: recover_work skips only absent invalid filename errors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("overgit-mut-long-")?
+        defer dir.close_quiet()
+        let repo: overgit.repo.Repo = make_test_repo(dir.path())?
+        let long_name: str = ""
+        for _i in 0u64..300u64 {
+            long_name.push("a")
+        }
+
+        // Absent legacy entry with InvalidFilename is skipped while valid entries recover.
+        let absent_long: std.BTreeMap<str, Option<overgit.model.Snapshot>> = std.BTreeMap.new<str, Option<overgit.model.Snapshot>>()
+        absent_long.insert(long_name.clone(), .None)
+        absent_long.insert("ok", .Some(overgit.model.Snapshot.regular(b"restored\n")))
+        recover_work(mut repo, absent_long, std.BTreeMap.new<str, bool>())?
+        let ok_bytes: Vec<u8> = std.sys.Fs.read(overgit.repo.path_join(repo.root, "ok"))?
+        assert(ok_bytes.view_of() == b"restored\n")
+
+        // Present entry with InvalidFilename must fail rather than being skipped.
+        let present_long: std.BTreeMap<str, Option<overgit.model.Snapshot>> = std.BTreeMap.new<str, Option<overgit.model.Snapshot>>()
+        present_long.insert(long_name.clone(), .Some(overgit.model.Snapshot.regular(b"must-fail\n")))
+        let r_pres: Result<(), overgit.sys.OvergitError> = try recover_work(mut repo, present_long, std.BTreeMap.new<str, bool>())
+        assert(r_pres.is_err())
+
+        // Absent entry with a non-InvalidFilename error must also fail.
+        std.sys.Fs.write_atomic(overgit.repo.path_join(repo.root, "blocker"), b"file\n")?
+        let blocked_absent: std.BTreeMap<str, Option<overgit.model.Snapshot>> = std.BTreeMap.new<str, Option<overgit.model.Snapshot>>()
+        blocked_absent.insert("blocker/child", .None)
+        let r_blk: Result<(), overgit.sys.OvergitError> = try recover_work(mut repo, blocked_absent, std.BTreeMap.new<str, bool>())
+        assert(r_blk.is_err())
+    }
+}
+
+test "mutation: recover_work propagates non-empty unrelated remove_dir errors" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live } {
+        let id_cmd: std.sys.Command = std.sys.command("id")
+        id_cmd.args = ["-u"]
+        let id_out: std.sys.Output = std.sys.Process.run_status(id_cmd)?
+        if id_out.stdout.trim() == "0" {
+            assert(true)
+            return
+        }
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("overgit-mut-perm-")?
+        defer dir.close_quiet()
+        let repo: overgit.repo.Repo = make_test_repo(dir.path())?
+        let parent: str = overgit.repo.path_join(repo.root, "parent")
+        let child: str = overgit.repo.path_join(parent, "child")
+        std.sys.Fs.make_dir_all(child)?
+
+        overgit.sys.chmod_mode(parent, 0o555u32)?
+        defer {
+            let _ = try overgit.sys.chmod_mode(parent, 0o755u32)
+        }
+
+        let work: std.BTreeMap<str, Option<overgit.model.Snapshot>> = std.BTreeMap.new<str, Option<overgit.model.Snapshot>>()
+        work.insert("parent/child/removed", .None)
+        let directories: std.BTreeMap<str, bool> = std.BTreeMap.new<str, bool>()
+        directories.insert("parent/child", false)
+        let res: Result<(), overgit.sys.OvergitError> = try recover_work(mut repo, work, directories)
+        assert(res.is_err())
+        let child_meta: Option<std.sys.Stat> = overgit.sys.lstat_opt(child)?
+        assert(child_meta is .Some(st) && (st.kind is .Dir))
+    }
+}
+
+test "mutation: clear_stale removes only matching witness inode" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("overgit-mut-stale-")?
+        defer dir.close_quiet()
+        let index: str = dir.join("index")?
+        let witness: str = dir.join("overgit-index-guard")?
+        let lock: str = dir.join("index.lock")?
+
+        std.sys.Fs.write_atomic(witness, b"")?
+        std.sys.Fs.link_os(std.path.OsPath.from_str(witness), std.path.OsPath.from_str(lock))?
+        overgit.sys.GitIndexLock.clear_stale(index)?
+        assert(overgit.sys.lstat_opt(lock)?.is_none())
+
+        std.sys.Fs.write_atomic(lock, b"foreign")?
+        overgit.sys.GitIndexLock.clear_stale(index)?
+        let got: Vec<u8> = std.sys.Fs.read(lock)?
+        assert(got.view_of() == b"foreign")
+    }
+}
+
+test "mutation: run rolls back worktree and removes journal on failure" {
+    provide { std.sys.SystemFs, std.sys.SystemEnv, std.sys.SystemProcess, std.sys.Clock.Live, std.sys.SystemStdio } {
+        let dir: std.r#test.TempDir = std.r#test.TempDir.with_prefix("overgit-mut-run-")?
+        defer dir.close_quiet()
+        let repo: overgit.repo.Repo = make_test_repo(dir.path())?
+        let target: str = overgit.repo.path_join(repo.root, "note.txt")
+        std.sys.Fs.write_atomic(target, b"original\n")?
+
+        let failed: Result<(), overgit.sys.OvergitError> = try run(mut repo, ["note.txt"], { mut r =>
+            try {
+                try {
+                    std.sys.Fs.write_atomic(overgit.repo.path_join(r.root, "note.txt"), b"mutated\n")?
+                } catch {
+                    e => fail overgit.sys.io_err("write failed", e),
+                }
+                fail overgit.sys.err("boom")
+            }
+        })
+        assert(failed.is_err())
+        assert(!pending(repo))
+        let restored: Vec<u8> = std.sys.Fs.read(target)?
+        assert(restored.view_of() == b"original\n")
+    }
+}
+
+test "mutation: journal JSON schema roundtrips and rejects unknown fields" {
+    let j: MutationJournal = MutationJournal {
+        version: 1u32,
+        head: .Some("0123456789abcdef0123456789abcdef01234567"),
+        head_ref: .Some("refs/heads/main"),
+        index: .Some(overgit.model.Snapshot.regular(b"idx")),
+        shared_indexes: std.BTreeMap.new<str, overgit.model.Snapshot>(),
+        indexed: std.BTreeMap.new<str, overgit.model.Snapshot>(),
+        manifest: .Some(overgit.model.Snapshot.regular(b"{\"version\":2,\"entries\":{}}\n")),
+        exclude: .None,
+        detached: .None,
+        work: std.BTreeMap.new<str, Option<overgit.model.Snapshot>>(),
+        directories: std.BTreeMap.new<str, bool>(),
+        flags: std.BTreeMap.new<str, Option<u8>>(),
+    }
+    j.work.insert("a.txt", .Some(overgit.model.Snapshot.regular(b"hello\n")))
+    j.flags.insert("a.txt", .Some(72u8))
+    let encoded: Vec<u8> = j.to_json_bytes()
+    let encoded_str: str = std.text.from_utf8_slice(encoded.view_of())?
+    // Empty `directories` is omitted on serialization.
+    assert(!encoded_str.contains("\"directories\""))
+    let parsed: MutationJournal = MutationJournal.parse(encoded.view_of())?
+    assert(parsed == j)
+
+    // Unknown field is rejected (deny_unknown_fields).
+    let bad: Vec<u8> = std.bytes.of_str("{\"version\":1,\"head\":null,\"index\":null,\"shared_indexes\":{},\"indexed\":{},\"manifest\":null,\"exclude\":null,\"detached\":null,\"work\":{},\"flags\":{},\"extra\":1}")
+    let bad_res: Result<MutationJournal, overgit.sys.OvergitError> = try MutationJournal.parse(bad.view_of())
+    assert(bad_res.is_err())
+}

@@ -136,6 +136,5 @@ fi"#;
         );
         sandbox.run("detach --force");
         sandbox.assert_file("f", b"base\n");
-        assert!(!sandbox.root.join(".overgit/local/backups").exists());
     }
 }

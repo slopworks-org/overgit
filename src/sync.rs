@@ -40,23 +40,21 @@ struct SharedIndex {
 #[serde(deny_unknown_fields)]
 struct State {
     version: u32,
-    #[serde(default)]
-    checkout: Option<Checkout>,
+    checkout: Checkout,
     completed: bool,
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     unapplied: bool,
     manifest: Snapshot,
     index: Snapshot,
     indexed: BTreeMap<String, Snapshot>,
     shared_index: Option<SharedIndex>,
     work: WorkingFiles,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     directories: BTreeMap<String, bool>,
     base_flags: BTreeMap<String, git::IndexFlags>,
     pending: BTreeMap<String, Pending>,
 }
 
 #[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 struct Checkout {
     head: Option<String>,
     reference: String,
@@ -64,12 +62,11 @@ struct Checkout {
 
 impl State {
     fn check_checkout(&self, repo: &Repo) -> Result<()> {
-        if let Some(checkout) = &self.checkout {
-            ensure!(
-                repo.head(true)? == checkout.head && repo.overlay_head_ref()? == checkout.reference,
-                "overlay HEAD changed during sync; return to the original checkout before recovery"
-            );
-        }
+        ensure!(
+            repo.head(true)? == self.checkout.head
+                && repo.overlay_head_ref()? == self.checkout.reference,
+            "overlay HEAD changed during sync; return to the original checkout before recovery"
+        );
         Ok(())
     }
 }
@@ -151,7 +148,7 @@ fn original_state(repo: &Repo, work: WorkingFiles) -> Result<State> {
     let indexed = entries.collect::<Result<_>>()?;
     Ok(State {
         version: 2,
-        checkout: Some(checkout),
+        checkout,
         completed: false,
         unapplied: false,
         manifest,
@@ -609,9 +606,9 @@ fn preview_pending(state: &State, only: &[String]) -> Result<i32> {
 }
 
 pub(crate) fn is_interrupted(repo: &Repo) -> bool {
-    crate::repo::read_json::<serde_json::Value>(&repo.local("sync.json"))
+    crate::repo::read_json::<State>(&repo.local("sync.json"))
         .ok()
-        .is_some_and(|state| state["completed"] == false)
+        .is_some_and(|state| state.version == 2 && !state.completed)
 }
 
 fn apply_plans(

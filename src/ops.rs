@@ -3,6 +3,7 @@ use crate::{
     repo::Repo,
 };
 use anyhow::{Context as _, Result, ensure};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -435,7 +436,7 @@ fn resolve_add_entry(
     }
 }
 
-pub fn add(repo: &Repo, inputs: &[PathBuf], _force: bool, mode: AddMode) -> Result<i32> {
+pub fn add(repo: &Repo, inputs: &[PathBuf], mode: AddMode) -> Result<i32> {
     repo.require_mounted()?;
     let mut paths = BTreeSet::new();
     let gitlinks = repo.gitlinks()?;
@@ -1109,6 +1110,32 @@ fn plan_detach(
     Ok(plans)
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct DetachMarker {
+    pub version: u32,
+    pub complete: bool,
+    pub auto_attach: bool,
+    pub started_unix_secs: u64,
+    pub overlay_head: String,
+    pub paths: Vec<String>,
+    pub restored: Vec<String>,
+}
+
+impl DetachMarker {
+    pub fn read(repo: &Repo) -> Result<Self> {
+        let path = repo.local("detached.json");
+        crate::repo::ensure_not_symlink(&path)?;
+        let marker: Self = crate::repo::read_json(&path)?;
+        ensure!(
+            marker.version == 1,
+            "unsupported detach marker version {}; expected 1",
+            marker.version
+        );
+        Ok(marker)
+    }
+}
+
 pub fn detach(repo: &Repo, force: bool, auto_attach: bool) -> Result<i32> {
     repo.assert_no_sync()?;
     repo.assert_no_pull()?;
@@ -1129,7 +1156,15 @@ pub fn detach(repo: &Repo, force: bool, auto_attach: bool) -> Result<i32> {
         .map(|(path, ..)| path.clone())
         .collect();
     let head = repo.overlay_head()?;
-    let mut marker = serde_json::json!({"version":1,"complete":false,"started_unix_secs":crate::repo::unix_seconds()?,"overlay_head":head,"paths":paths,"restored":[]});
+    let mut marker = DetachMarker {
+        version: 1,
+        complete: false,
+        auto_attach,
+        started_unix_secs: crate::repo::unix_seconds()?,
+        overlay_head: head,
+        paths: paths.clone(),
+        restored: Vec::new(),
+    };
     crate::mutation::run(repo, &journal_paths, || {
         crate::repo::write_json(&repo.local("detached.json"), &marker)?;
         let to_stage: Vec<_> = plans
@@ -1149,9 +1184,8 @@ pub fn detach(repo: &Repo, force: bool, auto_attach: bool) -> Result<i32> {
         }
         repo.skip_many(paths.iter().map(String::as_str), false)?;
         repo.protect(&exclude_bytes(repo, Some(&manifest), false)?)?;
-        marker["restored"] = serde_json::to_value(&paths)?;
-        marker["complete"] = true.into();
-        marker["auto_attach"] = auto_attach.into();
+        marker.restored.clone_from(&paths);
+        marker.complete = true;
         crate::repo::write_json(&repo.local("detached.json"), &marker)
     })?;
     let noun = if plans.len() == 1 { "path" } else { "paths" };

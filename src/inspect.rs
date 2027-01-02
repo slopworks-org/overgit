@@ -264,12 +264,19 @@ fn pull_blocked(repo: &Repo, manifest: &Manifest, base: &Revision) -> Result<Vec
 }
 
 #[derive(Serialize)]
+#[serde(untagged)]
+enum DetachStatus {
+    Marker(ops::DetachMarker),
+    Error { error: String },
+}
+
+#[derive(Serialize)]
 struct StatusReport {
     version: u32,
     base: Revision,
     overlay: Revision,
     detached: bool,
-    detach: Option<Value>,
+    detach: Option<DetachStatus>,
     pull: Option<Value>,
     sync_in_progress: bool,
     sync_pending: Vec<String>,
@@ -306,15 +313,13 @@ fn render_header(
             "overlay detached; run overgit attach when base operations are done",
         )?;
     }
-    if let Some(marker) = &report.detach
-        && !marker.is_null()
-    {
-        let count = marker["restored"].as_array().map_or(0, Vec::len);
+    if let Some(DetachStatus::Marker(marker)) = &report.detach {
+        let count = marker.restored.len();
         let noun = if count == 1 { "path" } else { "paths" };
         writeln!(
             out,
             "detach complete {}  started {}  restored {count} {noun}",
-            marker["complete"], marker["started_unix_secs"],
+            marker.complete, marker.started_unix_secs,
         )?;
     }
     if report.pull.is_some() {
@@ -507,10 +512,12 @@ pub fn status(repo: &Repo, short: bool, all: bool, porcelain: bool) -> Result<i3
         Err(error) => Some(json!({"error":error.to_string()})),
     };
     let detach = if repo.detached() {
-        Some(
-            crate::repo::read_json(&repo.local("detached.json"))
-                .unwrap_or_else(|error| json!({"error":error.to_string()})),
-        )
+        Some(match ops::DetachMarker::read(repo) {
+            Ok(marker) => DetachStatus::Marker(marker),
+            Err(error) => DetachStatus::Error {
+                error: error.to_string(),
+            },
+        })
     } else {
         None
     };

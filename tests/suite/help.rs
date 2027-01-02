@@ -150,7 +150,7 @@ fn help_clarifies_attach_sync_and_base_pull_workflow() -> anyhow::Result<()> {
         "{sync_help}"
     );
 
-    for removed_cmd in ["apply", "restore", "recovery"] {
+    for removed_cmd in ["apply", "inspect", "restore", "recovery"] {
         let removed = Command::new(env!("CARGO_BIN_EXE_overgit"))
             .current_dir(temp.path())
             .arg(removed_cmd)
@@ -159,6 +159,19 @@ fn help_clarifies_attach_sync_and_base_pull_workflow() -> anyhow::Result<()> {
         assert!(
             removed.stderr_text().contains("unrecognized subcommand"),
             "{removed_cmd}: {}",
+            removed.stderr_text()
+        );
+    }
+
+    for removed_args in [["add", "--force", "file"], ["add", "-f", "file"]] {
+        let removed = Command::new(env!("CARGO_BIN_EXE_overgit"))
+            .current_dir(temp.path())
+            .args(removed_args)
+            .output()?;
+        assert_eq!(removed.status.code(), Some(2), "{removed_args:?}");
+        assert!(
+            removed.stderr_text().contains("unexpected argument"),
+            "{removed_args:?}: {}",
             removed.stderr_text()
         );
     }

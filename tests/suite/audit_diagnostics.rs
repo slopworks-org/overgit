@@ -26,27 +26,6 @@ mod tests {
     }
 
     #[test]
-    fn legacy_backups_directory_is_completely_ignored_by_doctor_and_status() {
-        use std::os::unix::fs::symlink;
-        let sandbox = Sandbox::new(&[("f", b"base\n")]).initialized();
-        sandbox.own();
-        let backups = sandbox.root.join(".overgit/local/backups");
-        fs::create_dir_all(backups.join("old-rescue")).unwrap();
-        fs::write(backups.join("old-rescue/content"), b"legacy bytes\n").unwrap();
-        let outside = sandbox.temporary.path().join("outside");
-        fs::create_dir(&outside).unwrap();
-        symlink(&outside, backups.join("linked-entry")).unwrap();
-        let report = sandbox.doctor(0);
-        assert!(report.as_array().unwrap().is_empty(), "{report}");
-        let status = sandbox.run("status --porcelain").json();
-        assert!(status["problems"].as_array().unwrap().is_empty());
-        assert!(status["warnings"].as_array().unwrap().is_empty());
-        let text = String::from_utf8(sandbox.run("status").stdout).unwrap();
-        assert!(!text.contains("recovery-"), "{text}");
-        assert!(!text.contains("backups"), "{text}");
-    }
-
-    #[test]
     fn mixed_status_and_doctor_preserve_modes_flags_and_upstream_diagnostics() {
         use std::os::unix::fs::symlink;
         let sandbox = Sandbox::new(&[("f", b"base\n")]).initialized();
@@ -122,7 +101,7 @@ mod tests {
         );
         assert_eq!(sandbox.doctor(0), serde_json::json!([]));
         sandbox.write("lf", b"unique staged object to remove\n");
-        sandbox.run("add --force lf");
+        sandbox.run("add lf");
         let oid = String::from_utf8(sandbox.overlay("rev-parse :lf")).unwrap();
         let oid = oid.trim();
         fs::remove_file(
@@ -229,7 +208,6 @@ mod tests {
         assert_eq!(manifest["entries"]["f"]["kind"], "override");
         assert_eq!(sandbox.run("list --porcelain").stdout, b"override\tf\0");
         sandbox.assert_file("f", b"ordinary local edit\n");
-        assert!(!sandbox.root.join(".overgit/local/backups").exists());
     }
 
     #[test]
@@ -385,6 +363,5 @@ mod tests {
         sandbox.cli("doctor --fix", 4);
         sandbox.assert_file("f", content);
         assert!(!sandbox.overlay("ls-files --stage -- f").is_empty());
-        assert!(!sandbox.root.join(".overgit/local/backups").exists());
     }
 }

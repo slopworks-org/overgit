@@ -304,15 +304,12 @@ fn hooks(cwd: &Path, args: &mut Vec<OsString>) -> Result<(Hooks, bool)> {
     anyhow::bail!("Git alias chain is too deep; run overgit base with the expanded command")
 }
 fn auto_attach(repo: &Repo) -> Result<bool> {
-    let path = repo.local("detached.json");
-    crate::repo::ensure_not_symlink(&path)?;
-    let marker: serde_json::Value = crate::repo::read_json(&path)?;
-    let complete = marker["complete"] != false;
+    let marker = ops::DetachMarker::read(repo)?;
     ensure!(
-        complete,
+        marker.complete,
         "incomplete detach; run overgit attach to restore saved overlay content"
     );
-    Ok(marker["auto_attach"] == true)
+    Ok(marker.auto_attach)
 }
 fn changed_base_path(repo: &Repo) -> Result<Option<String>> {
     let manifest = repo.manifest()?;
@@ -437,7 +434,7 @@ pub fn run(cwd: &Path, args: &[OsString]) -> Result<i32> {
     let same = git_path(cwd, &args[..i], "--absolute-git-dir")?.as_ref() == Some(&repo.git_dir);
     ensure!(same, "Git directory does not match the base worktree");
     child.env("OVERGIT_SKIP_HOOKS", "1");
-    // Reads can run inside a hook. Older hooks must see the repository lock during writes.
+    // Reads can run inside a hook. Hooks invoked during a base write must see the repository lock.
     let git_status = |child: &mut Command| -> Result<i32> {
         let status = child.status().context("cannot start Git")?;
         Ok(status.code().unwrap_or(128 + status.signal().unwrap_or(0)))

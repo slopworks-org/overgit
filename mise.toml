@@ -14,9 +14,18 @@ run = "cargo nextest run --workspace --locked"
 description = "Run Clippy with warnings denied"
 run = "cargo clippy --workspace --all-targets --locked -- -D warnings"
 
+[tasks.anti-legacy]
+description = "Run automated anti-legacy policy and strict-schema checks"
+run = "cargo nextest run --workspace --locked -E 'test(anti_legacy) | test(cli_has_no_aliases_or_deprecated_help_text)'"
+
 [tasks.check]
 description = "Run the CI and pre-commit checks"
-run = [{ task = "fmt" }, { task = "test" }, { task = "clippy" }]
+run = [
+  { task = "fmt" },
+  { task = "anti-legacy" },
+  { task = "test" },
+  { task = "clippy" },
+]
 
 [tasks.mutants]
 description = "Run full mutation tests locally (pass extra cargo-mutants flags after --)"

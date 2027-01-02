@@ -47,33 +47,28 @@ struct PullState {
     merge_head: Option<String>,
     current_onto: Option<String>,
     current_commit: Option<String>,
-    #[serde(default)]
     rebase_todo: Vec<String>,
-    #[serde(default)]
     force: bool,
-    #[serde(default)]
     materialized: BTreeSet<String>,
     conflicted: Vec<String>,
     merged_tree: String,
     before: BeforeInstall,
 }
 
-#[derive(Clone, Default, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct BeforeInstall {
+    version: u32,
     original_head: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "Deserialize::deserialize")]
     target_head: Option<String>,
     branch: Option<String>,
     manifest: Vec<u8>,
     work: WorkingFiles,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     directories: BTreeMap<String, bool>,
     overlay_index: Vec<u8>,
-    #[serde(default)]
     overlay_shared_indexes: BTreeMap<String, Vec<u8>>,
     base_index: Option<Vec<u8>>,
-    #[serde(default)]
     base_shared_indexes: BTreeMap<String, Vec<u8>>,
     base_entries: Vec<u8>,
 }
@@ -130,17 +125,17 @@ pub(crate) fn pending_before_manifest(repo: &Repo) -> Result<Option<Manifest>> {
 }
 
 pub fn state_summary(repo: &Repo) -> Result<Option<serde_json::Value>> {
-    let install_interrupted = local_safe(repo, INSTALL_JOURNAL)?.exists();
+    let install_journal = read_install_journal(repo)?;
     if let Some(state) = read_state(repo)? {
         return Ok(Some(serde_json::json!({
             "operation": state.operation,
             "original_head": state.original_head,
             "started_at_unix": state.started_at_unix,
             "conflicted": state.conflicted,
-            "install_interrupted": install_interrupted,
+            "install_interrupted": install_journal.is_some(),
         })));
     }
-    if let Some(journal) = read_install_journal(repo)? {
+    if let Some(journal) = install_journal {
         return Ok(Some(serde_json::json!({
             "operation": "install",
             "original_head": journal.original_head,
@@ -249,11 +244,6 @@ fn parse_extra_args(opts: &mut Options, raw_args: &[String]) -> Result<Vec<Strin
             "--" => {
                 after_sep = true;
                 fetch_args.push(arg.clone());
-            }
-            "--status" | "--git" => {
-                bail!(
-                    "unsupported option {arg}; edit conflicted files directly in the working tree and use overgit status, overgit pull --continue, or overgit pull --abort"
-                );
             }
             "--continue" => opts.cont = true,
             "--abort" => opts.abort = true,
@@ -1813,6 +1803,11 @@ fn recover_install(repo: &Repo) -> Result<InstallRecovery> {
 
 impl BeforeInstall {
     fn validate(&self, repo: &Repo) -> Result<()> {
+        ensure!(
+            self.version == 1,
+            "unsupported pull install journal version {}; expected 1",
+            self.version
+        );
         Manifest::parse(&self.manifest)?;
         repo.with_layout(self.work.keys()).validate_work(&self.work)
     }
@@ -1826,13 +1821,18 @@ impl BeforeInstall {
     ) -> Result<Self> {
         let index = repo.index_path(true)?;
         let mut before = Self {
+            version: 1,
             original_head,
             target_head,
             branch,
             manifest: fs::read(repo.root.join(MANIFEST))?,
+            work: WorkingFiles::new(),
+            directories: BTreeMap::new(),
             overlay_index: fs::read(&index)?,
             overlay_shared_indexes: shared_indexes(&index, |path| Ok(Some(fs::read(path)?)))?,
-            ..Self::default()
+            base_index: None,
+            base_shared_indexes: BTreeMap::new(),
+            base_entries: Vec::new(),
         };
         before.snapshot_base(repo, paths, force)?;
         Ok(before)

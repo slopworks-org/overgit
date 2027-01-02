@@ -42,7 +42,7 @@ Everyday commands:
 
 Inspection & plumbing:
   list      List paths and rules owned by the overlay
-  which     Report ownership; exit 1 if any path is outside the overlay [aliases: inspect]
+  which     Report ownership; exit 1 if any path is outside the overlay
   diff      Show an overlay diff using Git options
   log       Show overlay history using Git options
   fetch     Fetch the overlay using Git options
@@ -150,7 +150,6 @@ commands! {
         inspect::status(repo, short, all, porcelain)
     };
     Add("Own files or recursive directories and stage their content\n\nCalling add on an already-owned path restages current working content\nidempotently. Base-tracked files default to override (three-way merged on sync),\nand untracked files become additions.\n\nAdding over a whiteout, inside an opaque directory, or matching a delete pattern\nrecords replace (ours-only, ignoring upstream changes on sync). Pass --replace\nor --override to choose or switch ownership mode explicitly.") {
-        force: bool [short, long] "Accepted for compatibility (add is idempotent by default)",
         replace: bool [long, conflicts_with = "override_mode"] "Own base-tracked files as full replacements that ignore upstream changes on sync",
         override_mode: bool [long = "override"] "Own base-tracked files as overrides that three-way merge upstream changes on sync",
         quiet: bool [short, long] "Suppress progress output",
@@ -164,7 +163,7 @@ commands! {
         } else {
             ops::AddMode::Auto
         };
-        ops::add(repo, &paths, force, mode)
+        ops::add(repo, &paths, mode)
     };
     Rm("Hide base files, make directories opaque, add pattern masks, or remove additions\n\nA base file becomes a whiteout. Removing a directory makes it opaque. --pattern\nrecords a gitignore-style glob rule (e.g. SPEC.md or docs/**). Refuses to delete\nuncommitted working changes unless --force is given.\n\nExamples:\n  overgit rm .agents && overgit add .agents\n  overgit rm --pattern SPEC.md\n  overgit untrack .agents") {
         force: bool [short, long] "Remove uncommitted changes or directory obstructions directly",
@@ -290,7 +289,7 @@ commands! {
         inspect::list(repo, kind.as_deref(), porcelain)
     };
     /// Report ownership; exit 1 if any path is outside the overlay
-    #[command(hide = true, visible_alias = "inspect")]
+    #[command(hide = true)]
     Which {
         porcelain: bool [long] "Emit tab-separated, NUL-terminated records with the path last",
         quiet: bool [short, long] "Suppress output",
@@ -457,7 +456,57 @@ impl Access {
 #[cfg(test)]
 mod help_tests {
     use super::{Cli, Command};
-    use clap::Parser as _;
+    use clap::{CommandFactory as _, Parser as _};
+
+    fn check_command_surface(cmd: &clap::Command, path: &str) {
+        let aliases: Vec<_> = cmd.get_all_aliases().collect();
+        assert!(
+            aliases.is_empty(),
+            "command {path:?} must not define aliases: {aliases:?}"
+        );
+        for arg in cmd.get_arguments() {
+            let long_aliases: Vec<_> = arg.get_all_aliases().into_iter().flatten().collect();
+            assert!(
+                long_aliases.is_empty(),
+                "arg {:?} on {path:?} must not define aliases: {long_aliases:?}",
+                arg.get_id()
+            );
+            let short_aliases: Vec<_> = arg.get_all_short_aliases().into_iter().flatten().collect();
+            assert!(
+                short_aliases.is_empty(),
+                "arg {:?} on {path:?} must not define short aliases: {short_aliases:?}",
+                arg.get_id()
+            );
+        }
+        for rendered in [
+            cmd.clone().render_help().to_string(),
+            cmd.clone().render_long_help().to_string(),
+        ] {
+            let lower = rendered.to_ascii_lowercase();
+            for forbidden in [
+                "compatibility",
+                "deprecated",
+                "legacy",
+                "[aliases:",
+                "[alias:",
+            ] {
+                assert!(
+                    !lower.contains(forbidden),
+                    "help text for {path:?} must not mention {forbidden:?}:\n{rendered}"
+                );
+            }
+        }
+        for sub in cmd.get_subcommands() {
+            let sub_path = format!("{path} {}", sub.get_name());
+            check_command_surface(sub, &sub_path);
+        }
+    }
+
+    #[test]
+    fn cli_has_no_aliases_or_deprecated_help_text() {
+        let root = Cli::command();
+        check_command_surface(&root, "overgit");
+    }
 
     #[test]
     fn git_arguments_keep_their_help_and_option_meanings() -> anyhow::Result<()> {

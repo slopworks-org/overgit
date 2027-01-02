@@ -376,7 +376,6 @@ mod tests {
             sandbox.overlay("show :.overgit/manifest.json"),
             valid_manifest
         );
-        assert!(!sandbox.root.join(".overgit/local/backups").exists());
     }
 
     #[test]

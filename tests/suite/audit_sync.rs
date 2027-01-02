@@ -58,7 +58,6 @@ mod tests {
         sandbox.run("sync --abort");
         assert_eq!(fs::read(&path).unwrap(), original);
         assert!(!sandbox.root.join(".overgit/local/sync.json").exists());
-        assert!(!sandbox.root.join(".overgit/local/backups").exists());
     }
 
     #[test]
@@ -83,7 +82,6 @@ mod tests {
             }
             sandbox.cli("sync", 3);
             sandbox.run("resolve --drop x");
-            assert!(!sandbox.root.join(".overgit/local/backups").exists());
             sandbox.assert_file("x", b"upstream addition\n");
         }
     }
@@ -253,7 +251,6 @@ mod tests {
         fs::remove_file(sandbox.root.join("f")).unwrap();
         fs::remove_file(sandbox.root.join("fresh")).unwrap();
         sandbox.run("sync --abort");
-        assert!(!sandbox.root.join(".overgit/local/backups").exists());
         assert_eq!(sandbox.overlay("show :f"), b"private overlay\n");
     }
 
@@ -362,11 +359,9 @@ esac"#,
     fn sync_conflict_markers_never_create_backups() {
         let sandbox = Sandbox::new(&[("f", b"fork\n")]).initialized();
         sandbox.conflict();
-        assert!(!sandbox.root.join(".overgit/local/backups").exists());
         sandbox.cli("sync", 3);
         let markers = fs::read_to_string(sandbox.root.join("f")).unwrap();
         assert!(markers.contains("<<<<<<<"));
-        assert!(!sandbox.root.join(".overgit/local/backups").exists());
 
         let edited = Sandbox::new(&[("f", b"fork\n")]).initialized();
         edited.conflict();
@@ -375,6 +370,5 @@ esac"#,
         let markers = fs::read_to_string(edited.root.join("f")).unwrap();
         assert!(markers.contains("<<<<<<<"));
         assert!(markers.contains("unstaged edit"));
-        assert!(!edited.root.join(".overgit/local/backups").exists());
     }
 }

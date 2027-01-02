@@ -473,7 +473,6 @@ fn data_safety_detach_restore_clone_and_manifest_validation() {
     );
     let flags = String::from_utf8(sandbox.git("ls-files -v -- rep.txt")).unwrap();
     assert!(!flags.starts_with('S'), "{flags}");
-    assert!(!sandbox.root.join(".overgit/local/backups").exists());
 
     // Clone into a second checkout and verify replace entry.
     let other = sandbox.clone_overlay(&remote);
@@ -664,7 +663,6 @@ fn upstream_deleted_replace_supports_untrack_force_before_sync() {
             .unwrap()
             .contains_key("res.txt")
     );
-    assert!(!res_sb.root.join(".overgit/local/backups").exists());
     res_sb.clean_base();
     res_sb.run("doctor");
     res_sb.run("sync");

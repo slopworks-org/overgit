@@ -16,8 +16,7 @@ use std::{
 struct Before {
     version: u32,
     head: Option<String>,
-    #[serde(default)]
-    head_ref: Option<String>,
+    head_ref: String,
     index: Option<Snapshot>,
     shared_indexes: BTreeMap<String, Snapshot>,
     indexed: BTreeMap<String, Snapshot>,
@@ -25,7 +24,6 @@ struct Before {
     exclude: Option<Snapshot>,
     detached: Option<Snapshot>,
     work: WorkingFiles,
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     directories: BTreeMap<String, bool>,
     flags: BTreeMap<String, Option<u8>>,
 }
@@ -77,7 +75,7 @@ fn capture_generation(repo: &Repo, paths: &[String], index: &Path) -> Result<Bef
     Ok(Before {
         version: 1,
         head: repo.head(true)?,
-        head_ref: Some(repo.overlay_head_ref()?),
+        head_ref: repo.overlay_head_ref()?,
         index: raw_index,
         shared_indexes,
         indexed,
@@ -135,8 +133,7 @@ pub fn recover(repo: &Repo) -> Result<()> {
     let repo = &repo.with_layout(state.work.keys().chain(original_files.keys()));
     ensure!(state.version == 1, "unsupported mutation recovery version");
     ensure!(
-        repo.head(true)? == state.head
-            && (state.head_ref.is_none() || Some(repo.overlay_head_ref()?) == state.head_ref),
+        repo.head(true)? == state.head && repo.overlay_head_ref()? == state.head_ref,
         "overlay HEAD changed after the interrupted operation; preserve mutation.json and restore it manually"
     );
     repo.validate_work(&state.work)?;
@@ -225,22 +222,7 @@ pub(crate) fn recover_work(
     let mut leaves: Vec<_> = work.iter().collect();
     leaves.sort_by_key(|(path, value)| (value.is_some(), !Path::new(path).ends_with(".gitignore")));
     for (path, value) in leaves {
-        let current = match repo.work(path) {
-            // Older recovery restores could journal an absent path whose invalid
-            // filename was masked by a missing parent. There are no original bytes
-            // to restore there. Keep any created directories rather than deleting
-            // unjournaled content, and finish recovering the remaining state.
-            Err(error)
-                if value.is_none()
-                    && error.downcast_ref::<std::io::Error>().is_some_and(|error| {
-                        error.kind() == std::io::ErrorKind::InvalidFilename
-                    }) =>
-            {
-                continue;
-            }
-            other => other?,
-        };
-        if current != *value {
+        if repo.work(path)? != *value {
             repo.restore_rollback_leaf(path, value.as_ref())?;
         }
     }
@@ -465,34 +447,6 @@ mod tests {
         ]);
         assert!(recover_work(&repo, &work, &BTreeMap::new()).is_err());
         assert_eq!(fs::read(repo.root.join("z/.gitignore"))?, b"ignored\n");
-        Ok(())
-    }
-
-    #[test]
-    fn recover_work_skips_only_absent_invalid_filename_errors() -> Result<()> {
-        let (_dir, repo) = test_repo()?;
-        let long_name = "a".repeat(300);
-
-        // Absent legacy entry with InvalidFilename is skipped while valid entries recover.
-        let absent_long = BTreeMap::from([
-            (long_name.clone(), None),
-            (
-                "ok".to_owned(),
-                Some(Snapshot::regular(b"restored\n".to_vec())),
-            ),
-        ]);
-        recover_work(&repo, &absent_long, &BTreeMap::new())?;
-        assert_eq!(fs::read(repo.root.join("ok"))?, b"restored\n");
-
-        // Present entry with InvalidFilename must fail rather than being skipped.
-        let present_long =
-            BTreeMap::from([(long_name, Some(Snapshot::regular(b"must-fail\n".to_vec())))]);
-        assert!(recover_work(&repo, &present_long, &BTreeMap::new()).is_err());
-
-        // Absent entry with a non-InvalidFilename error must also fail.
-        fs::write(repo.root.join("blocker"), b"file\n")?;
-        let blocked_absent = BTreeMap::from([("blocker/child".to_owned(), None)]);
-        assert!(recover_work(&repo, &blocked_absent, &BTreeMap::new()).is_err());
         Ok(())
     }
 

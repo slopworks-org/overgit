@@ -65,7 +65,6 @@ mod tests {
         repo.write(path, b"original");
         repo.run("doctor --fix");
         repo.assert_paths(&[], &[path]);
-        assert!(!repo.root.join(".overgit/local/backups").exists());
         repo.run("doctor");
         assert_eq!(repo.git("status --porcelain -uall"), b"?? rules/local\n");
 
@@ -100,7 +99,6 @@ mod tests {
         repo.assert_file("rules/nested/SPEC.md", b"second");
         repo.assert_file(staged, b"staged base bytes");
         repo.assert_file("rules/local", b"untracked");
-        assert!(!repo.root.join(".overgit/local/backups").exists());
     }
 
     #[test]
@@ -371,7 +369,6 @@ mod tests {
         sandbox.upstream(&[("collide/SPEC.md", Some(b"upstream\n"))]);
         sandbox.run("untrack --keep-file collide/SPEC.md");
         assert!(!root.join("collide/SPEC.md").exists());
-        assert!(!root.join(".overgit/local/backups").exists());
         sandbox.clean_base();
     }
 

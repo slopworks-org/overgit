@@ -47,7 +47,7 @@ mod tests {
     }
 
     #[test]
-    fn removal_refuses_pending_pull_and_ignores_legacy_backups() {
+    fn removal_refuses_pending_pull() {
         let pair = Pair::new();
         let child = pair.temporary.path().join("child");
         cli(
@@ -72,14 +72,6 @@ mod tests {
         cli(&pair.destination, &remove, 1);
         assert!(child.exists());
         cli(&child, "pull --abort", 0);
-        assert!(!child.join(".overgit/local/backups").exists());
-        // Legacy backups directories never block worktree removal.
-        fs::create_dir_all(child.join(".overgit/local/backups/old")).unwrap();
-        fs::write(
-            child.join(".overgit/local/backups/old/content"),
-            b"legacy\n",
-        )
-        .unwrap();
         cli(&pair.destination, &remove, 0);
         assert!(!child.exists());
     }
@@ -291,7 +283,7 @@ mod tests {
             );
         };
 
-        // 1. Legacy post-checkout hook unsetting OVERGIT_SKIP_HOOKS during `overgit base checkout`.
+        // 1. Post-checkout hook unsetting OVERGIT_SKIP_HOOKS during `overgit base checkout`.
         let post_checkout = sandbox.root.join(".git/hooks/post-checkout");
         write(
             &sandbox.root,

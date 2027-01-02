@@ -305,35 +305,6 @@ fn failed_base_command_never_emits_sync_hint() {
 }
 
 #[test]
-fn doctor_fix_upgrades_managed_hook_with_removed_apply_command() {
-    let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
-    let exe = support::OVERGIT;
-    let outdated_hook = format!(
-        "#!/bin/sh\n# BEGIN overgit managed hook\n(\n  if [ \"${{OVERGIT_SKIP_HOOKS:-}}\" != 1 ] && overgit_hook_root=$(git rev-parse --show-toplevel 2>/dev/null && printf .); then\n    overgit_hook_root=${{overgit_hook_root%.}}\n    overgit_hook_root=${{overgit_hook_root%?}}\n    if [ -n \"$overgit_hook_root\" ] && {{ [ -e \"$overgit_hook_root/.overgit/gitdir\" ] || [ -e \"$overgit_hook_root/.overgit/.git\" ]; }}; then\n      '{exe}' -C \"$overgit_hook_root\" apply >/dev/null\n    fi\n  fi\n) </dev/null || true\n# END overgit managed hook\necho user-body\n"
-    );
-    sandbox.write(".git/hooks/post-checkout", outdated_hook.as_bytes());
-    sandbox.chmod(".git/hooks/post-checkout", 0o755);
-
-    let before = sandbox.cli("doctor --porcelain", 4).json();
-    assert!(
-        before
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|item| { item["code"] == "stale-managed-hooks" && item["fixable"] == true }),
-        "{before}"
-    );
-
-    let after = sandbox.run("doctor --fix --porcelain").json();
-    assert!(after.as_array().unwrap().is_empty(), "{after}");
-
-    let refreshed = std::fs::read_to_string(sandbox.root.join(".git/hooks/post-checkout")).unwrap();
-    assert!(refreshed.contains("attach >/dev/null"), "{refreshed}");
-    assert!(!refreshed.contains("apply >/dev/null"), "{refreshed}");
-    assert!(refreshed.contains("echo user-body"), "{refreshed}");
-}
-
-#[test]
 fn untrack_idempotent_add_post_subcommand_quiet_and_removed_sync_continue() {
     let sandbox = Sandbox::new(&[("config.txt", b"base\n")]).initialized();
 
@@ -370,7 +341,6 @@ fn untrack_idempotent_add_post_subcommand_quiet_and_removed_sync_continue() {
         untracked.stdout_text()
     );
     sandbox.assert_file("config.txt", b"base\n");
-    assert!(!sandbox.root.join(".overgit/local/backups").exists());
 
     // `overgit sync --continue` is removed and exits 2.
     cli_code(&sandbox.root, "sync --continue", 2);
@@ -440,10 +410,9 @@ fn sync_force_overwrites_dirty_masked_file_without_backups() {
     );
     sandbox.assert_file("rules/new.txt", b"dirty local edit\n");
 
-    // With --force, sync hides it directly with zero backups.
+    // With --force, sync hides it directly.
     sandbox.run("sync --force");
     assert!(!sandbox.root.join("rules/new.txt").exists());
-    assert!(!sandbox.root.join(".overgit/local/backups").exists());
 }
 
 #[test]

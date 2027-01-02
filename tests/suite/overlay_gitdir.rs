@@ -114,28 +114,20 @@ mod tests {
     }
 
     #[test]
-    fn doctor_fix_refreshes_stale_hooks_and_updates_excludes() {
+    fn doctor_fix_repairs_overlay_excludes_and_installed_hooks_only_check_gitdir() {
         let sandbox = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
         sandbox.commit_file("owned.txt", b"overlay\n", "own");
         fs::write(
             sandbox.root.join(".overgit/gitdir/info/exclude"),
-            b"/.git\n/.overgit/.git/\n/.overgit/local/\n",
+            b"/.git\n/.overgit/local/\n",
         )
         .unwrap();
-
-        // Install a stale managed hook only on post-checkout; leave post-merge/post-rewrite absent.
-        let exe = crate::support::OVERGIT;
-        let stale_hook = format!(
-            "#!/bin/sh\n# BEGIN overgit managed hook\n(\n  if [ \"${{OVERGIT_SKIP_HOOKS:-}}\" != 1 ] && overgit_hook_root=$(git rev-parse --show-toplevel 2>/dev/null && printf .); then\n    overgit_hook_root=${{overgit_hook_root%.}}\n    overgit_hook_root=${{overgit_hook_root%?}}\n    if [ -n \"$overgit_hook_root\" ] && [ -e \"$overgit_hook_root/.overgit/.git\" ]; then\n      '{exe}' -C \"$overgit_hook_root\" apply >/dev/null\n    fi\n  fi\n) </dev/null || true\n# END overgit managed hook\necho user-body\n"
-        );
-        sandbox.write(".git/hooks/post-checkout", stale_hook.as_bytes());
-        sandbox.chmod(".git/hooks/post-checkout", 0o755);
 
         let before = sandbox.cli("doctor --porcelain", 4).json();
         assert!(
             row(
                 &before,
-                &serde_json::json!({"code": "stale-managed-hooks", "fixable": true})
+                &serde_json::json!({"code": "overlay-exclude-drift", "fixable": true})
             )
             .is_some()
         );
@@ -143,23 +135,19 @@ mod tests {
         let fix_out = sandbox.run("doctor --fix --porcelain").json();
         assert!(fix_out.as_array().unwrap().is_empty());
 
-        assert!(sandbox.root.join(".overgit/gitdir").is_dir());
-        assert!(!sandbox.root.join(".git/hooks/post-merge").exists());
-        assert!(!sandbox.root.join(".git/hooks/post-rewrite").exists());
-
-        let refreshed_hook =
-            fs::read_to_string(sandbox.root.join(".git/hooks/post-checkout")).unwrap();
-        assert!(refreshed_hook.contains(".overgit/gitdir"));
-        assert!(refreshed_hook.contains("attach >/dev/null"));
-        assert!(!refreshed_hook.contains("apply >/dev/null"));
-        assert!(refreshed_hook.contains("echo user-body"));
-
         let exclude =
             fs::read_to_string(sandbox.root.join(".overgit/gitdir/info/exclude")).unwrap();
         assert!(exclude.contains("/.overgit/gitdir\n"));
+        assert!(!exclude.contains("/.overgit/.git"));
+
+        sandbox.run("hooks install");
+        let hook = fs::read_to_string(sandbox.root.join(".git/hooks/post-checkout")).unwrap();
+        assert!(hook.contains(".overgit/gitdir"), "{hook}");
+        assert!(hook.contains("attach >/dev/null"), "{hook}");
+        assert!(!hook.contains(".overgit/.git"), "{hook}");
 
         fs::remove_file(sandbox.root.join("owned.txt")).unwrap();
-        git_ok(&sandbox.root, "checkout -b after-refresh");
+        git_ok(&sandbox.root, "checkout -b after-hook");
         sandbox.assert_file("owned.txt", b"overlay\n");
     }
 
@@ -354,11 +342,9 @@ mod tests {
                 .output()
                 .unwrap();
             hook_out.assert_success();
-            assert!(
-                hook_out.stderr_text().contains("overgit doctor"),
-                "{}",
-                hook_out.stderr_text()
-            );
+            assert!(!ext_wt.join(".overgit/manifest.json").exists());
+            assert!(ext_wt.join(".overgit/.git").is_file());
+            assert_eq!(fs::read(&sentinel).unwrap(), b"preserve me\n");
         }
     }
 
@@ -466,7 +452,7 @@ mod tests {
     }
 
     #[test]
-    fn base_stash_refuses_all_without_legacy_dot_git_but_allows_untracked() {
+    fn base_stash_refuses_all_and_allows_untracked() {
         let sandbox =
             Sandbox::new(&[("base.txt", b"base\n"), (".gitignore", b"*.tmp\n")]).initialized();
         sandbox.commit_file("owned.txt", b"overlay\n", "own");

@@ -52,8 +52,8 @@ mod tests {
             "replace"
         );
         assert_eq!(manifest(root)["entries"][".agents/new/tool"]["kind"], "add");
-        let inspect = sandbox.run("inspect --porcelain .agents .agents/old .agents/config");
-        assert_eq!(inspect.stdout, b"overlay\topaque\t.agents\0overlay\topaque\t.agents/old\0overlay\treplace\t.agents/config\0");
+        let which = sandbox.run("which --porcelain .agents .agents/old .agents/config");
+        assert_eq!(which.stdout, b"overlay\topaque\t.agents\0overlay\topaque\t.agents/old\0overlay\treplace\t.agents/config\0");
         let status = sandbox.run("status --porcelain").json();
         assert_eq!(status["opaque"], serde_json::json!([".agents"]));
         sandbox.run("commit -m 'replace agents'");
@@ -337,7 +337,6 @@ mod tests {
         sandbox.assert_file("config", b"uncommitted unique bytes\n");
         sandbox.run("untrack --force config");
         sandbox.assert_file("config", b"base\n");
-        assert!(!sandbox.root.join(".overgit/local/backups").exists());
         sandbox.clean_base();
     }
 
@@ -387,13 +386,11 @@ mod tests {
         sandbox.cli("attach --dry-run", 4);
         sandbox.assert_file("config", b"unexpected local bytes\n");
         assert!(!sandbox.root.join("added").exists());
-        assert!(!sandbox.root.join(".overgit/local/backups").exists());
         sandbox.cli("attach", 1);
         sandbox.assert_file("config", b"unexpected local bytes\n");
         sandbox.run("attach --force");
         sandbox.assert_file("config", b"owned\n");
         sandbox.assert_file("added", b"added bytes\n");
-        assert!(!sandbox.root.join(".overgit/local/backups").exists());
         sandbox.cli("attach --dry-run", 0);
         sandbox.clean_base();
     }
@@ -662,7 +659,6 @@ mod tests {
             1,
         );
         assert_file(&other, "config", b"existing uncommitted bytes\n");
-        assert!(!other.join(".overgit/local/backups").exists());
         // Once base file is clean, clone/attach installs overlay without requiring --force.
         write(&other, "config", b"base\n");
         cli_code(
@@ -674,7 +670,6 @@ mod tests {
             0,
         );
         assert_file(&other, "config", b"mine\n");
-        assert!(!other.join(".overgit/local/backups").exists());
     }
 
     #[test]
@@ -929,7 +924,6 @@ mod tests {
         sandbox.assert_file("owned/nested/valuable", b"directory data\n");
         sandbox.run("attach --force");
         sandbox.assert_file("owned", b"overlay content\n");
-        assert!(!sandbox.root.join(".overgit/local/backups").exists());
     }
 
     #[test]

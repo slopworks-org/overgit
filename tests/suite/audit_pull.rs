@@ -72,11 +72,10 @@ mod tests {
         assert_file(&pair.destination, "f", b"resolved both versions\n");
         assert!(!pair.destination.join(".overgit/local/pull.json").exists());
         assert!(git(&pair.destination, &["status", "--porcelain"]).is_empty());
-        assert!(!pair.destination.join(".overgit/local/backups").exists());
     }
 
     #[test]
-    fn pull_abort_restores_pre_pull_state_without_backups() {
+    fn pull_abort_restores_pre_pull_state() {
         let pair = Pair::new();
         pair.diverge();
         let head = pair.head();
@@ -89,7 +88,6 @@ mod tests {
         assert_eq!(pair.index(), index);
         assert_file(&pair.destination, "f", b"local overlay\n");
         assert!(!pair.destination.join(".overgit/local/pull.json").exists());
-        assert!(!pair.destination.join(".overgit/local/backups").exists());
         assert!(git(&pair.destination, &["status", "--porcelain"]).is_empty());
     }
 
@@ -130,15 +128,26 @@ mod tests {
     }
 
     #[test]
-    fn pull_rejects_removed_status_and_git_flags_and_branch_drift() {
+    fn pull_rejects_unknown_fetch_flags_and_branch_drift() {
         let pair = Pair::new();
         pair.diverge();
-        cli(&pair.destination, "pull --status", 1);
-        cli(&pair.destination, "pull --git status", 1);
+        let head = pair.head();
+        let index = pair.index();
+        let staged = cli(&pair.destination, "git ls-files --stage -z", 0).stdout;
+        for invalid in ["pull --status", "pull --git status"] {
+            let rejected = cli(&pair.destination, invalid, 1);
+            assert!(
+                rejected.stderr_text().contains("unknown option"),
+                "{invalid}: {}",
+                rejected.stderr_text()
+            );
+            assert_eq!(pair.head(), head);
+            assert_eq!(pair.index(), index);
+            assert_file(&pair.destination, "f", b"local overlay\n");
+            assert!(!pair.destination.join(".overgit/local/pull.json").exists());
+        }
         cli(&pair.destination, "pull --ff-only", 1);
 
-        let head = pair.head();
-        let staged = cli(&pair.destination, "git ls-files --stage -z", 0).stdout;
         cli(&pair.destination, "pull --no-rebase", 3);
         fs::write(pair.destination.join("f"), b"resolved\n").unwrap();
         cli(&pair.destination, "git checkout -b other", 0);

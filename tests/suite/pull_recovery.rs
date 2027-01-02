@@ -58,7 +58,6 @@ case "$*" in *"read-tree "*) "$REAL_GIT" "$@" || exit $?; kill -KILL "$PPID"; ex
             git(&pair.destination, &["ls-files", "-v", "unrelated"]),
             b"s unrelated\n"
         );
-        assert!(!pair.destination.join(".overgit/local/backups").exists());
         assert!(
             fs::read_to_string(exclude)
                 .unwrap()

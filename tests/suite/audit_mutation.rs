@@ -93,7 +93,6 @@ esac"#,
         fs::write(&path, original).unwrap();
         sandbox.own_file("new", b"new\n");
         assert!(!sandbox.root.join(".overgit/local/mutation.json").exists());
-        assert!(!sandbox.root.join(".overgit/local/backups").exists());
     }
 
     #[test]
@@ -107,7 +106,6 @@ esac"#,
         sandbox.run("doctor --fix");
         sandbox.assert_file("private", b"original unstaged bytes\n");
         assert!(!sandbox.root.join(".overgit/local/mutation.json").exists());
-        assert!(!sandbox.root.join(".overgit/local/backups").exists());
     }
 
     #[test]

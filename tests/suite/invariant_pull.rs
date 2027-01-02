@@ -120,5 +120,4 @@ fn pull_refuses_dirty_uncommitted_base_file_unless_forced() {
     // With --force, pull overwrites directly with zero backups.
     cli_code(&pair.destination, "pull --ff-only --force", 0);
     support::assert_file(&pair.destination, "unrelated", b"overlay override\n");
-    assert!(!pair.destination.join(".overgit/local/backups").exists());
 }

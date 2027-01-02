@@ -386,7 +386,6 @@ fn apply_repairs_and_rescues_after_a_clean_prefix() {
         for i in 17..20 {
             repo.assert_file(&format!("owned/f{i:02}"), format!("saved {i}\n").as_bytes());
         }
-        assert!(!repo.root.join(".overgit/local/backups").exists());
         let state = snapshot(&repo);
         let observed = (
             out,
@@ -418,7 +417,6 @@ case " $* " in *" worktree list --porcelain -z "*) printf late > owned/f19 ;; es
     assert!(out.stdout.is_empty() && out.stderr.is_empty());
     assert_eq!(repo.metadata(), before);
     repo.assert_file("owned/f19", b"late");
-    assert!(!repo.root.join(".overgit/local/backups").exists());
 }
 
 #[test]
@@ -445,7 +443,6 @@ esac
     );
     assert!(String::from_utf8_lossy(&out.stderr).contains("config"));
     repo.assert_file("owned/f19", b"dirty");
-    assert!(!repo.root.join(".overgit/local/backups").exists());
 }
 
 #[test]
@@ -519,5 +516,4 @@ esac
     assert!(marker.exists());
     assert!(String::from_utf8_lossy(&out.stderr).contains("missing overlay content"));
     repo.assert_file("owned/f19", b"saved 19\n");
-    assert!(!repo.root.join(".overgit/local/backups").exists());
 }

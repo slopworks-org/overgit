@@ -69,7 +69,6 @@ esac"#,
     repo.git("reset -- p");
     replay_while_native_git_stages(&repo, &["doctor", "--fix"], "p");
     repo.assert_file("p", b"before interrupted add");
-    assert!(!repo.root.join(".overgit/local/backups").exists());
 }
 
 #[test]
@@ -89,7 +88,6 @@ fn aborting_sync_checks_new_base_membership_before_restoring_private_work() {
     repo.git("reset HEAD -- extra");
     replay_while_native_git_stages(&repo, &["sync", "--abort"], "extra");
     repo.assert_file("extra", b"private");
-    assert!(!repo.root.join(".overgit/local/backups").exists());
 }
 
 #[test]
@@ -98,7 +96,7 @@ fn restaging_an_addition_preserves_its_absent_fork_until_resolution() {
     repo.commit_file("note", b"private\n", "add");
     repo.upstream(&[("note", Some(b"now tracked\n"))]);
     repo.write("note", b"revised private\n");
-    repo.run("add --force note");
+    repo.run("add note");
     assert_eq!(manifest(&repo.root)["entries"]["note"]["kind"], "add");
     repo.cli("sync", 3);
     assert_eq!(
@@ -294,7 +292,6 @@ case " $* " in *" worktree list --porcelain -z "*) printf late > note ;; esac"#,
         1,
     );
     repo.assert_file("note", b"late");
-    assert!(!repo.root.join(".overgit/local/backups").exists());
     repo.run("attach --force");
     repo.assert_file("note", b"saved");
 }

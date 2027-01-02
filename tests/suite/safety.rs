@@ -64,13 +64,12 @@ mod tests {
                 sandbox.run(format!("{command} --force").as_str());
             }
             assert!(!sandbox.root.join("secret").exists());
-            assert!(!sandbox.root.join(".overgit/local/backups").exists());
             assert!(sandbox.run("list --porcelain").stdout.is_empty());
         }
     }
 
     #[test]
-    fn taking_upstream_overwrites_without_backups_and_keeps_base_clean() {
+    fn taking_upstream_overwrites_and_keeps_base_clean() {
         let sandbox = Sandbox::new(&[("victim", b"pristine base\n")])
             .without_transports()
             .initialized();
@@ -83,7 +82,6 @@ mod tests {
         sandbox.cli("sync", 3);
         sandbox.write("victim", b"upstream\n");
         sandbox.run("resolve --take-upstream victim");
-        assert!(!sandbox.root.join(".overgit/local/backups").exists());
         sandbox.assert_file("victim", b"upstream\n");
         assert!(
             sandbox

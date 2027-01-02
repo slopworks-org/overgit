@@ -159,9 +159,6 @@ diagnostics! {
     STAGED_MASKED_FILE: WARNING, "base-index-divergence",
         "",
         "commit or unstage the base changes before repairing the mask";
-    STALE_MANAGED_HOOKS: REPAIR, "stale-managed-hooks",
-        "installed managed base hooks are outdated and reference legacy .overgit/.git or removed apply",
-        FIX;
     SYNC_IN_PROGRESS: INFO, "sync-in-progress",
         "",
         "inspect with overgit sync --dry-run or overgit sync --inspect PATH; resolve with overgit resolve, or run overgit sync --abort";

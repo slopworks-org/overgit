@@ -639,12 +639,11 @@ fn a_manual_detach_survives_a_base_pull_and_hooks() {
     own(&sandbox);
     sandbox.run("hooks install");
     sandbox.run("detach");
-    // Manual markers written by previous releases have no ownership field.
-    let mut legacy: serde_json::Value =
-        serde_json::from_slice(&fs::read(marker(&sandbox)).unwrap()).unwrap();
-    legacy.as_object_mut().unwrap().remove("auto_attach");
-    let original = serde_json::to_vec(&legacy).unwrap();
-    fs::write(marker(&sandbox), &original).unwrap();
+    let original = fs::read(marker(&sandbox)).unwrap();
+    let parsed: serde_json::Value = serde_json::from_slice(&original).unwrap();
+    assert_eq!(parsed["version"], 1);
+    assert_eq!(parsed["complete"], true);
+    assert_eq!(parsed["auto_attach"], false);
     write(&writer, "owned", b"upstream\n");
     commit(&writer, "change owned");
     sandbox.run("base pull");
@@ -653,6 +652,65 @@ fn a_manual_detach_survives_a_base_pull_and_hooks() {
     assert_eq!(fs::read(marker(&sandbox)).unwrap(), original);
     sandbox.run("attach");
     assert_file(&sandbox.root, "owned", b"overlay\n");
+}
+
+#[test]
+fn malformed_detach_marker_is_rejected_without_mutating_working_tree() {
+    let sandbox = Sandbox::new(&[("owned", b"base\n")]);
+    let writer = upstream(&sandbox);
+    own(&sandbox);
+    sandbox.run("detach");
+    write(&writer, "owned", b"upstream\n");
+    commit(&writer, "change owned");
+
+    let valid: serde_json::Value =
+        serde_json::from_slice(&fs::read(marker(&sandbox)).unwrap()).unwrap();
+    let cases = [
+        ("missing auto_attach", {
+            let mut m = valid.clone();
+            m.as_object_mut().unwrap().remove("auto_attach");
+            m
+        }),
+        ("missing complete", {
+            let mut m = valid.clone();
+            m.as_object_mut().unwrap().remove("complete");
+            m
+        }),
+        ("missing version", {
+            let mut m = valid.clone();
+            m.as_object_mut().unwrap().remove("version");
+            m
+        }),
+        ("wrong version", {
+            let mut m = valid.clone();
+            m["version"] = serde_json::json!(2);
+            m
+        }),
+        ("unknown field", {
+            let mut m = valid.clone();
+            m["unexpected"] = serde_json::json!(true);
+            m
+        }),
+    ];
+
+    for (label, invalid) in cases {
+        let raw = serde_json::to_vec(&invalid).unwrap();
+        fs::write(marker(&sandbox), &raw).unwrap();
+        cli_code(&sandbox.root, "base pull", 1);
+        assert_file(&sandbox.root, "owned", b"base\n");
+        assert_eq!(fs::read(marker(&sandbox)).unwrap(), raw, "{label}");
+        let doctor = cli_code(&sandbox.root, "doctor --porcelain", 4).json();
+        assert!(
+            doctor
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["code"] == "detach-marker-invalid"),
+            "{label}: {doctor}"
+        );
+        let status = sandbox.run("status --porcelain").json();
+        assert!(status["detach"]["error"].is_string(), "{label}: {status}");
+    }
 }
 
 #[test]
@@ -946,10 +1004,10 @@ fn shell_aliases_external_commands_and_alias_cycles_keep_git_behavior() {
 }
 
 #[test]
-fn legacy_apply_cannot_acquire_the_repository_lock_during_a_base_write() {
+fn hook_attach_cannot_acquire_the_repository_lock_during_a_base_write() {
     let sandbox = mounted();
     let root = &sandbox.root;
-    // Previous installers call attach unconditionally and ignore its exit code.
+    // Hooks that call attach unconditionally must fail to acquire the repository lock.
     write(
         root,
         ".git/hooks/post-checkout",

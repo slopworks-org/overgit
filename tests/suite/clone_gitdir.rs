@@ -21,10 +21,6 @@ mod tests {
         PathBuf::from(raw.trim().strip_prefix("gitdir: ").unwrap())
     }
 
-    fn convert_main_to_legacy(root: &Path) {
-        fs::rename(root.join(".overgit/gitdir"), root.join(".overgit/.git")).unwrap();
-    }
-
     fn valid_outside_git_dir(parent: &Path, name: &str) -> PathBuf {
         let outside = parent.join(name);
         fs::create_dir(&outside).unwrap();
@@ -159,21 +155,6 @@ mod tests {
         cli_code(&dest_b, &["clone", source_overgit.to_str().unwrap()], 0);
         assert_file(&dest_b, "owned.txt", b"overlay\n");
 
-        // Pre-migration origin stored as .overgit against a migrated .overgit/gitdir repo.
-        cli_code(
-            &dest_b,
-            &[
-                "git",
-                "remote",
-                "set-url",
-                "origin",
-                source_overgit.to_str().unwrap(),
-            ],
-            0,
-        );
-        cli_code(&dest_b, &["clone", source_overgit.to_str().unwrap()], 0);
-        cli_code(&dest_b, &["clone", source_gitdir.to_str().unwrap()], 0);
-
         // A different source repo is rejected.
         let rejected = cli(
             &dest_b,
@@ -230,43 +211,6 @@ mod tests {
         assert_file(&dest_admin, "owned.txt", b"main overlay\n");
         assert_file(&dest_admin, "linked.txt", b"linked overlay\n");
         assert_eq!(PathBuf::from(overlay_origin(&dest_admin)), admin_dir);
-    }
-
-    #[test]
-    fn clone_from_legacy_overgit_and_dot_git_are_idempotent() {
-        let source = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
-        source.commit_file("owned.txt", b"legacy overlay\n", "legacy");
-        convert_main_to_legacy(&source.root);
-
-        let legacy_overgit = source.root.join(".overgit");
-        let legacy_dot_git = source.root.join(".overgit/.git");
-
-        let dest = source.temporary.path().join("dest-legacy");
-        clone_base(source.temporary.path(), &source.root, &dest);
-        cli_code(&dest, &["clone", legacy_overgit.to_str().unwrap()], 0);
-        assert_file(&dest, "owned.txt", b"legacy overlay\n");
-        assert_eq!(PathBuf::from(overlay_origin(&dest)), legacy_overgit);
-
-        // Re-cloning using .overgit/.git matches the existing legacy .overgit origin.
-        cli_code(&dest, &["clone", legacy_dot_git.to_str().unwrap()], 0);
-        assert_file(&dest, "owned.txt", b"legacy overlay\n");
-
-        // And cloning directly from .overgit/.git then re-cloning .overgit also matches.
-        let dest_direct = source.temporary.path().join("dest-legacy-direct");
-        clone_base(source.temporary.path(), &source.root, &dest_direct);
-        cli_code(
-            &dest_direct,
-            &["clone", legacy_dot_git.to_str().unwrap()],
-            0,
-        );
-        assert_file(&dest_direct, "owned.txt", b"legacy overlay\n");
-        assert_eq!(PathBuf::from(overlay_origin(&dest_direct)), legacy_dot_git);
-        cli_code(
-            &dest_direct,
-            &["clone", legacy_overgit.to_str().unwrap()],
-            0,
-        );
-        assert_file(&dest_direct, "owned.txt", b"legacy overlay\n");
     }
 
     #[test]
@@ -391,18 +335,16 @@ mod tests {
     }
 
     #[test]
-    fn clone_rejects_symlink_at_legacy_dot_git() {
+    fn clone_rejects_symlink_at_checkout_dot_git() {
         let source = Sandbox::new(&[("base.txt", b"base\n")]).initialized();
-        let outside = valid_outside_git_dir(source.temporary.path(), "outside-legacy");
-        fs::remove_dir_all(source.root.join(".overgit/gitdir")).unwrap();
-        symlink(&outside, source.root.join(".overgit/.git")).unwrap();
+        let outside = valid_outside_git_dir(source.temporary.path(), "outside-dot-git");
+        let checkout = source.temporary.path().join("symlink-checkout");
+        fs::create_dir(&checkout).unwrap();
+        symlink(&outside, checkout.join(".git")).unwrap();
 
         let dest = source.temporary.path().join("dest");
         clone_base(source.temporary.path(), &source.root, &dest);
-        let out = cli(
-            &dest,
-            &["clone", source.root.join(".overgit").to_str().unwrap()],
-        );
+        let out = cli(&dest, &["clone", checkout.to_str().unwrap()]);
         assert!(!out.status.success());
         assert!(
             out.stderr_text().contains("symlink"),

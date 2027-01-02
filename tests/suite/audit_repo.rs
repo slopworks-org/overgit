@@ -157,6 +157,5 @@ mod tests {
         sandbox.assert_file("tracked.txt/child", b"directory edit\n");
         sandbox.run("attach --force");
         sandbox.assert_file("tracked.txt", b"overlay\n");
-        assert!(!sandbox.root.join(".overgit/local/backups").exists());
     }
 }

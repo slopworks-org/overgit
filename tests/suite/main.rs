@@ -1,6 +1,7 @@
 #[path = "../support/mod.rs"]
 mod support;
 
+mod anti_legacy;
 mod audit_diagnostics;
 mod audit_mutation;
 mod audit_ops;

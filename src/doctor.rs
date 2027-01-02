@@ -62,9 +62,6 @@ fn run_fix(repo: &Repo, rebuild: bool) -> Result<(Vec<Problem>, FixReport)> {
     let mut has_valid_manifest_candidate = false;
     let mut indexed_manifest_repair = None;
     if can_mutate {
-        actions.refreshed_hooks = initial
-            .iter()
-            .any(|p| p.code == "stale-managed-hooks" && p.fixable);
         has_valid_manifest_candidate = !rebuild
             && initial.iter().any(|p| p.code == "manifest-invalid")
             && manifest_candidates(repo)?.any(|v| v.manifest("manifest").is_ok());
@@ -80,9 +77,6 @@ fn run_fix(repo: &Repo, rebuild: bool) -> Result<(Vec<Problem>, FixReport)> {
             || initial
                 .iter()
                 .any(|p| is_actionable_in_mutation(p, rebuild, has_valid_manifest_candidate));
-        if actions.refreshed_hooks {
-            crate::bootstrap::refresh_managed_hooks(repo)?;
-        }
         if mutation_ran {
             run_mutation_repair(repo, rebuild)?;
             if invalid_indexed_manifest {
@@ -104,8 +98,7 @@ fn run_fix(repo: &Repo, rebuild: bool) -> Result<(Vec<Problem>, FixReport)> {
             has_valid_manifest_candidate,
         }
     };
-    let did_run_fix = actions.refreshed_hooks || mutation_ran;
-    if did_run_fix {
+    if mutation_ran {
         let problems = diagnose(repo)?;
         let report = build_fix_report(&initial, &problems, &actions, mutation_outcome, rebuild);
         Ok((problems, report))
@@ -137,7 +130,6 @@ fn run_mutation_repair(repo: &Repo, rebuild: bool) -> Result<()> {
 #[derive(Default)]
 struct FixActions {
     recovered_mutation: bool,
-    refreshed_hooks: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -176,7 +168,7 @@ fn is_actionable_in_mutation(
     match finding.code {
         "manifest-invalid" => rebuild || has_valid_manifest_candidate,
         "orphan-overlay-file" => rebuild,
-        "stale-managed-hooks" | "mutation-interrupted" => false,
+        "mutation-interrupted" => false,
         _ => finding.fixable,
     }
 }
@@ -193,13 +185,6 @@ fn build_fix_report(
         report
             .fixed
             .push("recovered interrupted local mutation".to_owned());
-    }
-    if actions.refreshed_hooks
-        && !final_problems
-            .iter()
-            .any(|p| p.code == "stale-managed-hooks")
-    {
-        report.fixed.push("refreshed managed base hooks".to_owned());
     }
     let (can_mutate, has_valid_manifest_candidate) = match mutation {
         MutationOutcome::Ran {
@@ -566,9 +551,6 @@ fn examine(repo: &Repo, fix: bool, rebuild: bool) -> Result<Vec<Problem>> {
         }
         return Ok(audit.problems);
     }
-    if crate::bootstrap::has_stale_managed_hooks(repo)? {
-        audit.report(findings::STALE_MANAGED_HOOKS);
-    }
     let index = match repo.index(true) {
         Ok(index) => index,
         Err(error) => {
@@ -721,14 +703,12 @@ impl Audit<'_> {
             _ => {}
         }
         if self.repo.detached() {
-            match crate::repo::read_json::<serde_json::Value>(&self.repo.local("detached.json"))
-                .ok()
-            {
-                Some(marker) if marker["complete"] == false => {
+            match ops::DetachMarker::read(self.repo) {
+                Ok(marker) if !marker.complete => {
                     self.report(findings::DETACH_INTERRUPTED);
                 }
-                None => self.report(findings::DETACH_MARKER_INVALID),
-                _ => {}
+                Err(_) => self.report(findings::DETACH_MARKER_INVALID),
+                Ok(_) => {}
             }
         }
         let ignore = self.repo.root.join(".gitignore");
@@ -1188,10 +1168,10 @@ mod tests {
         let mut problems = vec![
             sample_problem(
                 Severity::Warning,
-                "legacy-overlay-gitdir",
-                Some(".overgit/.git"),
-                "legacy .overgit/.git migration blocked: linked worktree old is locked and unreachable",
-                "unlock the worktree with overgit git worktree unlock <path> or remove its lock file, run overgit worktree prune, then retry overgit doctor --fix",
+                "external-overlay-worktree",
+                Some(".overgit"),
+                "external Git worktree checked out .overgit/ directly instead of mounting onto the base worktree",
+                "remove the misplaced .overgit/ checkout or recreate the worktree with overgit worktree add or overgit clone",
             ),
             sample_problem(
                 Severity::Warning,

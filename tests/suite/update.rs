@@ -64,27 +64,61 @@ fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 struct Release {
-    version: &'static str,
-    tag: &'static str,
+    version: String,
+    tag: String,
     commit: &'static str,
 }
-const NEW: Release = Release {
-    version: "0.1.0-main.99.g1234567",
-    tag: "main-99-g1234567",
-    commit: "1234567890abcdef1234567890abcdef12345678",
-};
-const OLD: Release = Release {
-    version: "0.0.1-main.1.gabcdef0",
-    tag: "main-1-gabcdef0",
-    commit: "abcdef0123456789abcdef0123456789abcdef01",
-};
-const OTHER: Release = Release {
-    version: "0.1.0-main.42.gabcdef0",
-    tag: "main-42-gabcdef0",
-    commit: "abcdef0123456789abcdef0123456789abcdef01",
-};
+
+fn current_version() -> &'static str {
+    match option_env!("OVERGIT_BUILD_VERSION") {
+        Some(version) if !version.is_empty() => version,
+        _ => env!("CARGO_PKG_VERSION"),
+    }
+}
+
+fn parse_current_version() -> (&'static str, u64) {
+    let version = current_version();
+    if let Some((base, suffix)) = version.split_once("-main.")
+        && let Some((rev, _)) = suffix.split_once(".g")
+        && let Ok(rev) = rev.parse::<u64>()
+    {
+        return (base, rev);
+    }
+    let core = version.split(['-', '+']).next().unwrap_or(version);
+    (core, 0)
+}
 
 impl Release {
+    fn main(base: &str, rev: u64, sha: &str, commit: &'static str) -> Self {
+        Self {
+            version: format!("{base}-main.{rev}.g{sha}"),
+            tag: format!("main-{rev}-g{sha}"),
+            commit,
+        }
+    }
+
+    fn newer(offset: u64, sha: &str, commit: &'static str) -> Self {
+        let (base, rev) = parse_current_version();
+        Self::main(base, rev + offset, sha, commit)
+    }
+
+    fn new_build() -> Self {
+        Self::newer(2, "1234567", "1234567890abcdef1234567890abcdef12345678")
+    }
+
+    fn other_build() -> Self {
+        Self::newer(1, "abcdef0", "abcdef0123456789abcdef0123456789abcdef01")
+    }
+
+    fn old_build() -> Self {
+        Self::main(
+            "0.0.0",
+            1,
+            "abcdef0",
+            "abcdef0123456789abcdef0123456789abcdef01",
+        )
+    }
+
     fn routes(&self, reported: Option<&str>) -> Result<HashMap<String, Vec<u8>>> {
         let work = TempDir::new()?;
         let stem = format!("overgit-v{}-{}", self.version, target_triple()?);
@@ -122,7 +156,7 @@ impl Release {
         ]))
     }
     fn serve(&self) -> Result<TestServer> {
-        TestServer::start(self.routes(Some(self.version))?)
+        TestServer::start(self.routes(Some(&self.version))?)
     }
 }
 
@@ -184,12 +218,13 @@ impl Installation {
 fn checking_an_update_keeps_the_binary_and_channel_untouched() -> Result<()> {
     let app = Installation::new()?;
     let bytes = fs::read(&app.bin)?;
-    let server = NEW.serve()?;
+    let new = Release::new_build();
+    let server = new.serve()?;
     let result = app.update(&server, "--check --channel main", 0);
     assert!(
         result
             .stdout_text()
-            .contains("0.1.0-main.99.g1234567 available (channel: main)")
+            .contains(&format!("{} available (channel: main)", new.version))
     );
     assert!(
         checked(
@@ -207,7 +242,10 @@ fn checking_an_update_keeps_the_binary_and_channel_untouched() -> Result<()> {
 
 #[test]
 fn installing_replaces_only_the_executable_target() -> Result<()> {
-    for (release, link) in [(NEW, false), (OTHER, true)] {
+    for (release, link) in [
+        (Release::new_build(), false),
+        (Release::other_build(), true),
+    ] {
         let mut app = Installation::new()?;
         let target = app.bin.clone();
         if link {
@@ -230,7 +268,7 @@ fn installing_replaces_only_the_executable_target() -> Result<()> {
         } else {
             assert_eq!(fs::read_to_string(app.channel())?, "main\n");
         }
-        app.version(release.version);
+        app.version(&release.version);
     }
     Ok(())
 }
@@ -239,7 +277,8 @@ fn installing_replaces_only_the_executable_target() -> Result<()> {
 fn up_to_date_builds_are_replaced_only_with_force() -> Result<()> {
     let app = Installation::new()?;
     let before = fs::read(&app.bin)?;
-    let server = OLD.serve()?;
+    let old = Release::old_build();
+    let server = old.serve()?;
     let result = app.update(&server, "", 0);
     assert!(
         result
@@ -248,7 +287,7 @@ fn up_to_date_builds_are_replaced_only_with_force() -> Result<()> {
     );
     assert_eq!(fs::read(&app.bin)?, before);
     app.update(&server, "--force", 0);
-    app.version(OLD.version);
+    app.version(&old.version);
     Ok(())
 }
 
@@ -256,23 +295,25 @@ fn up_to_date_builds_are_replaced_only_with_force() -> Result<()> {
 fn damaged_releases_leave_the_executable_and_channel_intact() -> Result<()> {
     let app = Installation::new()?;
     let before = fs::read(&app.bin)?;
-    let archive = format!("overgit-v{}-{}.tar.gz", NEW.version, target_triple()?);
+    let new = Release::new_build();
+    let old = Release::old_build();
+    let archive = format!("overgit-v{}-{}.tar.gz", new.version, target_triple()?);
     for (name, expected) in [
         (archive.as_str(), "checksum mismatch"),
         ("other.tar.gz", "does not include a build for"),
     ] {
-        let mut routes = NEW.routes(Some(NEW.version))?;
+        let mut routes = new.routes(Some(&new.version))?;
         routes.insert(
-            format!("/{}/SHA256SUMS", NEW.tag),
+            format!("/{}/SHA256SUMS", new.tag),
             format!("{}  {name}\n", "0".repeat(64)).into_bytes(),
         );
         app.rejected(routes, "--channel main", expected)?;
     }
     for (reported, expected) in [
-        (Some("0.1.0-main.1.g0000000"), "expected"),
+        (Some(old.version.as_str()), "expected"),
         (None, "not a regular file"),
     ] {
-        app.rejected(NEW.routes(reported)?, "", expected)?;
+        app.rejected(new.routes(reported)?, "", expected)?;
     }
     assert_eq!(fs::read(&app.bin)?, before);
     assert!(!app.channel().exists());
@@ -294,7 +335,7 @@ fn invalid_manifests_options_and_channels_are_refused() -> Result<()> {
         )]);
         app.rejected(routes, "--check", "invalid main channel manifest")?;
     }
-    let server = OLD.serve()?;
+    let server = Release::old_build().serve()?;
     for args in ["--channel nightly", "--check --force"] {
         app.update(&server, args, 2);
     }
@@ -321,7 +362,7 @@ fn update_requires_a_secure_release_url_and_an_absolute_config_directory() -> Re
     assert!(remote.stderr_text().contains("must use https://"));
     let home = app.temp.path().join("home");
     fs::create_dir(&home)?;
-    let server = OLD.serve()?;
+    let server = Release::old_build().serve()?;
     for xdg in [None, Some("relative/path")] {
         let path = home.join(".config/overgit/update-channel");
         let mut cmd = app.command(&server.base_url);
